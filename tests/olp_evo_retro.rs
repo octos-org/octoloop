@@ -19,7 +19,7 @@ fn script() -> PathBuf {
 }
 
 fn fixture(name: &str) -> PathBuf {
-    repo_root().join("fixtures/evolution/retro").join(name)
+    repo_root().join(".fixtures/evolution/retro").join(name)
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -561,7 +561,7 @@ fn olp_evo_retro_boot_section7_and_golden() {
 #[test]
 fn olp_evo_retro_issue_template_and_features_in_place() {
     let tmpl =
-        std::fs::read_to_string(repo_root().join("knowledge/context/evolution/ISSUE-template.md"))
+        std::fs::read_to_string(repo_root().join(".knowledge/context/evolution/ISSUE-template.md"))
             .unwrap();
     for section in [
         "## Summary",

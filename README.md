@@ -30,6 +30,7 @@ Both `octoloop <command> ...` and `octoloop olp <command> ...` (for drop-in comp
 
 ## Documentation
 
+- [Architecture & Overall Design](Design/ARCHITECTURE.md) / [Interactive Feature Overview](Design/octoloop-features.html)
 - [CLI Reference](docs/OLP_CLI.md)
 - [Quickstart (English)](docs/OLP_QUICKSTART.en.md) / [快速入门 (中文)](docs/OLP_QUICKSTART.md)
 - [Outer Loop Protocol](docs/OUTER_LOOP_PROTOCOL.md)

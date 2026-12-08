@@ -37,7 +37,7 @@ fn script() -> PathBuf {
 
 fn fixtures() -> PathBuf {
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    p.push("fixtures/review-evidence");
+    p.push(".fixtures/review-evidence");
     p
 }
 
@@ -1238,7 +1238,7 @@ fn olp_review_agreement_without_evidence_stays_pending() {
 fn olp_review_real_store_harness_executes_historical_negative_probes() {
     let t = TmpDir::new("realharness");
     let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let evidence = repo.join("fixtures/review-evidence/evidence");
+    let evidence = repo.join(".fixtures/review-evidence/evidence");
     // 外层单次集成重放的只读资产在场性绑定(不展开执行;执行属外层职责)
     let replay_slots = repo.join("../prepared-replay-slots.json");
     assert!(

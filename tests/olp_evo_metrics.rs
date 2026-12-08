@@ -309,7 +309,7 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 // --- #44c: stall + fake_verified diagnostics (four scenarios) ----------
 
 fn stall_fixture() -> PathBuf {
-    repo_root().join("fixtures/evolution/stall/review-board.md")
+    repo_root().join(".fixtures/evolution/stall/review-board.md")
 }
 
 fn write_r2_board(repo: &Path) {

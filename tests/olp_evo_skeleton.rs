@@ -17,7 +17,7 @@ fn skeleton() -> PathBuf {
 }
 
 fn fixture(rel: &str) -> PathBuf {
-    repo_root().join("fixtures/evolution").join(rel)
+    repo_root().join(".fixtures/evolution").join(rel)
 }
 
 fn run(script: &PathBuf, args: &[&str]) -> std::process::Output {
@@ -115,7 +115,7 @@ fn olp_evo_skeleton_from_template_flaw_parses_and_maps_sections() {
 /// Scenario: 真实 FLAW-001 走别名段且缺段占位
 #[test]
 fn olp_evo_skeleton_real_flaw_uses_aliases_and_todo() {
-    let flaw = repo_root().join("knowledge/context/evolution/FLAW-001.md");
+    let flaw = repo_root().join(".knowledge/context/evolution/FLAW-001.md");
     let out = run(&skeleton(), &[&flaw.to_string_lossy()]);
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -163,7 +163,7 @@ fn olp_evo_skeleton_real_flaw_uses_aliases_and_todo() {
 /// Scenario: 骨架拒绝写入 specs 根(仓库内外两种 cwd)
 #[test]
 fn olp_evo_skeleton_refuses_out_into_specs_root() {
-    let flaw = repo_root().join("knowledge/context/evolution/FLAW-001.md");
+    let flaw = repo_root().join(".knowledge/context/evolution/FLAW-001.md");
     let bad_out = repo_root().join("specs/task-x.spec.md");
     // from INSIDE the repo (current_dir = repo root)
     let out = run(
@@ -206,7 +206,7 @@ fn olp_evo_skeleton_refuses_out_into_specs_root() {
 /// Scenario: 骨架拒绝写入仓库内非 specs 路径,且不留下空目录
 #[test]
 fn olp_evo_skeleton_refuses_in_repo_non_specs_path_and_leaves_no_dir() {
-    let flaw = repo_root().join("knowledge/context/evolution/FLAW-001.md");
+    let flaw = repo_root().join(".knowledge/context/evolution/FLAW-001.md");
     // nested under a not-yet-created subdir so the "no empty dir left
     // behind" half is observable
     let dir = repo_root()
@@ -233,7 +233,7 @@ fn olp_evo_skeleton_refuses_in_repo_non_specs_path_and_leaves_no_dir() {
 /// Scenario: 骨架允许 specs/drafts/ 下尚未存在的嵌套子目录并创建之
 #[test]
 fn olp_evo_skeleton_allows_nested_specs_drafts_and_creates_dirs() {
-    let flaw = repo_root().join("knowledge/context/evolution/FLAW-001.md");
+    let flaw = repo_root().join(".knowledge/context/evolution/FLAW-001.md");
     let dir = repo_root()
         .join("specs/drafts")
         .join(format!("skel-{}", std::process::id()))
@@ -260,7 +260,7 @@ fn olp_evo_skeleton_allows_nested_specs_drafts_and_creates_dirs() {
 /// Scenario: 骨架允许写到仓库外路径(不得被 guard 误伤)
 #[test]
 fn olp_evo_skeleton_allows_out_outside_repo() {
-    let flaw = repo_root().join("knowledge/context/evolution/FLAW-001.md");
+    let flaw = repo_root().join(".knowledge/context/evolution/FLAW-001.md");
     let dir = std::env::temp_dir().join(format!("skel-ext-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let out_file = dir.join("nested").join("x.md");
@@ -285,7 +285,7 @@ fn olp_evo_skeleton_allows_out_outside_repo() {
 /// Scenario: specs/drafts/../ 逃逸经 realpath 归一化后仍被拒绝
 #[test]
 fn olp_evo_skeleton_refuses_dotdot_escape_from_drafts() {
-    let flaw = repo_root().join("knowledge/context/evolution/FLAW-001.md");
+    let flaw = repo_root().join(".knowledge/context/evolution/FLAW-001.md");
     let name = format!("skel-escape-{}.md", std::process::id());
     let bad_out = repo_root().join("specs/drafts").join("..").join(&name);
     let out = run(
@@ -306,7 +306,8 @@ fn olp_evo_skeleton_refuses_dotdot_escape_from_drafts() {
 #[test]
 fn olp_evo_readme_lists_kind_candidates() {
     let readme =
-        std::fs::read_to_string(repo_root().join("knowledge/context/evolution/README.md")).unwrap();
+        std::fs::read_to_string(repo_root().join(".knowledge/context/evolution/README.md"))
+            .unwrap();
     assert!(readme.contains("## kind 候选"), "{readme}");
     assert!(readme.contains("`iteration_cap`"), "{readme}");
     assert!(readme.contains("`patch_failed`"), "{readme}");

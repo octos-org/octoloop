@@ -15,7 +15,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn replay_dir() -> PathBuf {
-    repo_root().join("fixtures/evolution/replay")
+    repo_root().join(".fixtures/evolution/replay")
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);

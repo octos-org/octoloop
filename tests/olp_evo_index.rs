@@ -21,7 +21,7 @@ fn fixture_repo() -> PathBuf {
         std::thread::current().name().unwrap_or("t")
     ));
     let _ = std::fs::remove_dir_all(&dst);
-    copy_dir(&repo_root().join("fixtures/evolution/index"), &dst);
+    copy_dir(&repo_root().join(".fixtures/evolution/index"), &dst);
     dst
 }
 

@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OctoLoop 全功能可视化说明 — Rust 版 (stack/olp-rework · 20ad35a)</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --bg2: #11182c;
+    --card: #151f38;
+    --card-hover: #1a2747;
+    --border: #253459;
+    --text: #e6edf7;
+    --muted: #93a4c3;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --purple: #a78bfa;
+    --pink: #f472b6;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: radial-gradient(1200px 600px at 15% -10%, #162447 0%, transparent 60%),
+                radial-gradient(1000px 500px at 85% 0%, #1d1842 0%, transparent 55%),
+                var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    line-height: 1.55;
+  }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 28px 20px 72px; }
+
+  /* Header / Hero */
+  .hero {
+    display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-end; justify-content: space-between;
+    padding: 26px 28px; border-radius: 18px;
+    background: linear-gradient(135deg, rgba(56,189,248,0.12), rgba(167,139,250,0.10));
+    border: 1px solid var(--border);
+    margin-bottom: 24px;
+  }
+  .hero h1 { margin: 0 0 8px; font-size: 28px; letter-spacing: -0.3px; }
+  .hero p { margin: 0; color: var(--muted); max-width: 720px; font-size: 14.5px; }
+  .hero-badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); background: rgba(17,24,44,0.85); color: var(--text);
+  }
+  .badge.blue { border-color: rgba(56,189,248,0.45); color: #7dd3fc; }
+  .badge.green { border-color: rgba(52,211,153,0.45); color: #6ee7b7; }
+  .badge.purple { border-color: rgba(167,139,250,0.45); color: #c4b5fd; }
+  .badge.amber { border-color: rgba(251,191,36,0.45); color: #fde68a; }
+  .badge.red { border-color: rgba(248,113,113,0.45); color: #fca5a5; }
+
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(110px, 1fr)); gap: 10px; }
+  .kpi {
+    background: rgba(11,16,32,0.65); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 14px; text-align: center;
+  }
+  .kpi .num { font-size: 22px; font-weight: 800; color: var(--accent); font-family: var(--mono); }
+  .kpi .lbl { font-size: 11.5px; color: var(--muted); }
+
+  /* Section */
+  .section {
+    margin-top: 26px; padding: 22px 24px; border-radius: 16px;
+    background: var(--bg2); border: 1px solid var(--border);
+  }
+  .section-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    margin-bottom: 16px;
+  }
+  .section-head h2 { margin: 0; font-size: 19px; display: flex; align-items: center; gap: 10px; }
+  .section-head .sub { font-size: 13px; color: var(--muted); }
+
+  /* Architecture SVG */
+  .diagram-box {
+    background: #0c1326; border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px; overflow-x: auto;
+  }
+  svg.arch { width: 100%; min-width: 820px; height: auto; display: block; }
+  .svg-node { cursor: pointer; transition: filter 0.15s ease; }
+  .svg-node:hover { filter: brightness(1.15); }
+  @keyframes dashFlow { to { stroke-dashoffset: -28; } }
+  .flow { stroke-dasharray: 6 6; animation: dashFlow 1.6s linear infinite; }
+
+  /* Filter & Search Bar */
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+    margin-bottom: 16px;
+  }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tab {
+    padding: 6px 12px; border-radius: 999px; font-size: 12.5px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--card); color: var(--muted);
+    cursor: pointer; transition: all 0.15s;
+  }
+  .tab:hover { color: var(--text); border-color: #3a5288; }
+  .tab.active { background: rgba(56,189,248,0.18); border-color: var(--accent); color: #e0f2fe; }
+  .search {
+    min-width: 240px; padding: 7px 12px; border-radius: 10px;
+    border: 1px solid var(--border); background: #0c1326; color: var(--text);
+    font-size: 13px; outline: none;
+  }
+  .search:focus { border-color: var(--accent); }
+
+  /* Feature Grid */
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+  .fcard {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 16px 18px; display: flex; flex-direction: column; gap: 10px;
+    transition: transform 0.12s ease, border-color 0.15s ease, background 0.15s ease;
+  }
+  .fcard:hover { transform: translateY(-2px); border-color: #3b5998; background: var(--card-hover); }
+  .fcard-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .fcard-title { font-weight: 700; font-size: 15px; color: var(--text); }
+  .role-tag {
+    font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; white-space: nowrap;
+    border: 1px solid var(--border);
+  }
+  .role-hub { color: #7dd3fc; border-color: rgba(56,189,248,0.4); background: rgba(56,189,248,0.1); }
+  .role-unit { color: #6ee7b7; border-color: rgba(52,211,153,0.4); background: rgba(52,211,153,0.1); }
+  .role-fed { color: #c4b5fd; border-color: rgba(167,139,250,0.4); background: rgba(167,139,250,0.1); }
+  .role-ro { color: #fde68a; border-color: rgba(251,191,36,0.4); background: rgba(251,191,36,0.1); }
+  .role-both { color: #f9a8d4; border-color: rgba(244,114,182,0.4); background: rgba(244,114,182,0.1); }
+
+  .cmd-line {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    background: #0b1121; border: 1px solid #1f2e52; border-radius: 8px;
+    padding: 7px 10px; font-family: var(--mono); font-size: 12px; color: #93c5fd;
+    overflow-x: auto;
+  }
+  .copy-btn {
+    flex-shrink: 0; border: 1px solid #2b3f6b; background: #162341; color: #cbd5e1;
+    border-radius: 6px; padding: 2px 7px; font-size: 11px; cursor: pointer;
+  }
+  .copy-btn:hover { background: #21345f; color: #fff; }
+  .fcard-desc { font-size: 13px; color: #cbd5e1; margin: 0; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; }
+  .chip {
+    font-size: 11px; padding: 2px 8px; border-radius: 6px;
+    background: rgba(148,163,184,0.12); color: var(--muted); font-family: var(--mono);
+  }
+  .chip.new { background: rgba(52,211,153,0.16); color: #6ee7b7; }
+  .chip.guard { background: rgba(248,113,113,0.16); color: #fca5a5; }
+
+  /* Two-column panels */
+  .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+  .panel {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+  }
+  .panel h3 { margin: 0 0 12px; font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #223055; vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  code { font-family: var(--mono); font-size: 12px; background: rgba(15,23,42,0.8); padding: 1px 5px; border-radius: 4px; color: #93c5fd; }
+
+  /* Quickstart code blocks */
+  pre {
+    margin: 8px 0 0; padding: 12px 14px; border-radius: 10px;
+    background: #0a1020; border: 1px solid #1f2e52; overflow-x: auto;
+    font-family: var(--mono); font-size: 12px; color: #cbd5e1; line-height: 1.5;
+  }
+
+  .footer { margin-top: 32px; text-align: center; color: var(--muted); font-size: 12.5px; }
+  @media (max-width: 720px) {
+    .kpis { grid-template-columns: repeat(2, 1fr); width: 100%; }
+    .two-col { grid-template-columns: 1fr; }
+    .grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- HERO -->
+  <header class="hero">
+    <div>
+      <h1>OctoLoop 全功能可视化说明（Rust 版）</h1>
+      <p>单二进制多机 AI 协作调度底座：以<strong>只追加事件日志</strong>替代易膨胀的 Markdown 黑板，提供<strong>大外环主审锁、多机受限 SSH 心跳、独立对抗复验门禁、两层联邦集群、Relax 策略自进化</strong>与<strong>只读全景实时 Web 监控台</strong>。</p>
+      <div class="hero-badges">
+        <span class="badge blue">分支: stack/olp-rework @ 20ad35a</span>
+        <span class="badge green">单二进制零外部运行依赖</span>
+        <span class="badge purple">支持单层 &amp; 两层联邦集群</span>
+        <span class="badge amber">84 套件 · 2,986 通过 / 0 失败</span>
+        <span class="badge red">4 层 agy 内环禁用护栏</span>
+      </div>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><div class="num" id="kpi-cmds">54+</div><div class="lbl">CLI 子命令</div></div>
+      <div class="kpi"><div class="num">9</div><div class="lbl">核心能力域</div></div>
+      <div class="kpi"><div class="num">2,986</div><div class="lbl">全量自动化测试</div></div>
+      <div class="kpi"><div class="num">0</div><div class="lbl">新增三方依赖</div></div>
+    </div>
+  </header>
+
+  <!-- 1. ARCHITECTURE DIAGRAM -->
+  <section class="section">
+    <div class="section-head">
+      <h2>1. 三层全景架构与数据通路</h2>
+      <span class="sub">点击图中任意模块可直接定位到下方对应功能组</span>
+    </div>
+    <div class="diagram-box">
+      <svg class="arch" viewBox="0 0 1120 430" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="#38bdf8"/>
+          </marker>
+          <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="#34d399"/>
+          </marker>
+          <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="#a78bfa"/>
+          </marker>
+          <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="#fbbf24"/>
+          </marker>
+        </defs>
+
+        <!-- Tier 1: Outer Loop -->
+        <g class="svg-node" onclick="jumpCat('outer')">
+          <rect x="330" y="16" width="460" height="76" rx="14" fill="#172546" stroke="#38bdf8" stroke-width="1.8"/>
+          <text x="560" y="42" text-anchor="middle" fill="#e0f2fe" font-size="15" font-weight="700">大外环（Outer Loop · Claude / Codex / agy 交互主控）</text>
+          <text x="560" y="64" text-anchor="middle" fill="#93c5fd" font-size="12">olp duty hold/check · outer supervise · card dispatch (auto) · accept / return / void</text>
+          <text x="560" y="81" text-anchor="middle" fill="#6ee7b7" font-size="11">OS 独占主审权锁（死亡耦合） · 绝不替代内环写代码</text>
+        </g>
+
+        <!-- Arrows Tier 1 <-> Tier 2 -->
+        <line x1="510" y1="92" x2="510" y2="148" stroke="#38bdf8" stroke-width="2" class="flow" marker-end="url(#arr-blue)"/>
+        <text x="498" y="124" text-anchor="end" fill="#7dd3fc" font-size="11">派卡 / 打回 / 采认</text>
+        <line x1="610" y1="148" x2="610" y2="92" stroke="#34d399" stroke-width="2" class="flow" marker-end="url(#arr-green)"/>
+        <text x="622" y="124" text-anchor="start" fill="#6ee7b7" font-size="11">回执 / 提问 / 停滞告警</text>
+
+        <!-- Tier 2 Left: Dashboard -->
+        <g class="svg-node" onclick="jumpCat('dashboard')">
+          <rect x="24" y="150" width="270" height="94" rx="14" fill="#1b223d" stroke="#fbbf24" stroke-width="1.6"/>
+          <text x="159" y="176" text-anchor="middle" fill="#fef3c7" font-size="14" font-weight="700">全景实时 Web 监控台</text>
+          <text x="159" y="197" text-anchor="middle" fill="#fde68a" font-size="11.5">octoscode olp dashboard</text>
+          <text x="159" y="216" text-anchor="middle" fill="#cbd5e1" font-size="11">HTTP Basic Auth · SSE 实时推送</text>
+          <text x="159" y="233" text-anchor="middle" fill="#93a4c3" font-size="11">三层 SVG 拓扑 · 审查时间轴 · 严格只读</text>
+        </g>
+        <line x1="340" y1="197" x2="296" y2="197" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4 4" marker-end="url(#arr-amber)"/>
+
+        <!-- Tier 2 Center: Event Log Hub -->
+        <g class="svg-node" onclick="jumpCat('log')">
+          <rect x="340" y="150" width="440" height="94" rx="14" fill="#14233f" stroke="#34d399" stroke-width="1.8"/>
+          <text x="560" y="176" text-anchor="middle" fill="#ecfdf5" font-size="15" font-weight="700">OctoLoop Hub 中枢（事件日志 + 裸仓门禁 + 单元台账）</text>
+          <text x="560" y="198" text-anchor="middle" fill="#6ee7b7" font-size="12">events-*.jsonl + base.jsonl · olp repo pre-receive 复验门禁</text>
+          <text x="560" y="218" text-anchor="middle" fill="#cbd5e1" font-size="11.5">unit receive(防重放 nonce / ±120s) · board render 只读投影 · log compact</text>
+          <text x="560" y="235" text-anchor="middle" fill="#93a4c3" font-size="11">受限 SSH 强制命令（serve-log / repo serve / unit receive）</text>
+        </g>
+
+        <!-- Tier 2 Right: Policy + Metrics + Evo -->
+        <g class="svg-node" onclick="jumpCat('evo')">
+          <rect x="826" y="150" width="270" height="94" rx="14" fill="#1e1c3d" stroke="#a78bfa" stroke-width="1.6"/>
+          <text x="961" y="176" text-anchor="middle" fill="#ede9fe" font-size="14" font-weight="700">度量与自进化策略基座</text>
+          <text x="961" y="197" text-anchor="middle" fill="#c4b5fd" font-size="11.5">metrics · symptoms · tune · evo</text>
+          <text x="961" y="216" text-anchor="middle" fill="#cbd5e1" font-size="11">policy.rs + Relax JIT 热进化策略</text>
+          <text x="961" y="233" text-anchor="middle" fill="#93a4c3" font-size="11">--samples 采样 → --replay 差分验收</text>
+        </g>
+        <line x1="780" y1="197" x2="824" y2="197" stroke="#a78bfa" stroke-width="1.8" stroke-dasharray="4 4" marker-end="url(#arr-purple)"/>
+
+        <!-- Fan-out links Hub -> Tier 3 -->
+        <path d="M 440 244 C 440 282, 190 270, 190 304" fill="none" stroke="#34d399" stroke-width="2" class="flow" marker-end="url(#arr-green)"/>
+        <path d="M 560 244 L 560 304" fill="none" stroke="#38bdf8" stroke-width="2" class="flow" marker-end="url(#arr-blue)"/>
+        <path d="M 680 244 C 680 282, 930 270, 930 304" fill="none" stroke="#a78bfa" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arr-purple)"/>
+
+        <!-- Tier 3 Left: Local / Single Unit -->
+        <g class="svg-node" onclick="jumpCat('unit')">
+          <rect x="24" y="306" width="332" height="106" rx="14" fill="#132238" stroke="#34d399" stroke-width="1.5"/>
+          <text x="190" y="330" text-anchor="middle" fill="#d1fae5" font-size="14" font-weight="700">单机 / 普通内环单元（Mac / Linux）</text>
+          <text x="190" y="350" text-anchor="middle" fill="#93c5fd" font-size="11.5">Codex (strict) · Pi (launch-record) · Claude · Kimi · octos</text>
+          <text x="190" y="370" text-anchor="middle" fill="#cbd5e1" font-size="11">olp remote watch / inbox / progress / ack / usage</text>
+          <text x="190" y="390" text-anchor="middle" fill="#fca5a5" font-size="11">安全护栏：自动拦截 agy 内环 · --fail-on-blocked (exit 10)</text>
+        </g>
+
+        <!-- Tier 3 Center: Dual-Pane Cross-Review Unit -->
+        <g class="svg-node" onclick="jumpCat('review')">
+          <rect x="394" y="306" width="332" height="106" rx="14" fill="#132238" stroke="#38bdf8" stroke-width="1.5"/>
+          <text x="560" y="330" text-anchor="middle" fill="#e0f2fe" font-size="14" font-weight="700">双内环并行互审节点（如 omarchy）</text>
+          <text x="560" y="350" text-anchor="middle" fill="#7dd3fc" font-size="11.5">窗格 A (octoscode)  ⇄  窗格 B (codex)</text>
+          <text x="560" y="370" text-anchor="middle" fill="#cbd5e1" font-size="11">独立克隆对抗复验 → olp repo push --verified-by</text>
+          <text x="560" y="390" text-anchor="middle" fill="#fde68a" font-size="11">r1 打回返工 → r2 复验通过 → 行为证据互审 review</text>
+        </g>
+
+        <!-- Tier 3 Right: 2-Tier Federation Cluster -->
+        <g class="svg-node" onclick="jumpCat('relay')">
+          <rect x="764" y="306" width="332" height="106" rx="14" fill="#1b1a3a" stroke="#a78bfa" stroke-width="1.5"/>
+          <text x="930" y="330" text-anchor="middle" fill="#ede9fe" font-size="14" font-weight="700">两层联邦下级集群（如 city-b → b1）</text>
+          <text x="930" y="350" text-anchor="middle" fill="#c4b5fd" font-size="11.5">unit heartbeat --cluster (仅需 disk + 下级可派数)</text>
+          <text x="930" y="370" text-anchor="middle" fill="#cbd5e1" font-size="11">relay open 拆卡 → 下级采认 → relay deliver --ack</text>
+          <text x="930" y="390" text-anchor="middle" fill="#6ee7b7" font-size="11">合并为单条 task/N + 单次 usage-batch 批量转报</text>
+        </g>
+      </svg>
+    </div>
+  </section>
+
+  <!-- 2. LIFECYCLE & REVIEW PIPELINE -->
+  <section class="section">
+    <div class="section-head">
+      <h2>2. 一张卡的全生命周期与审查门禁流</h2>
+      <span class="sub">每一步都落盘为不可变事件并自动计入 metrics（to_claim / to_first_progress / work / outer_wait）</span>
+    </div>
+    <div class="diagram-box">
+      <svg class="arch" viewBox="0 0 1120 175" xmlns="http://www.w3.org/2000/svg">
+        <!-- Steps -->
+        <g>
+          <rect x="12" y="28" width="132" height="58" rx="10" fill="#172546" stroke="#38bdf8"/>
+          <text x="78" y="52" text-anchor="middle" fill="#e0f2fe" font-size="12.5" font-weight="700">1. 派卡</text>
+          <text x="78" y="71" text-anchor="middle" fill="#93c5fd" font-size="10.5">card dispatch (auto)</text>
+        </g>
+        <line x1="144" y1="57" x2="174" y2="57" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+
+        <g>
+          <rect x="176" y="28" width="132" height="58" rx="10" fill="#13263d" stroke="#34d399"/>
+          <text x="242" y="52" text-anchor="middle" fill="#d1fae5" font-size="12.5" font-weight="700">2. 领卡开工</text>
+          <text x="242" y="71" text-anchor="middle" fill="#6ee7b7" font-size="10.5">claimed → 首进展</text>
+        </g>
+        <line x1="308" y1="57" x2="338" y2="57" stroke="#34d399" stroke-width="1.8" marker-end="url(#arr-green)"/>
+
+        <g>
+          <rect x="340" y="28" width="146" height="58" rx="10" fill="#13263d" stroke="#38bdf8"/>
+          <text x="413" y="52" text-anchor="middle" fill="#e0f2fe" font-size="12.5" font-weight="700">3. 独立对抗复验</text>
+          <text x="413" y="71" text-anchor="middle" fill="#7dd3fc" font-size="10.5">progress review r1</text>
+        </g>
+        <line x1="486" y1="57" x2="516" y2="57" stroke="#38bdf8" stroke-width="1.8" marker-end="url(#arr-blue)"/>
+
+        <g>
+          <rect x="518" y="28" width="166" height="58" rx="10" fill="#231c3d" stroke="#a78bfa"/>
+          <text x="601" y="52" text-anchor="middle" fill="#ede9fe" font-size="12.5" font-weight="700">4. 推送门禁</text>
+          <text x="601" y="71" text-anchor="middle" fill="#c4b5fd" font-size="10.5">repo push --verified-by</text>
+        </g>
+        <line x1="684" y1="57" x2="714" y2="57" stroke="#a78bfa" stroke-width="1.8" marker-end="url(#arr-purple)"/>
+
+        <g>
+          <rect x="716" y="28" width="152" height="58" rx="10" fill="#172546" stroke="#fbbf24"/>
+          <text x="792" y="52" text-anchor="middle" fill="#fef3c7" font-size="12.5" font-weight="700">5. 回执与用量</text>
+          <text x="792" y="71" text-anchor="middle" fill="#fde68a" font-size="10.5">ack done / usage --key</text>
+        </g>
+        <line x1="868" y1="57" x2="898" y2="57" stroke="#fbbf24" stroke-width="1.8" marker-end="url(#arr-amber)"/>
+
+        <g>
+          <rect x="900" y="28" width="198" height="58" rx="10" fill="#112b26" stroke="#34d399" stroke-width="1.8"/>
+          <text x="999" y="52" text-anchor="middle" fill="#d1fae5" font-size="12.5" font-weight="700">6. 采认与归档压缩</text>
+          <text x="999" y="71" text-anchor="middle" fill="#6ee7b7" font-size="10.5">card accept → log compact</text>
+        </g>
+
+        <!-- Return loop -->
+        <path d="M 940 86 C 940 144, 413 144, 413 88" fill="none" stroke="#f87171" stroke-width="1.8" stroke-dasharray="5 4"/>
+        <text x="676" y="146" text-anchor="middle" fill="#fca5a5" font-size="11.5">打回闭环：card return → rework r2 → 重新复验（裸 git push 无 --verified-by 直接拒收）</text>
+
+        <!-- Blocked side note -->
+        <text x="195" y="122" text-anchor="middle" fill="#fde68a" font-size="11">阻塞信号：ack blocked --fail-on-blocked → 退出码 10（独立于日志 I/O 错误 4）</text>
+      </svg>
+    </div>
+  </section>
+
+  <!-- 3. INTERACTIVE FEATURE CATALOG -->
+  <section class="section" id="catalog">
+    <div class="section-head">
+      <h2>3. 全量功能目录（可搜索 / 按域筛选）</h2>
+      <span class="sub" id="match-count">显示全部功能模块</span>
+    </div>
+    <div class="controls">
+      <div class="tabs" id="tabs"></div>
+      <input class="search" id="search" type="search" placeholder="搜索命令、关键词（如 pi / agy / relax / basic / nonce）..." />
+    </div>
+    <div class="grid" id="grid"></div>
+  </section>
+
+  <!-- 4. SECURITY & SELF-EVOLUTION -->
+  <section class="section">
+    <div class="section-head">
+      <h2>4. 安全护栏、权限矩阵与自进化闭环</h2>
+      <span class="sub">所有关键检查均遵循 Fail-Closed 原则（无法证明安全即拒派 / 判 unknown）</span>
+    </div>
+    <div class="two-col">
+      <div class="panel">
+        <h3>内环 Agent 权限探测与合规矩阵</h3>
+        <table>
+          <thead><tr><th>Agent</th><th>探测依据与门禁规则</th><th>状态</th></tr></thead>
+          <tbody>
+            <tr><td><code>codex</code></td><td>支持默认模式与生产严格模式（<code>--strict-codex</code> / <code>OLP_STRICT_CODEX=1</code>）：校验 bypass 标志、冲突参数、<code>resume &lt;uuid&gt;</code>、<code>exec</code> 与白名单 <code>-c</code> 键</td><td><span class="badge green">支持</span></td></tr>
+            <tr><td><code>pi</code></td><td>读取 <code>olp-pi-launch.sh</code> 写下的 <code>~/.octos/outer/pi-launch/&lt;pid&gt;.json</code>：核 PID、mtime <code>[-2s,+60s]</code> 防复用、拒非空 <code>pi_dir</code>/<code>PI_CODING_AGENT_DIR</code>、核 <code>PI_OK_OPTS</code>/<code>PI_OK_FLAGS</code>、<code>--session</code> cwd 与 <code>pi_tool_gates</code></td><td><span class="badge green">支持</span></td></tr>
+            <tr><td><code>claude</code></td><td>校验 <code>--dangerously-skip-permissions</code> 或 <code>--permission-mode bypassPermissions</code></td><td><span class="badge green">支持</span></td></tr>
+            <tr><td><code>kimi</code> / <code>octos</code></td><td>Kimi 核 <code>-y</code>/<code>--yolo</code>/<code>--auto</code>；octos 后端核 <code>--danger-full-access</code> 与 <code>--solo</code></td><td><span class="badge green">支持</span></td></tr>
+            <tr><td><code>agy</code></td><td><strong>4 层自动禁止作内环/复验方</strong>（heartbeat 剔除/失败、Hub <code>evaluate</code> 降级、<code>dispatch</code> 退出码 2、<code>remote watch</code> 拒投递），遵守 Google Antigravity 消费级条款第 6 条</td><td><span class="badge red">禁止内环</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="panel">
+        <h3>外部策略与 Relax JIT 自进化闭环（<code>policy.rs</code>）</h3>
+        <table>
+          <thead><tr><th>环节</th><th>机制与安全边界</th></tr></thead>
+          <tbody>
+            <tr><td><strong>接入决策点</strong></td><td>1. <code>olp board stall</code>（集群静默判定）<br/>2. <code>olp card dispatch auto</code>（候选单元自动选机）</td></tr>
+            <tr><td><strong>两种运行形态</strong></td><td><code>--policy &lt;可执行命令&gt;</code>（20s 超时，零依赖）<br/><code>--policy-crate &lt;Rust 包&gt;</code>（<code>--features relax</code>，5 秒热改，180s 首次编译）</td></tr>
+            <tr><td><strong>进程与安全边界</strong></td><td>内核主控事实收集与输出强校验；策略只读 stdin JSON，碰不到日志/锁/关口；进程组隔离超时回收 + <code>&gt;1 MiB</code> 拒收 + 400 字 <code>stderr</code> 诊断；任何失败自动回退内置规则</td></tr>
+            <tr><td><strong>样本与回放沉淀</strong></td><td><code>--samples &lt;jsonl&gt;</code> 采集线上真实样本（2000 行滚动）→ <code>--replay</code> 离线逐条差分验证 → 稳定后合回 Rust 内置规则</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. QUICKSTART -->
+  <section class="section">
+    <div class="section-head">
+      <h2>5. 常用场景速查命令</h2>
+      <span class="sub">覆盖 Hub 启动、Web 监控台、单层派卡、联邦交付与策略回放</span>
+    </div>
+    <div class="two-col">
+      <div class="panel">
+        <h3>启动全景实时 Web 面板（带 HTTP Basic 密码）</h3>
+        <pre>octoscode olp dashboard \
+  --log ~/olp-stack-test/log10 \
+  --units-dir ~/olp-stack-test/units10 \
+  --bind 127.0.0.1:7788 \
+  --outer-agent "agy (Gemini 4 Carbon)" \
+  --auth admin:your-strong-password</pre>
+      </div>
+      <div class="panel">
+        <h3>节点受限心跳（防重放 + 严格 Codex + Pi）</h3>
+        <pre>octoscode olp unit heartbeat \
+  --unit node0 --require agent,disk,full \
+  --strict-codex --nonce "$(uuidgen)" \
+  | ssh nh-hub-heartbeat receive</pre>
+      </div>
+      <div class="panel">
+        <h3>大外环自动选机派卡 + 复验推送 + 阻塞退出码 10</h3>
+        <pre># 自动选机（可挂 --policy / --samples）
+printf "任务正文\n" | octoscode olp card dispatch auto \
+  --log "$LOG" --title "任务标题" --impl octoscode --review codex
+
+# 单元复验通过后推送（未带 --verified-by 会被 pre-receive 拒收）
+octoscode olp repo push 100 --verified-by codex
+octoscode olp remote ack 100 blocked "缺外部确认" --fail-on-blocked  # exit 10</pre>
+      </div>
+      <div class="panel">
+        <h3>两层联邦拆卡与单次批量转报交付</h3>
+        <pre># 下级 Hub 报集群心跳（仅需 disk，容量由下级可派数决定）
+octoscode olp unit heartbeat --unit city-b --cluster "$LOWLOG" --require disk
+
+# 拆卡 &amp; 采认后汇总推单条 task/N + usage-batch 转报 + 上级回执
+octoscode olp relay open 103 b1 --log "$LOWLOG" --title "子任务"
+octoscode olp relay deliver 103 --log "$LOWLOG" --repo "$WORK" --ack --verified-by codex</pre>
+      </div>
+    </div>
+  </section>
+
+  <div class="footer">
+    OctoLoop (octoscode Rust Edition) · 基于 <code>stack/olp-rework @ 20ad35a</code> 真实代码与契约生成 · 纯单文件静态 HTML，可离线直接打开
+  </div>
+</div>
+
+<script>
+const CATEGORIES = [
+  { id: 'all', label: '全部功能' },
+  { id: 'dashboard', label: '全景 Web 面板' },
+  { id: 'log', label: '事件日志与黑板' },
+  { id: 'dispatch', label: '派卡与远程值守' },
+  { id: 'unit', label: '单元健康与安全门禁' },
+  { id: 'review', label: '对抗审查与代码仓' },
+  { id: 'relay', label: '两层联邦集群' },
+  { id: 'evo', label: '度量与自进化策略' },
+  { id: 'outer', label: '外环保活与主审锁' },
+  { id: 'ops', label: '脚手架与自检' }
+];
+
+const FEATURES = [
+  // Dashboard
+  {
+    cat: 'dashboard', title: '全景实时 Web 监控台', role: 'ro', roleLabel: '只读观察',
+    cmd: 'octoscode olp dashboard --log <目录> [--auth user:pass] [--outer-agent 名称]',
+    desc: '内置零依赖 HTTP/1.1 + SSE 实时监控台：三层大外环/Hub/内环动态 SVG 拓扑图、4 列审查泳道、卡片审查时间轴抽屉、实时事件流与交付指标。',
+    chips: ['NEW', 'HTTP Basic Auth', 'SSE 实时流', '严格只读不落锁']
+  },
+  // Log & Board
+  {
+    cat: 'log', title: '事件日志立卡 / 采认 / 打回 / 作废 / 搁置', role: 'hub', roleLabel: 'Hub / 大外环',
+    cmd: 'octoscode olp card open|accept|return|void|snooze --log <目录> <N> ...',
+    desc: '所有黑板状态变更写入只追加 JSON Lines 事件日志（events-*.jsonl），单调 seq 永不重排，支持幂等键防重入与归档键防复用。',
+    chips: ['events-*.jsonl', '幂等 --key', '撕裂尾行容错']
+  },
+  {
+    cat: 'log', title: '内环回执（含阻塞退出码 10）', role: 'both', roleLabel: 'Hub / Unit',
+    cmd: 'octoscode olp card|remote ack <N> done|wontdo|blocked <说明> [--fail-on-blocked]',
+    desc: '记录内环完成/拒做/阻塞回执。开启 --fail-on-blocked 或 OLP_FAIL_ON_BLOCKED=1 时，blocked 落盘成功后返回专用退出码 10，避免与日志 I/O 错（4）混淆。',
+    chips: ['NEW', 'exit 10', '全角括号校验']
+  },
+  {
+    cat: 'log', title: '有界压缩与完整历史', role: 'hub', roleLabel: 'Hub / 大外环',
+    cmd: 'octoscode olp log compact|history <日志目录>',
+    desc: '将已了结卡及冗余旧 unit_state/tuned/relayed 迁入 archive/ 与 base.jsonl（流式读取），日常命令只读在用段，彻底告别 7MB Markdown 黑板膨胀。',
+    chips: ['有界压缩', '流式 base.jsonl', '归档键保护']
+  },
+  {
+    cat: 'log', title: 'Markdown 导入 / 只读渲染 / 旧板归档', role: 'hub', roleLabel: 'Hub / 大外环',
+    cmd: 'octoscode olp board import|render|archive|inbox|summary|append|watch',
+    desc: '一次性将旧 Markdown 黑板导入事件日志，并用 board render 输出只读 Markdown 视图平滑过渡；board::heading 精准过滤 ### 06:14Z 与 ### 411.2 误匹配。',
+    chips: ['平滑迁移双轨', '防标题误匹配', '收件箱视图']
+  },
+  // Dispatch & Remote
+  {
+    cat: 'dispatch', title: '一步派卡与 auto 自动选机', role: 'hub', roleLabel: 'Hub / 大外环',
+    cmd: 'octoscode olp card dispatch <单元|auto> --log <目录> --title T [--policy ...] [--samples ...]',
+    desc: '合并健康检查、复验方核对、单元空闲检查与写日志；auto 模式自动选机并支持外部策略/Relax 热进化与重试幂等（dispatch:auto:<hash>）。',
+    chips: ['NEW', 'auto 重试幂等', '支持 policy/replay', '拒 --impl/--review agy']
+  },
+  {
+    cat: 'dispatch', title: '单元收件箱与自动值守唤醒', role: 'unit', roleLabel: 'Unit / 内环单元',
+    cmd: 'octoscode olp remote inbox|watch <窗格> [--typed]',
+    desc: '单元拉取待领卡，watch 在窗格空闲时注入固定唤醒句并等待 agent 进入 working；支持超时催办、undelivered 上报，且启动与投递前自动拦截 agy 窗格。',
+    chips: ['投递回执', '自动催办', '拦截 agy 窗格']
+  },
+  {
+    cat: 'dispatch', title: '进度上报、用量去重与受限 SSH 入口', role: 'unit', roleLabel: 'Unit / 内环单元',
+    cmd: 'octoscode olp remote progress|usage|question|mirror|serve-log',
+    desc: '上报 claimed / review / rework 进度节点与带 --key 幂等的 token/费用用量；Hub 端通过 ssh authorized_keys 强制命令 serve-log 隔离每台单元写权限。',
+    chips: ['usage --key 幂等', '受限 SSH 隔离', '原子状态写盘']
+  },
+  // Unit & Security
+  {
+    cat: 'unit', title: '单元注册、心跳防重放与健康检查', role: 'both', roleLabel: 'Hub / Unit',
+    cmd: 'octoscode olp unit register|heartbeat|receive|status|check|where|set-state',
+    desc: '支持 --nonce / --expect-nonce、±120s sent_at 时钟偏斜与单调锁防重放、plugin: 插件前缀防冒充、Hub 必填项核验（--cluster 仅需 disk）。',
+    chips: ['NEW', 'nonce 防重放', '±120s 时钟校验', 'plugin: 防冒充']
+  },
+  {
+    cat: 'unit', title: 'Pi 与 Codex 生产级 fail-closed 权限探测', role: 'unit', roleLabel: 'Unit / 内环单元',
+    cmd: 'octoscode olp unit heartbeat --unit U --require agent,disk,full --strict-codex',
+    desc: 'Pi 读取 pi-launch/<pid>.json（核 PID、mtime、pi_dir、参数白名单、--session cwd 与扩展/配置门禁）；Codex 严格模式核 bypass、resume、exec 与白名单 -c 键。',
+    chips: ['NEW', 'Pi tool-gates', '严格 Codex', '100% 生产对齐']
+  },
+  {
+    cat: 'unit', title: '只读窗格卫生巡检', role: 'unit', roleLabel: 'Unit / 内环单元',
+    cmd: 'octoscode olp unit panes [--json] [--strict-codex]',
+    desc: '汇总 herdr 下所有窗格的 kind/status/permission 与 attention 标记（含 octoscode 后端权限关联与 agy 标红 disallowed），严格只读绝不隐式杀窗格。',
+    chips: ['NEW', '严格只读', 'JSON 可脚本化']
+  },
+  {
+    cat: 'unit', title: '4 层 agy 内环禁用安全护栏', role: 'both', roleLabel: '全链护栏',
+    cmd: '内置自动生效（heartbeat / evaluate / dispatch / remote watch）',
+    desc: '遵守 Google Antigravity 消费级条款第 6 条：自动剔除/拒绝 agy/antigravity/antigravity-cli 作为内环或复验方，避免触发第三方编排封号。',
+    chips: ['GUARD', '4 层纵深防护', '零配置生效']
+  },
+  // Review & Repo
+  {
+    cat: 'review', title: 'Hub 裸仓与 pre-receive 复验推送门禁', role: 'both', roleLabel: 'Hub / Unit',
+    cmd: 'octoscode olp repo init|serve|connect-local|push|status|promote',
+    desc: '单元必须复验通过后经 olp repo push <N> --verified-by <署名> 推送 task/N（sha 必须等于分支头），裸 git push 直接被 pre-receive 拒收；采认后由 promote 推 GitHub。',
+    chips: ['pre-receive 硬门禁', 'sha 绑定', '防未审推送']
+  },
+  {
+    cat: 'review', title: '行为证据对抗互审框架', role: 'both', roleLabel: 'Hub / Unit',
+    cmd: 'octoscode olp review init|freeze|challenge|cross|status|classify|cargo|monitor',
+    desc: '面向复杂 PR 的结构化证据互审工作流：冻结基线、提交反例挑战、跨模型交叉裁定与 cargo 执行适配，拒绝凭空声称已验证。',
+    chips: ['证据冻结', '反例挑战', '跨模型互审']
+  },
+  {
+    cat: 'review', title: '内环同步提问 MCP 信道', role: 'both', roleLabel: 'Hub / Unit',
+    cmd: 'octoscode olp ask mcp|serve|list|show|answer',
+    desc: '为内环提供 ask_outer 与 report_blocked MCP 工具，卡住时可向大外环同步提问或在超时后优雅降级，不无限阻塞。',
+    chips: ['MCP 信道', '超时降级', '审计落盘']
+  },
+  // Federation
+  {
+    cat: 'relay', title: '两层联邦集群拆卡、汇总交付与批量转报', role: 'fed', roleLabel: '下级集群 Hub',
+    cmd: 'octoscode olp relay init|open|status|deliver|watch',
+    desc: '下级 Hub（如 city-b）以单个单元接入上级，用 relay open 拆给本地单元，采认后 relay deliver --ack 合并成单条 task/N 推回上级，并用单次 usage-batch 转报全部用量。',
+    chips: ['两层联邦', 'usage-batch 批量转报', '重复交付拒收']
+  },
+  // Metrics & Self-Evolution
+  {
+    cat: 'evo', title: '全链路交付指标（含领卡到首进展）', role: 'ro', roleLabel: '只读观察',
+    cmd: 'octoscode olp log metrics <日志目录> [--by unit|impl|week|cluster] [--cards] [--json]',
+    desc: '统计每张卡与聚合分位（p50/p90）：派→采、等认领、领卡到首进展（to_first_progress，跳过 undelivered）、单元在做、等外环裁决、一次通过率与用量。',
+    chips: ['NEW', 'to_first_progress', '按单元/集群分组']
+  },
+  {
+    cat: 'evo', title: '停滞哨与 Relax 外部策略热进化', role: 'hub', roleLabel: 'Hub / 大外环',
+    cmd: 'octoscode olp board stall <日志> [--policy 命令 | --policy-crate 目录] [--samples F] [--replay F]',
+    desc: '检测“有卡未结 + 无内环在工作 + 日志静默”并支持外挂可执行命令或 Relax JIT Rust 策略包，配合 --samples 与 --replay 做离线差分验收。',
+    chips: ['Relax JIT', '进程组超时回收', '>1MiB 截断拒收']
+  },
+  {
+    cat: 'evo', title: '症状诊断、自适应阈值与进化采集', role: 'ro', roleLabel: '只读 / 调优',
+    cmd: 'octoscode olp log symptoms | tune list|set|replay|auto | evo harvest|retro|metrics|index|skeleton',
+    desc: '自动识别交付退化症状，支持 tune 阈值回放试改（变差自动撤回），并通过 evo 从摩擦信号提炼 FLAW 索引与契约骨架。',
+    chips: ['窗口退化检测', '自动回退', 'FLAW 进化闭环']
+  },
+  // Outer & Keepalive
+  {
+    cat: 'outer', title: 'OS 独占主审权锁（死亡耦合）', role: 'hub', roleLabel: 'Hub / 大外环',
+    cmd: 'octoscode olp duty hold|check|lease',
+    desc: '防止多外环脑裂：Linux 经 PR_SET_PDEATHSIG、macOS 经持锁守护进程实现“wrapper 亡则 agent 必亡”的硬主审权锁。',
+    chips: ['R7 主审权锁', 'macOS / Linux', '防脑裂']
+  },
+  {
+    cat: 'outer', title: '外环自动拉起、守护与系统保活', role: 'both', roleLabel: 'Hub / Unit',
+    cmd: 'octoscode olp outer supervise|install | keepalive doctor|install|render | guard watch|forward',
+    desc: '外环挂掉且主审锁空出时自动在窗格里重新 hold 拉起；keepalive 支持一键生成/安装 macOS launchd 与 Linux systemd 保活任务。',
+    chips: ['launchd / systemd', '外环自愈', '负哨转发']
+  },
+  // Ops & Scaffolding
+  {
+    cat: 'ops', title: '一键铺设脚手架与全链路自检', role: 'both', roleLabel: '部署 / 排障',
+    cmd: 'octoscode olp init [目录] | skill install | doctor [--repo R] [--work W] [--json] | id alloc',
+    desc: '快速初始化项目 OctoLoop 脚手架与 /octoloop 技能入口；doctor 一键核查 git hook、保活任务、ssh 强制命令是否漂移或损坏。',
+    chips: ['快速接入', '漂移自检', 'JSON 输出']
+  }
+];
+
+let activeCat = 'all';
+const tabsEl = document.getElementById('tabs');
+const gridEl = document.getElementById('grid');
+const searchEl = document.getElementById('search');
+const countEl = document.getElementById('match-count');
+
+function esc(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderTabs() {
+  tabsEl.innerHTML = CATEGORIES.map(c =>
+    `<button class="tab ${c.id === activeCat ? 'active' : ''}" data-cat="${c.id}">${esc(c.label)}</button>`
+  ).join('');
+}
+
+function renderGrid() {
+  const q = searchEl.value.trim().toLowerCase();
+  const list = FEATURES.filter(f => {
+    if (activeCat !== 'all' && f.cat !== activeCat) return false;
+    if (!q) return true;
+    return (f.title + ' ' + f.cmd + ' ' + f.desc + ' ' + f.chips.join(' ')).toLowerCase().includes(q);
+  });
+  countEl.textContent = `当前显示 ${list.length} / ${FEATURES.length} 个核心功能模块`;
+  gridEl.innerHTML = list.map((f, idx) => `
+    <article class="fcard">
+      <div class="fcard-top">
+        <div class="fcard-title">${esc(f.title)}</div>
+        <span class="role-tag role-${f.role}">${esc(f.roleLabel)}</span>
+      </div>
+      <div class="cmd-line">
+        <span>${esc(f.cmd)}</span>
+        <button class="copy-btn" data-copy="${esc(f.cmd)}">复制</button>
+      </div>
+      <p class="fcard-desc">${esc(f.desc)}</p>
+      <div class="chips">
+        ${f.chips.map(ch => {
+          const cls = ch === 'NEW' ? 'chip new' : ch === 'GUARD' ? 'chip guard' : 'chip';
+          return `<span class="${cls}">${esc(ch)}</span>`;
+        }).join('')}
+      </div>
+    </article>
+  `).join('');
+}
+
+window.jumpCat = function(catId) {
+  activeCat = catId;
+  renderTabs();
+  renderGrid();
+  document.getElementById('catalog').scrollIntoView({ behavior: 'smooth', block: 'start' });
+};
+
+tabsEl.addEventListener('click', e => {
+  const btn = e.target.closest('[data-cat]');
+  if (!btn) return;
+  activeCat = btn.dataset.cat;
+  renderTabs();
+  renderGrid();
+});
+
+searchEl.addEventListener('input', renderGrid);
+
+gridEl.addEventListener('click', e => {
+  const btn = e.target.closest('[data-copy]');
+  if (!btn) return;
+  navigator.clipboard?.writeText(btn.dataset.copy).then(() => {
+    const old = btn.textContent;
+    btn.textContent = '已复制';
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  });
+});
+
+renderTabs();
+renderGrid();
+</script>
+</body>
+</html>

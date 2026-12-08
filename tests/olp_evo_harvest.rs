@@ -45,7 +45,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn fixtures(tag: &str) -> PathBuf {
-    repo_root().join("fixtures/evolution").join(tag)
+    repo_root().join(".fixtures/evolution").join(tag)
 }
 
 fn script() -> PathBuf {
@@ -1516,7 +1516,7 @@ fn olp_evo_harvest_unknown_kind_does_not_trigger() {
 #[test]
 
 fn olp_evo_records_dir_frontmatter_is_valid() {
-    let dir = repo_root().join("knowledge/context/evolution");
+    let dir = repo_root().join(".knowledge/context/evolution");
     for name in ["README.md", "FLAW-template.md", "memory.md", "operators.md"] {
         assert!(dir.join(name).exists(), "missing {name}");
     }

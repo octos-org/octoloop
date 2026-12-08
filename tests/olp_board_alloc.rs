@@ -542,7 +542,7 @@ fn evo_skeleton_fails_before_write_when_tools_missing() {
 
     let out = Command::new("/bin/bash")
         .arg(script("olp-evo-spec-skeleton.sh"))
-        .arg(repo_root().join("fixtures/evolution/skeleton/FLAW-sample.md"))
+        .arg(repo_root().join(".fixtures/evolution/skeleton/FLAW-sample.md"))
         .arg("--out")
         .arg(&target)
         .env("PATH", &sealed)
@@ -581,7 +581,7 @@ fn evo_skeleton_out_works_with_minimal_path() {
     let target = dir.path().join("out/skeleton.spec.md");
     let out = Command::new("/bin/bash")
         .arg(script("olp-evo-spec-skeleton.sh"))
-        .arg(repo_root().join("fixtures/evolution/skeleton/FLAW-sample.md"))
+        .arg(repo_root().join(".fixtures/evolution/skeleton/FLAW-sample.md"))
         .arg("--out")
         .arg(&target)
         .env("PATH", MINIMAL_PATH)
