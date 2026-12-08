@@ -238,40 +238,32 @@ fn olp_commands_json_is_the_catalog_and_help_json_does_not_run() {
 #[test]
 fn olp_bundle_matches_the_repository_and_is_reused() {
     let sb = Sb::new();
-    // `unit` is Rust now; the legacy switch still runs its script, and with
-    // it unpacks the bundle.
-    let legacy = [("OCTOSCODE_OLP_LEGACY".to_string(), "1".to_string())];
-    let out = sb.olp_env(&["unit", "status"], "", &legacy);
+    // `skill install --to` unpacks the doc/skill bundle and records it.
+    let target = sb.p("agent/SKILL.md");
+    let to = target.to_str().unwrap();
+    let out = sb.olp(&["skill", "install", "--to", to], "");
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out).trim(), "没有登记任何单元");
     let bundle = sb.bundle();
-    for rel in [
-        "scripts/olp-unit.py",
-        "scripts/olp-board-append.sh",
-        "scripts/olp-hub-guard.sh",
-        "scripts/olp-evo-lib.py",
-        "docs/OCTOLOOP_AGENTS.zh-CN.md",
-        "skills/octoloop/AGENTS.md",
-    ] {
+    for rel in ["docs/OCTOLOOP_AGENTS.zh-CN.md", "skills/octoloop/AGENTS.md"] {
         assert_eq!(
             std::fs::read(bundle.join(rel)).unwrap(),
             std::fs::read(repo_root().join(rel)).unwrap(),
             "{rel} differs from the repository"
         );
     }
-    // A second run reuses the same directory.
-    let before = std::fs::metadata(bundle.join("scripts/olp-unit.py"))
+    // A second run reuses the same directory without rewriting bundled files.
+    let before = std::fs::metadata(bundle.join("skills/octoloop/AGENTS.md"))
         .unwrap()
         .modified()
         .unwrap();
     assert!(
-        sb.olp_env(&["unit", "status"], "", &legacy)
+        sb.olp(&["skill", "install", "--to", to, "--force"], "")
             .status
             .success()
     );
     assert_eq!(sb.bundle(), bundle);
     assert_eq!(
-        std::fs::metadata(bundle.join("scripts/olp-unit.py"))
+        std::fs::metadata(bundle.join("skills/octoloop/AGENTS.md"))
             .unwrap()
             .modified()
             .unwrap(),

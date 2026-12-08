@@ -10,12 +10,8 @@
 mod olp_env;
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-
-fn scripts() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts")
-}
 
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -35,20 +31,23 @@ fn has_flock() -> bool {
 }
 
 fn run(dir: &Path, program: &str, args: &[&str], stdin: &str) -> Output {
-    let mut cmd = if let Some(words) = program.strip_prefix("olp ") {
-        // A command that has moved to Rust.
-        let mut c = Command::new(env!("CARGO_BIN_EXE_octoloop"));
-        c.arg("olp").args(words.split(' '));
-        c
-    } else if program.ends_with(".py") {
-        let mut c = Command::new("python3");
-        c.arg("-B").arg(scripts().join(program));
-        c
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_octoloop"));
+    if let Some(words) = program.strip_prefix("olp ") {
+        cmd.arg("olp").args(words.split(' '));
     } else {
-        let mut c = Command::new("bash");
-        c.arg(scripts().join(program));
-        c
-    };
+        let words: &[&str] = match program {
+            "olp-inbox.py" => &["olp", "inbox"],
+            "olp-unit.py" => &["olp", "unit"],
+            "olp-dispatch.py" => &["olp", "card", "dispatch"],
+            "olp-board-archive.py" => &["olp", "board", "archive"],
+            "olp-board-append.sh" => &["olp", "board", "append"],
+            "olp-git-hub.py" => &["olp", "repo"],
+            "olp-task-push.sh" => &["olp", "repo", "push"],
+            "olp-local-pr.py" => &["olp", "pr"],
+            other => panic!("unmapped program in test: {other}"),
+        };
+        cmd.args(words);
+    }
     let mut child = cmd
         .args(args)
         .current_dir(dir)
@@ -285,10 +284,10 @@ fn v3_verification_record_names_several_reviewers_and_archive_keeps_roles() {
         .success()
     );
     let work = d.join("work");
-    let out = Command::new("python3")
-        .arg("-B")
-        .arg(scripts().join("olp-git-hub.py"))
+    let out = Command::new(env!("CARGO_BIN_EXE_octoloop"))
         .args([
+            "olp",
+            "repo",
             "connect-local",
             "--unit",
             "m07",
@@ -307,9 +306,15 @@ fn v3_verification_record_names_several_reviewers_and_archive_keeps_roles() {
     std::fs::write(work.join("README.md"), "y\n").unwrap();
     assert!(git(&work, &["commit", "-qam", "task 1"]).status.success());
 
-    let out = Command::new("bash")
-        .arg(scripts().join("olp-task-push.sh"))
-        .args(["1", "--verified-by", "m07-codex+octoscode"])
+    let out = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+        .args([
+            "olp",
+            "repo",
+            "push",
+            "1",
+            "--verified-by",
+            "m07-codex+octoscode",
+        ])
         .current_dir(&work)
         .output()
         .unwrap();
@@ -350,9 +355,8 @@ fn v3_verification_record_names_several_reviewers_and_archive_keeps_roles() {
             .status
             .success()
     );
-    let out = Command::new("bash")
-        .arg(scripts().join("olp-task-push.sh"))
-        .args(["1", "--verified-by", "m07-codex"])
+    let out = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+        .args(["olp", "repo", "push", "1", "--verified-by", "m07-codex"])
         .current_dir(&raw)
         .output()
         .unwrap();

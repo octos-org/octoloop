@@ -11,10 +11,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -406,9 +402,8 @@ unit: m07
 }
 
 fn inbox_json(board: &Path, args: &[&str]) -> serde_json::Value {
-    let out = Command::new("python3")
-        .arg("-B")
-        .arg(repo_root().join("scripts/olp-inbox.py"))
+    let out = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+        .args(["olp", "inbox"])
         .arg(board)
         .args(["--json", "--today", "2026-11-18"])
         .args(args)
@@ -642,8 +637,8 @@ fn board_archive_serialises_with_board_append() {
         .map(|i| {
             let board = board.clone();
             std::thread::spawn(move || {
-                let mut child = Command::new("bash")
-                    .arg(repo_root().join("scripts/olp-board-append.sh"))
+                let mut child = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+                    .args(["olp", "board", "append"])
                     .arg(&board)
                     .stdin(Stdio::piped())
                     .spawn()

@@ -14,10 +14,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-fn scripts() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts")
-}
-
 fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -102,25 +98,27 @@ impl Box1 {
     }
 
     fn cmd(&self, program: &str) -> Command {
-        let moved = match program {
-            "olp-board-remote.py" => Some(["olp", "remote"].as_slice()),
-            "olp-dispatch.py" => Some(["olp", "card", "dispatch"].as_slice()),
-            _ => None,
+        let (words, backend): (&[&str], Option<&str>) = match program {
+            "olp-board-remote.py" => (&["olp", "remote"], None),
+            "olp-dispatch.py" => (&["olp", "card", "dispatch"], None),
+            "olp-git-hub.py" => (&["olp", "repo"], None),
+            "olp-task-push.sh" => (&["olp", "repo", "push"], None),
+            "olp-unit.py" => (&["olp", "unit"], None),
+            "olp-inbox.py" => (&["olp", "inbox"], None),
+            "olp-answer.py" => (&["olp", "ask"], None),
+            "olp-board-append.sh" => (&["olp", "board", "append"], None),
+            "olp-board-archive.py" => (&["olp", "board", "archive"], None),
+            "olp-local-pr.py" => (&["olp", "pr"], None),
+            "olp-alert-forward.py" => (&["olp", "alert"], None),
+            "olp-launchd.py" => (&["olp", "keepalive"], Some("launchd")),
+            "olp-systemd.py" => (&["olp", "keepalive"], Some("systemd")),
+            other => panic!("unmapped program in test: {other}"),
         };
-        let mut cmd = if let Some(words) = moved {
-            // Moved to Rust: the same actions under `octoscode olp`.
-            let mut c = Command::new(env!("CARGO_BIN_EXE_octoloop"));
-            c.args(words);
-            c
-        } else if program.ends_with(".py") {
-            let mut c = Command::new("python3");
-            c.arg("-B").arg(scripts().join(program));
-            c
-        } else {
-            let mut c = Command::new("bash");
-            c.arg(scripts().join(program));
-            c
-        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_octoloop"));
+        cmd.args(words);
+        if let Some(b) = backend {
+            cmd.env("OLP_KEEPALIVE_BACKEND", b);
+        }
         cmd.env("OLP_SSH", self.p("ssh"))
             .env("OLP_HERDR", self.p("herdr"))
             .env("OLP_UNITS_DIR", self.p("outer/units"))
@@ -349,9 +347,8 @@ fn single_machine_pushes_go_through_serve_with_the_unit_id() {
 
     // The verifier's push is accepted and recorded on the board with the
     // unit id the remote was connected with.
-    let out = Command::new("bash")
-        .arg(scripts().join("olp-task-push.sh"))
-        .args(["1", "--verified-by", "m01-ver"])
+    let out = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+        .args(["olp", "repo", "push", "1", "--verified-by", "m01-ver"])
         .current_dir(&work)
         .output()
         .unwrap();
@@ -483,8 +480,8 @@ fn single_machine_heartbeat_job_hands_the_beat_to_the_local_hub() {
         assert!(out.status.success(), "{tool}: {}", stderr(&out));
         let job = std::fs::read_to_string(dir.join(file)).unwrap();
         assert!(
-            job.contains("olp-unit.py heartbeat --unit m01 | python3 -B")
-                && job.contains("olp-unit.py receive --unit m01"),
+            job.contains("olp unit heartbeat --unit m01 | ")
+                && job.contains("olp unit receive --unit m01"),
             "{tool}: {job}"
         );
         assert!(!job.contains("ssh "), "{tool}: {job}");

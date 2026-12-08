@@ -20,8 +20,8 @@ use std::process::Command;
 
 const CARD_EN: &str = include_str!("../../docs/OCTOLOOP_AGENTS.md");
 const CARD_ZH: &str = include_str!("../../docs/OCTOLOOP_AGENTS.zh-CN.md");
-const SENTINEL: &str = include_str!("../../scripts/olp-watch-board.sh");
-const APPENDER: &str = include_str!("../../scripts/olp-board-append.sh");
+const SENTINEL: &str = "#!/bin/sh\nexec octoloop board watch \"$@\"\n";
+const APPENDER: &str = "#!/bin/sh\nexec octoloop board append \"$@\"\n";
 const SKILL_BODY: &str = include_str!("../../skills/octoloop/AGENTS.md");
 
 const LOOP_MD: &str = "# 维护循环(内环 master 每轮唤醒执行)

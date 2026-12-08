@@ -14,142 +14,12 @@
 //! than a script inside one version's directory; `olp-bundle/current` links
 //! to the directory of the binary that ran last (the skill reads it).
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
 /// Everything the scripts read, at the path they read it from.
 const BUNDLE: &[(&str, &[u8])] = &[
-    (
-        "scripts/olp-alert-forward.py",
-        include_bytes!("../../scripts/olp-alert-forward.py"),
-    ),
-    (
-        "scripts/olp-answer.py",
-        include_bytes!("../../scripts/olp-answer.py"),
-    ),
-    (
-        "scripts/olp-board-append.sh",
-        include_bytes!("../../scripts/olp-board-append.sh"),
-    ),
-    (
-        "scripts/olp-board-archive.py",
-        include_bytes!("../../scripts/olp-board-archive.py"),
-    ),
-    (
-        "scripts/olp-board-remote.py",
-        include_bytes!("../../scripts/olp-board-remote.py"),
-    ),
-    (
-        "scripts/olp-cli-lib.py",
-        include_bytes!("../../scripts/olp-cli-lib.py"),
-    ),
-    (
-        "scripts/olp-dispatch.py",
-        include_bytes!("../../scripts/olp-dispatch.py"),
-    ),
-    (
-        "scripts/olp-doctor.py",
-        include_bytes!("../../scripts/olp-doctor.py"),
-    ),
-    (
-        "scripts/olp-evo-harvest.sh",
-        include_bytes!("../../scripts/olp-evo-harvest.sh"),
-    ),
-    (
-        "scripts/olp-evo-index.sh",
-        include_bytes!("../../scripts/olp-evo-index.sh"),
-    ),
-    (
-        "scripts/olp-evo-lib.py",
-        include_bytes!("../../scripts/olp-evo-lib.py"),
-    ),
-    (
-        "scripts/olp-evo-metrics.sh",
-        include_bytes!("../../scripts/olp-evo-metrics.sh"),
-    ),
-    (
-        "scripts/olp-evo-retro.sh",
-        include_bytes!("../../scripts/olp-evo-retro.sh"),
-    ),
-    (
-        "scripts/olp-evo-spec-skeleton.sh",
-        include_bytes!("../../scripts/olp-evo-spec-skeleton.sh"),
-    ),
-    (
-        "scripts/olp-outer.py",
-        include_bytes!("../../scripts/olp-outer.py"),
-    ),
-    (
-        "scripts/olp-git-hub.py",
-        include_bytes!("../../scripts/olp-git-hub.py"),
-    ),
-    (
-        "scripts/olp-hub-guard.sh",
-        include_bytes!("../../scripts/olp-hub-guard.sh"),
-    ),
-    (
-        "scripts/olp-id-alloc.sh",
-        include_bytes!("../../scripts/olp-id-alloc.sh"),
-    ),
-    (
-        "scripts/olp-inbox.py",
-        include_bytes!("../../scripts/olp-inbox.py"),
-    ),
-    (
-        "scripts/olp-init.sh",
-        include_bytes!("../../scripts/olp-init.sh"),
-    ),
-    (
-        "scripts/olp-install-skill.sh",
-        include_bytes!("../../scripts/olp-install-skill.sh"),
-    ),
-    (
-        "scripts/olp-launchd.py",
-        include_bytes!("../../scripts/olp-launchd.py"),
-    ),
-    (
-        "scripts/olp-local-pr.py",
-        include_bytes!("../../scripts/olp-local-pr.py"),
-    ),
-    (
-        "scripts/olp-preflight.sh",
-        include_bytes!("../../scripts/olp-preflight.sh"),
-    ),
-    (
-        "scripts/olp-review-evidence-cargo.py",
-        include_bytes!("../../scripts/olp-review-evidence-cargo.py"),
-    ),
-    (
-        "scripts/olp-review-evidence.py",
-        include_bytes!("../../scripts/olp-review-evidence.py"),
-    ),
-    (
-        "scripts/olp-review-monitor.py",
-        include_bytes!("../../scripts/olp-review-monitor.py"),
-    ),
-    (
-        "scripts/olp-summary.py",
-        include_bytes!("../../scripts/olp-summary.py"),
-    ),
-    (
-        "scripts/olp-systemd.py",
-        include_bytes!("../../scripts/olp-systemd.py"),
-    ),
-    (
-        "scripts/olp-task-push.sh",
-        include_bytes!("../../scripts/olp-task-push.sh"),
-    ),
-    (
-        "scripts/olp-unit.py",
-        include_bytes!("../../scripts/olp-unit.py"),
-    ),
-    (
-        "scripts/olp-watch-board.sh",
-        include_bytes!("../../scripts/olp-watch-board.sh"),
-    ),
     (
         "docs/OCTOLOOP_AGENTS.md",
         include_bytes!("../../docs/OCTOLOOP_AGENTS.md"),
@@ -225,23 +95,12 @@ const BUNDLE: &[(&str, &[u8])] = &[
     ),
 ];
 
-/// Scripts in `scripts/` that are deliberately not in the bundle: a Windows
-/// build diagnostic unrelated to OctoLoop, and the archived MCP prototype
-/// (the server is `octoscode olp ask mcp`). A test keeps this list honest.
-pub const NOT_BUNDLED: &[&str] = &["olp-cross-check-diagnostic.sh", "olp-mcp-server.py"];
-
 /// What a command runs.
 enum Target {
-    /// Runs `crate::olp::keepalive::run` in Rust; falls back to this platform's
-    /// service-manager script only when `OCTOSCODE_OLP_LEGACY=1`.
-    Keepalive,
     /// A command that is already Rust: re-enter the dispatcher.
     Native(&'static str, &'static [&'static str]),
-    /// A command written in Rust from the start (`src/olp/`).
+    /// A command written in Rust (`src/olp/`).
     Rust(fn(&[String]) -> i32),
-    /// A command moved to Rust (`src/olp/`), with the script it replaced.
-    /// `OCTOSCODE_OLP_LEGACY=1` runs the script instead, for one release.
-    Moved(fn(&[String]) -> i32, &'static str),
 }
 
 struct Entry {
@@ -257,26 +116,13 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "init",
         action: None,
-        target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                // The script works on its current directory.
-                let (dir, rest) = match argv.split_first() {
-                    Some((d, r)) if !d.starts_with('-') => (PathBuf::from(d), r),
-                    _ => (PathBuf::from("."), argv),
-                };
-                return run_script("olp-init.sh", &[], rest, Some(&dir));
-            }
-            crate::olp::init::init(argv)
-        }),
+        target: Target::Rust(crate::olp::init::init),
         help: "铺 OctoLoop 脚手架:olp init [目录]",
     },
     Entry {
         group: "skill",
         action: Some("install"),
         target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script("olp-install-skill.sh", &[], argv, None);
-            }
             // The protocol text lives in this binary's tool directory.
             match bundle_dir() {
                 Ok(dir) => crate::olp::init::skill_install(argv, &dir),
@@ -291,19 +137,19 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "doctor",
         action: None,
-        target: Target::Moved(crate::olp::doctor::run, "olp-doctor.py"),
+        target: Target::Rust(crate::olp::doctor::run),
         help: "检查钩子、保活任务、ssh 强制命令等处写下的命令还能不能用:olp doctor [--repo R] [--work W] [--json]",
     },
     Entry {
         group: "board",
         action: Some("append"),
-        target: Target::Moved(crate::olp::append::board_append, "olp-board-append.sh"),
+        target: Target::Rust(crate::olp::append::board_append),
         help: "在锁内向黑板追加(分配 {N}、按键去重)",
     },
     Entry {
         group: "board",
         action: Some("inbox"),
-        target: Target::Moved(crate::olp::inbox::run, "olp-inbox.py"),
+        target: Target::Rust(crate::olp::inbox::run),
         help: "收件箱:等谁决定的卡;--units 看单元占用",
     },
     Entry {
@@ -315,25 +161,25 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "board",
         action: Some("archive"),
-        target: Target::Moved(crate::olp::archive::run, "olp-board-archive.py"),
+        target: Target::Rust(crate::olp::archive::run),
         help: "归档已了结的卡,留编号桩",
     },
     Entry {
         group: "board",
         action: Some("watch"),
-        target: Target::Moved(crate::olp::sentinel::run, "olp-watch-board.sh"),
+        target: Target::Rust(crate::olp::sentinel::run),
         help: "板面侦听哨",
     },
     Entry {
         group: "board",
         action: Some("summary"),
-        target: Target::Moved(crate::olp::summary::run, "olp-summary.py"),
+        target: Target::Rust(crate::olp::summary::run),
         help: "汇总进展,交给项目全景台",
     },
     Entry {
         group: "id",
         action: Some("alloc"),
-        target: Target::Moved(crate::olp::append::id_alloc, "olp-id-alloc.sh"),
+        target: Target::Rust(crate::olp::append::id_alloc),
         help: "按自然键分配黑板以外的编号",
     },
     Entry {
@@ -423,13 +269,13 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "card",
         action: Some("dispatch"),
-        target: Target::Moved(crate::olp::dispatch::run, "olp-dispatch.py"),
+        target: Target::Rust(crate::olp::dispatch::run),
         help: "一步派卡(查健康、查复验方、查空闲、写入);--log 事件日志,--board Markdown 板",
     },
     Entry {
         group: "unit",
         action: None,
-        target: Target::Moved(crate::olp::unit::run, "olp-unit.py"),
+        target: Target::Rust(crate::olp::unit::run),
         help: "单元:register / set-state / status / check / where / receive / heartbeat",
     },
     Entry {
@@ -499,95 +345,55 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "remote",
         action: None,
-        target: Target::Moved(crate::olp::mdremote::run, "olp-board-remote.py"),
+        target: Target::Rust(crate::olp::mdremote::run),
         help: "单元写 hub 的黑板:append / ack / flush / queue / mirror / serve",
     },
     Entry {
         group: "repo",
         action: Some("init"),
-        target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script("olp-git-hub.py", &["init"], argv, None);
-            }
-            crate::olp::repo::run("init", argv)
-        }),
+        target: Target::Rust(|argv| crate::olp::repo::run("init", argv)),
         help: "建或刷新 hub 的本地仓库与钩子",
     },
     Entry {
         group: "repo",
         action: Some("serve"),
-        target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script("olp-git-hub.py", &["serve"], argv, None);
-            }
-            crate::olp::repo::run("serve", argv)
-        }),
+        target: Target::Rust(|argv| crate::olp::repo::run("serve", argv)),
         help: "ssh 强制命令:单元推拉 hub 仓库",
     },
     Entry {
         group: "repo",
         action: Some("connect-local"),
-        target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script("olp-git-hub.py", &["connect-local"], argv, None);
-            }
-            crate::olp::repo::run("connect-local", argv)
-        }),
+        target: Target::Rust(|argv| crate::olp::repo::run("connect-local", argv)),
         help: "单机部署:把克隆的 hub 远程接到本机仓库",
     },
     Entry {
         group: "repo",
         action: Some("push"),
-        target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script("olp-task-push.sh", &[], argv, None);
-            }
-            crate::olp::localpr::run("push", argv)
-        }),
+        target: Target::Rust(|argv| crate::olp::localpr::run("push", argv)),
         help: "复验通过后推送 task/N",
     },
     Entry {
         group: "repo",
         action: Some("status"),
-        target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script("olp-local-pr.py", &["status"], argv, None);
-            }
-            crate::olp::localpr::run("status", argv)
-        }),
+        target: Target::Rust(|argv| crate::olp::localpr::run("status", argv)),
         help: "本地 PR 状态",
     },
     Entry {
         group: "repo",
         action: Some("promote"),
-        target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script("olp-local-pr.py", &["promote"], argv, None);
-            }
-            crate::olp::localpr::run("promote", argv)
-        }),
+        target: Target::Rust(|argv| crate::olp::localpr::run("promote", argv)),
         help: "采认后推 GitHub",
     },
     Entry {
         group: "repo",
         action: Some("hook"),
-        target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script("olp-git-hub.py", &["hook"], argv, None);
-            }
-            crate::olp::repo::run("hook", argv)
-        }),
+        target: Target::Rust(|argv| crate::olp::repo::run("hook", argv)),
         help: "(由 git 调用)",
     },
     Entry {
         group: "repo",
         action: Some("local-pack"),
-        target: Target::Rust(|argv| {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script("olp-git-hub.py", &["local-pack"], argv, None);
-            }
-            crate::olp::repo::run("local-pack", argv)
-        }),
+        target: Target::Rust(|argv| crate::olp::repo::run("local-pack", argv)),
         help: "(由 git 调用)",
     },
     Entry {
@@ -599,7 +405,7 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "ask",
         action: None,
-        target: Target::Moved(crate::olp::answer::run, "olp-answer.py"),
+        target: Target::Rust(crate::olp::answer::run),
         help: "提问:list / show / answer(hub),serve(单元)",
     },
     Entry {
@@ -611,19 +417,19 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "guard",
         action: Some("forward"),
-        target: Target::Moved(crate::olp::forward::run, "olp-alert-forward.py"),
+        target: Target::Rust(crate::olp::forward::run),
         help: "把守护的告警作为负哨送到 hub",
     },
     Entry {
         group: "keepalive",
         action: None,
-        target: Target::Keepalive,
+        target: Target::Rust(crate::olp::keepalive::run),
         help: "保活:doctor / heartbeat / install / uninstall / list / render(macOS launchd,Linux systemd)",
     },
     Entry {
         group: "outer",
         action: None,
-        target: Target::Moved(crate::olp::outer::run, "olp-outer.py"),
+        target: Target::Rust(crate::olp::outer::run),
         help: "外环挂了自动拉起:supervise(检查一次,锁空着就在外环窗格里重新 hold)/ install(注册成常驻任务)",
     },
     Entry {
@@ -635,46 +441,43 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "evo",
         action: Some("harvest"),
-        target: Target::Moved(crate::olp::evoharvest::run, "olp-evo-harvest.sh"),
+        target: Target::Rust(crate::olp::evoharvest::run),
         help: "采集摩擦信号成症状卡",
     },
     Entry {
         group: "evo",
         action: Some("retro"),
-        target: Target::Moved(crate::olp::evoretro::run, "olp-evo-retro.sh"),
+        target: Target::Rust(crate::olp::evoretro::run),
         help: "出 retro 简报",
     },
     Entry {
         group: "evo",
         action: Some("metrics"),
-        target: Target::Moved(crate::olp::evometrics::run, "olp-evo-metrics.sh"),
+        target: Target::Rust(crate::olp::evometrics::run),
         help: "窗口化诊断",
     },
     Entry {
         group: "evo",
         action: Some("index"),
-        target: Target::Moved(crate::olp::evo::index, "olp-evo-index.sh"),
+        target: Target::Rust(crate::olp::evo::index),
         help: "生成 FLAW 索引",
     },
     Entry {
         group: "evo",
         action: Some("skeleton"),
-        target: Target::Moved(crate::olp::evo::skeleton, "olp-evo-spec-skeleton.sh"),
+        target: Target::Rust(crate::olp::evo::skeleton),
         help: "从 FLAW 记录出契约骨架",
     },
     Entry {
         group: "review",
         action: Some("cargo"),
-        target: Target::Moved(
-            crate::olp::reviewcargo::run_cli,
-            "olp-review-evidence-cargo.py",
-        ),
+        target: Target::Rust(crate::olp::reviewcargo::run_cli),
         help: "互审:cargo 测试执行适配",
     },
     Entry {
         group: "review",
         action: Some("monitor"),
-        target: Target::Moved(crate::olp::reviewmonitor::run_cli, "olp-review-monitor.py"),
+        target: Target::Rust(crate::olp::reviewmonitor::run_cli),
         help: "互审:只读进度视图",
     },
     Entry {
@@ -686,10 +489,7 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "review",
         action: None,
-        target: Target::Moved(
-            crate::olp::reviewevidence::run_cli,
-            "olp-review-evidence.py",
-        ),
+        target: Target::Rust(crate::olp::reviewevidence::run_cli),
         help: "行为证据互审:init / freeze / challenge / cross / status / classify",
     },
 ];
@@ -795,9 +595,7 @@ fn describe(e: &Entry) -> serde_json::Value {
         "writes": m.as_ref().and_then(|m| m.writes),
         "needs_lease": m.as_ref().and_then(|m| m.needs_lease),
         "implementation": match e.target {
-            Target::Native(..) | Target::Moved(..) | Target::Rust(..) | Target::Keepalive => {
-                "rust"
-            }
+            Target::Native(..) | Target::Rust(..) => "rust",
         },
         "help": format!("{route} --help"),
     })
@@ -896,11 +694,6 @@ fn bundle_dir() -> std::io::Result<PathBuf> {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&path, bytes)?;
-        #[cfg(unix)]
-        if name.starts_with("scripts/") {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-        }
     }
     std::fs::write(staging.path().join(".complete"), b"")?;
     let staged = staging.keep();
@@ -936,55 +729,6 @@ fn point_current(root: &Path, tag: &str) {
     }
     #[cfg(not(unix))]
     let _ = (root, tag);
-}
-
-fn interpreter(file: &str) -> OsString {
-    if file.ends_with(".py") {
-        std::env::var_os("OCTOSCODE_PYTHON").unwrap_or_else(|| "python3".into())
-    } else {
-        std::env::var_os("OCTOSCODE_BASH").unwrap_or_else(|| "bash".into())
-    }
-}
-
-fn run_script(file: &str, fixed: &[&str], args: &[String], cwd: Option<&Path>) -> i32 {
-    let dir = match bundle_dir() {
-        Ok(dir) => dir,
-        Err(e) => {
-            eprintln!("octoscode olp: 无法准备工具目录: {e}");
-            return 1;
-        }
-    };
-    let path = dir.join("scripts").join(file);
-    let mut cmd = Command::new(interpreter(file));
-    if file.ends_with(".py") {
-        cmd.arg("-B");
-    }
-    cmd.arg(&path).args(fixed).args(args);
-    if let Ok(exe) = std::env::current_exe() {
-        cmd.env("OCTOSCODE_BIN", exe);
-    }
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Become the script: stdin, signals and the exit code pass through
-        // untouched (ssh forced commands and git hooks rely on that).
-        let err = cmd.exec();
-        eprintln!("octoscode olp: 无法运行 {}: {err}", file);
-        127
-    }
-    #[cfg(not(unix))]
-    {
-        match cmd.status() {
-            Ok(status) => status.code().unwrap_or(1),
-            Err(err) => {
-                eprintln!("octoscode olp: 无法运行 {}: {err}", file);
-                127
-            }
-        }
-    }
 }
 
 /// `argv` is everything after `olp`. Returns the process exit code.
@@ -1094,26 +838,6 @@ pub fn run(argv: &[String]) -> i32 {
     }
     match &entry.target {
         Target::Rust(native) => native(&rest),
-        Target::Moved(native, file) => {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                return run_script(file, &[], &rest, None);
-            }
-            native(&rest)
-        }
-        Target::Keepalive => {
-            if std::env::var_os("OCTOSCODE_OLP_LEGACY").is_some_and(|v| !v.is_empty()) {
-                let file = if cfg!(target_os = "macos") {
-                    "olp-launchd.py"
-                } else if cfg!(target_os = "linux") {
-                    "olp-systemd.py"
-                } else {
-                    eprintln!("octoscode olp keepalive: 只支持 macOS(launchd)与 Linux(systemd)");
-                    return 2;
-                };
-                return run_script(file, &[], &rest, None);
-            }
-            crate::olp::keepalive::run(&rest)
-        }
         Target::Native(sub, fixed) => {
             let mut inner = vec!["octoscode".to_string(), sub.to_string()];
             inner.extend(fixed.iter().map(|s| s.to_string()));
@@ -1133,24 +857,6 @@ pub fn run(argv: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn every_olp_script_is_bundled_or_deliberately_left_out() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts");
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            if !name.starts_with("olp-") {
-                continue;
-            }
-            let bundled = BUNDLE
-                .iter()
-                .any(|(path, _)| *path == format!("scripts/{name}"));
-            assert!(
-                bundled || NOT_BUNDLED.contains(&name.as_str()),
-                "scripts/{name} is neither bundled nor listed in NOT_BUNDLED"
-            );
-        }
-    }
 
     /// Retrospective #05: the skill read from the bundle (`olp skill install`
     /// records `olp-bundle/current`) pointed at docs that were not there.
@@ -1188,19 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn every_command_names_a_bundled_script() {
-        for e in COMMANDS {
-            if let Target::Moved(_, file) = e.target {
-                assert!(
-                    BUNDLE
-                        .iter()
-                        .any(|(path, _)| *path == format!("scripts/{file}")),
-                    "{} {:?} -> {file} is not bundled",
-                    e.group,
-                    e.action
-                );
-            }
-        }
+    fn every_alias_names_a_command() {
         for (_, g, a) in ALIASES {
             assert!(
                 COMMANDS

@@ -15,10 +15,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-fn scripts() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts")
-}
-
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -81,12 +77,14 @@ impl Hub {
     }
 
     fn python(&self, script: &str) -> Command {
-        let mut cmd = Command::new("python3");
-        cmd.arg("-B")
-            .arg(scripts().join(script))
-            .env("OLP_UNITS_DIR", self.dir.path().join("units"))
-            .env("OLP_HERDR", self.fake_herdr());
-        cmd
+        let words: &[&str] = match script {
+            "olp-unit.py" => &["unit"],
+            "olp-inbox.py" => &["inbox"],
+            "olp-dispatch.py" => &["card", "dispatch"],
+            "olp-board-remote.py" => &["remote"],
+            other => panic!("unmapped script in test: {other}"),
+        };
+        self.native(words)
     }
 
     /// A command that has moved to Rust, with the same sandbox.

@@ -142,25 +142,12 @@ fn native_and_script_writers_share_one_lock() {
     let dir = tempfile::tempdir().unwrap();
     let board = dir.path().join("board.md");
     std::fs::write(&board, "# 板\n").unwrap();
-    let flock = ["/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"]
-        .iter()
-        .any(|d| Path::new(d).join("flock").exists());
-    if !flock {
-        eprintln!("NOTE: flock not installed; only the Rust writers run");
-    }
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/olp-board-append.sh");
     let workers: Vec<_> = (0..16)
         .map(|i| {
-            let (board, script) = (board.clone(), script.clone());
+            let board = board.clone();
             std::thread::spawn(move || {
                 let body = format!("### {{N}}. 写入方 {i}\n第一行 {i}\n第二行 {i}\n");
-                let out = if flock && i % 2 == 1 {
-                    let mut cmd = Command::new("/bin/bash");
-                    cmd.arg(script).arg(&board);
-                    feed(cmd, &body)
-                } else {
-                    append(&board, &[], &body)
-                };
+                let out = append(&board, &[], &body);
                 assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
                 stdout(&out).trim().parse::<u64>().unwrap()
             })

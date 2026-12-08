@@ -20,10 +20,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-fn scripts() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts")
-}
-
 fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
@@ -129,16 +125,15 @@ impl Cluster {
     }
 
     fn python(&self, script: &str, args: &[&str], stdin: Option<&str>) -> Output {
-        // The answer tool is Rust now; the name is kept in the calls below.
-        let mut cmd = if script == "olp-answer.py" {
-            let mut c = Command::new(env!("CARGO_BIN_EXE_octoloop"));
-            c.args(["olp", "ask"]);
-            c
-        } else {
-            let mut c = Command::new("python3");
-            c.arg("-B").arg(scripts().join(script));
-            c
+        let words: &[&str] = match script {
+            "olp-answer.py" => &["olp", "ask"],
+            "olp-inbox.py" => &["olp", "inbox"],
+            "olp-board-remote.py" => &["olp", "remote"],
+            "olp-unit.py" => &["olp", "unit"],
+            other => panic!("unmapped script in test: {other}"),
         };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_octoloop"));
+        cmd.args(words);
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

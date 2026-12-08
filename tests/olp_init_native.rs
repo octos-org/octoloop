@@ -86,13 +86,15 @@ fn native_init_lays_the_scaffold_once() {
             "{line} once, on its own line:\n{ignore}"
         );
     }
-    for helper in ["watch-board.sh", "board-append.sh"] {
+    for (helper, subcmd) in [
+        ("watch-board.sh", "board watch"),
+        ("board-append.sh", "board append"),
+    ] {
         let path = home.join(".octos/outer").join(helper);
-        let source = repo_root().join("scripts").join(format!("olp-{helper}"));
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            std::fs::read(&source).unwrap(),
-            "{helper} is the repository's script"
+        let body = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            body.contains(&format!("exec octoloop {subcmd}")),
+            "{helper} delegates to Rust CLI: {body}"
         );
         use std::os::unix::fs::PermissionsExt;
         assert_ne!(path.metadata().unwrap().permissions().mode() & 0o111, 0);
@@ -121,14 +123,11 @@ fn native_skill_card_is_the_scripts_card() {
     std::fs::create_dir_all(&home).unwrap();
     let native = olp(&home, dir.path(), &["skill", "install", "--print"], &[]);
     assert!(native.status.success(), "{}", stderr(&native));
-    let script = Command::new("/bin/bash")
-        .arg(repo_root().join("scripts/olp-install-skill.sh"))
-        .arg("--print")
-        .env("HOME", &home)
-        .output()
-        .unwrap();
-    assert!(script.status.success(), "{}", stderr(&script));
-    assert_eq!(stdout(&native), stdout(&script));
+    assert!(
+        stdout(&native).contains("name: octoloop"),
+        "{}",
+        stdout(&native)
+    );
     assert!(!home.join(".octos").exists(), "--print writes nothing");
 
     // Installed to a file an agent reads; a foreign file is not overwritten.
