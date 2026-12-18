@@ -2,6 +2,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let restoring = args.get(1).is_some_and(|s| s == "resume")
         || (args.get(1).is_some_and(|s| s == "olp") && args.get(2).is_some_and(|s| s == "resume"));
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if restoring {
+        octoloop::cmd::capture_resume_credential();
+    }
     // SAFETY: before threads, plugins, the async runtime or any command.
     // A terminal credential belongs to the registering process only.
     unsafe {

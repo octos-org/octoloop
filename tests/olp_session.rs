@@ -2,6 +2,7 @@
 mod olp_env;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "support"]
 mod sessions {
     use serde_json::{Value, json};
     use std::fs;
@@ -43,10 +44,11 @@ if [ -n "${OLP_DUTY_LEASE-}" ]; then
 fi
 printf '%s\n' "$*" >> "$HOME/launched"
 if [ -f "$HOME/wait" ]; then
+    trap 'printf int > "$HOME/agent-interrupt"' INT
     i=0; while [ "$i" -lt 250 ]; do
         i=$((i+1))
         [ -e "$HOME/wait" ] || break
-        /bin/sleep 0.05
+        /bin/sleep 0.05 || true
     done
 fi
 exit "${SIM_EXIT-0}"
@@ -706,4 +708,7 @@ exec "$TEST_OCTOLOOP" remote serve-log --unit m07 --log "$HOME/hub-storage"
         s.check(id, 5);
         assert!(!s.path("launched").exists());
     }
+
+    #[path = "olp_session_pty.rs"]
+    mod terminal;
 }

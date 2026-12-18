@@ -36,7 +36,7 @@ use super::proc;
 use super::unit;
 
 const PROG: &str = "olp dashboard";
-const DEFAULT_BIND: &str = "127.0.0.1:7788";
+pub(super) const DEFAULT_PORT: u16 = 7788;
 const DEFAULT_INTERVAL_SECS: u64 = 2;
 const MIN_INTERVAL_SECS: u64 = 1;
 const MAX_INTERVAL_SECS: u64 = 60;
@@ -357,7 +357,7 @@ fn parse_args(
 ) -> Result<ParseOutcome, String> {
     let mut log_dir: Option<PathBuf> = None;
     let mut units_dir: Option<PathBuf> = None;
-    let mut bind = DEFAULT_BIND.to_string();
+    let mut bind = format!("127.0.0.1:{DEFAULT_PORT}");
     let mut interval_secs = DEFAULT_INTERVAL_SECS;
     let mut stale_after = unit::DEFAULT_STALE;
     let mut duty_project: Option<String> = None;

@@ -2,6 +2,9 @@
 //! argv from current policy after matching a private locator to the hub.
 mod authority;
 mod local;
+mod osc7577;
+use osc7577::Report;
+pub(crate) use osc7577::capture;
 
 use super::{
     client, dashboard, execution,
@@ -104,6 +107,8 @@ struct Stub {
     ticket_hashes: BTreeMap<String, String>,
     port: Option<u16>,
     require_auth: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rex: bool,
 }
 
 #[derive(Parser)]
@@ -151,6 +156,9 @@ struct Register {
     port: Option<u16>,
     #[arg(long)]
     require_auth: bool,
+    /// 仅在恢复后的前台进程就绪时，向支持 OSC 7577 的终端登记 UUID
+    #[arg(long, alias = "program-resume")]
+    rex: bool,
 }
 
 #[derive(Parser)]
@@ -236,7 +244,7 @@ impl Stub {
     }
 
     fn info(&self) -> Value {
-        json!({"id":self.id,"role":self.role(),"provider":self.context.scope.provider,
+        json!({"id":self.id,"rex":self.rex,"role":self.role(),"provider":self.context.scope.provider,
             "attempt":self.context.scope.attempt,"log_id":self.context.log_id})
     }
 }
@@ -307,10 +315,11 @@ fn register(log: Option<PathBuf>, r: Register) -> Result<Value> {
         ticket_hashes,
         local_policy_sha256: authority::policy_hash()?,
         port: if r.role == Role::Dashboard {
-            Some(r.port.unwrap_or(8787))
+            Some(r.port.unwrap_or(dashboard::DEFAULT_PORT))
         } else {
             r.port
         },
+        rex: r.rex,
         require_auth: r.require_auth || r.role == Role::Dashboard && auth_required()?,
     };
     stub.validate()?;
@@ -405,8 +414,10 @@ fn launch_agent(session: &Loaded, agent: &Agent, check: bool) -> Result<i32> {
         signal_hook::consts::SIGINT,
         Arc::new(AtomicBool::new(false)),
     )?;
+    let mut report = Report::prepare(s.rex, &s.cwd.path, &s.id);
     let mut child = crate::outer_duty::spawn_holder_child(&command)
         .map_err(|e| Fault(4, format!("Agent 启动失败 {e}")))?;
+    Report::started(&mut report);
     if let Some(lock) = &hold {
         let _ = crate::outer_duty::write_metadata(
             &lock.lock_path,
@@ -416,8 +427,9 @@ fn launch_agent(session: &Loaded, agent: &Agent, check: bool) -> Result<i32> {
         );
     }
     let code = child.wait()?.code().unwrap_or(1);
-    if code == 0 {
+    if code == 0 && Report::connected(&report) {
         session.close()?;
+        Report::clear(&mut report);
     }
     Ok(code)
 }
@@ -426,15 +438,15 @@ fn launch_service(session: &Loaded) -> Result<i32> {
     let s = &session.stub;
     let path = s.endpoint.log()?.to_string_lossy().into_owned();
     let mut deliberate = true;
+    let mut report = Report::prepare(s.rex, &s.cwd.path, &s.id);
+    let ready = || Report::started(&mut report);
     let code = match s.role() {
         Role::WatchServe => {
             let stop = Arc::new(AtomicBool::new(false));
             signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
-            subscriptions::serve_registered(
-                &[path],
-                || {},
-                || stop.load(std::sync::atomic::Ordering::Relaxed),
-            )
+            subscriptions::serve_registered(&[path], ready, || {
+                stop.load(std::sync::atomic::Ordering::Relaxed)
+            })
         }
         Role::Dashboard => dashboard::run_registered(
             &[
@@ -443,13 +455,14 @@ fn launch_service(session: &Loaded) -> Result<i32> {
                 "--bind".into(),
                 format!("127.0.0.1:{}", s.port.unwrap_or_default()),
             ],
-            || {},
+            ready,
             &mut deliberate,
         ),
         _ => return fail(5, "服务角色不符"),
     };
-    if code == 0 && deliberate {
+    if code == 0 && deliberate && Report::connected(&report) {
         session.close()?;
+        Report::clear(&mut report);
     }
     Ok(code)
 }
