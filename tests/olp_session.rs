@@ -713,6 +713,63 @@ exec "$TEST_OCTOLOOP" remote serve-log --unit m07 --log "$HOME/hub-storage"
         assert!(!s.path("launched").exists());
     }
 
+    #[test]
+    fn snoozing_a_returned_attempt_blocks_wakes_and_exact_resume_until_the_due_date() {
+        let s = Site::new();
+        s.claim();
+        s.ok(&["card", "return", "1", "recheck", "--log", "log"]);
+        let seq = s.json(&["remote", "inbox"])["held"][0]["attempt_seq"].to_string();
+        let file = s.transcript("codex", A);
+        let record = s.json(&[
+            "session",
+            "register",
+            "--role",
+            "inner-agent",
+            "--agent",
+            "codex",
+            "--session-id",
+            A,
+            "--transcript",
+            file.to_str().unwrap(),
+            "--card",
+            "1",
+            "--attempt-seq",
+            &seq,
+        ]);
+        let id = record["id"].as_str().unwrap();
+        s.check(id, 0);
+        s.ok(&[
+            "card",
+            "snooze",
+            "1",
+            "freeze",
+            "--log",
+            "log",
+            "--until",
+            "2099-01-01",
+        ]);
+        let report = s.json(&["remote", "inbox"]);
+        assert_eq!(report["held"], json!([]));
+        assert_eq!(report["snoozed"][0]["attempt_seq"].to_string(), seq);
+        s.check(id, 5);
+        s.run(&["resume", id], &[], "", 5);
+        assert!(!s.path("launched").exists());
+        s.ok(&[
+            "card",
+            "snooze",
+            "1",
+            "elapsed",
+            "--log",
+            "log",
+            "--until",
+            "2001-01-01",
+        ]);
+        let active = s.json(&["remote", "inbox"]);
+        assert_eq!(active["held"][0]["attempt_seq"].to_string(), seq);
+        assert_eq!(active["held"][0]["returned"]["text"], "recheck");
+        s.check(id, 0);
+    }
+
     #[path = "olp_session_pty.rs"]
     mod terminal;
 }

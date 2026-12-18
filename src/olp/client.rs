@@ -1000,13 +1000,13 @@ fn pending(link: &Link, pane: Option<&str>) -> Result<serde_json::Value, (i32, S
 }
 
 /// `olp remote inbox [<窗格>]`: the cards dispatched to this unit that it
-/// has not claimed, as JSON. Claim one with `remote progress <N> claimed`.
+/// has not claimed, as JSON. Use `next.claim` to preserve its attempt.
 pub fn inbox(argv: &[String]) -> i32 {
     let prog = "olp remote inbox";
     let w = match words(argv) {
         Ok(w) if w.help => {
             println!(
-                "{INBOX_USAGE}\n\n列出派给本单元、还没领取的卡(JSON,items):body 是卡的全文,next 是接下来的命令(领取、回执)。\nheld 是已在手、还欠回执的卡;被外环打回的带 returned(打回的说明)。\nmanual_review 中的卡已暂停唤醒，请先人工核对签批、依赖和本机授权。\n带窗格:只看派给这个窗格的卡。不带:本单元全部的卡,包括派卡时没有指定窗格的(主持是人时用这个)"
+                "{INBOX_USAGE}\n\n列出派给本单元、还没领取的卡(JSON,items):body 是卡的全文,next 是接下来的命令(领取、回执)。\nheld 是已在手、还欠回执的卡;被外环打回的带 returned(打回的说明)。\npickup_only 只需补确认投递，不可再次执行。snoozed 中的任务暂停唤醒。\nmanual_review 中的卡已暂停唤醒，请先人工核对签批、依赖和本机授权。\n带窗格:只看派给这个窗格的卡。不带:本单元全部的卡,包括派卡时没有指定窗格的(主持是人时用这个)"
             );
             return 0;
         }
@@ -1057,6 +1057,16 @@ fn with_next_steps(report: &mut serde_json::Value) {
             .map(|a| format!(" --attempt-seq {a}"))
             .unwrap_or_default()
     };
+    for card in report
+        .get_mut("pickup_only")
+        .and_then(|v| v.as_array_mut())
+        .into_iter()
+        .flatten()
+    {
+        if let (Some(n), Some(a)) = (card["number"].as_u64(), card["attempt_seq"].as_u64()) {
+            card["next"] = serde_json::json!({"claim":format!("octoloop remote progress {n} claimed --attempt-seq {a}")});
+        }
+    }
     // A card in hand still owes a receipt; one that came back says so.
     for card in report
         .get_mut("held")
@@ -1098,6 +1108,9 @@ fn with_next_steps(report: &mut serde_json::Value) {
             // Optional, and only what the agent knows: never an estimate.
             "usage": format!("octoloop remote usage {n} --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)"),
         });
+        if item.get("returned").is_some() {
+            next["rework"] = serde_json::json!("领取后按 returned.text 返工，只回报这一轮");
+        }
         if item.get("body").is_none() {
             next["read"] = serde_json::json!("octoloop remote mirror");
         }

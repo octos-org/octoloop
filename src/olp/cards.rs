@@ -315,6 +315,23 @@ pub struct Returned {
     pub text: String,
 }
 
+/// Time-based suppression must use the inbox's date and precedence
+/// rules, including when a snooze expires in a returned attempt.
+pub(super) fn snoozed(
+    events: &[Event],
+    today: chrono::NaiveDate,
+) -> std::collections::BTreeMap<u64, String> {
+    if !events.iter().any(|e| e.kind == "snoozed") {
+        return Default::default();
+    }
+    let mut scan = scan(events);
+    super::inbox::items(&mut scan, today, |_| true)
+        .into_iter()
+        .filter(|i| i.partition == super::inbox::Partition::Snoozed)
+        .filter_map(|i| Some((i.number, i.until?)))
+        .collect()
+}
+
 /// Cards that are over: accepted, voided, or otherwise settled.
 pub fn settled(events: &[Event], today: chrono::NaiveDate) -> std::collections::BTreeSet<u64> {
     let mut scan = scan(events);

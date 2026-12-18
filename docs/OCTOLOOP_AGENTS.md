@@ -24,8 +24,7 @@ hashes and session keys drift.
      read board → execute → commit (never push) → ACK(done|wontdo|blocked)
 ```
 
-The cheap model does the work and can be re-run freely; the expensive model is
-spent only on review and adjudication. **Push authority belongs to the outer
+The implementer does the work. The outer loop reviews and adjudicates. **Push authority belongs to the outer
 loop alone**, so every commit passes two pairs of eyes.
 
 ## 1. Pick exactly one role
@@ -41,9 +40,29 @@ role requires an explicit authority claim (§3.0).
 
 ## 2. INNER loop contract
 
-The inner contract is **agent-agnostic**: any agent that can read files, run
-commands and be driven by a pane can serve as inner loop. It has exactly four
-rules:
+Respect the project's `OLP_DENY_AGENTS` settings, permission checks and
+approval requirements. A logged-in executor still needs authorization.
+
+**Event-log units (`store = log`).** Use `octoloop remote inbox [pane]`
+as the work queue. Treat any Markdown mirror as read-only. The unit host
+follows `next` for `items` and `held`, keeping the original `attempt_seq`
+as `S` for this attempt. Read `returned.text` before rework. For example,
+the host claims a new delivery, waits for implementation and independent
+review, then pushes and reports the result.
+
+```sh
+octoloop remote progress "$N" claimed --attempt-seq "$S"
+# After all required reviewers have passed the same commit
+octoloop repo push "$N" --verified-by "$reviewers" --attempt-seq "$S"
+octoloop remote ack "$N" done "$evidence" --attempt-seq "$S"
+```
+
+Keep the same `S` on retries. Never relabel an old result with a new
+attempt. In `pickup_only` run only `next.claim`. Wait for `snoozed` items.
+Stop for `manual_review` and ask the operator to reconcile the task.
+Never automatically repeat a GO_ONCE action after interruption.
+
+**Markdown boards.** Follow these four rules when working from the board.
 
 1. **Read** the `Active` section of `<repo>/.octos/OUTER_LOOP_REVIEW.md`.
 2. **Execute** the lowest-numbered entry that has no `ACK(` line yet. Entries
@@ -59,18 +78,20 @@ rules:
 ACK(done|wontdo|blocked): <explanation>
 ```
 
-   (On a unit in a multi-machine deployment the board is a read-only mirror:
+   (On a unit using the Markdown channel the board is a read-only mirror:
    **run `octoloop remote mirror` before every read**, or the card you
    were just sent may not be in it yet. That command works from any
    directory. Send the receipt with
    `octoloop remote ack <N> done|wontdo|blocked <explanation>`
-   to append it to the authoritative board on the hub. Since
+   to append it to the authoritative board on the hub.)
+
+   On both channels, since
    olp/v3 the unit splits the work: the card's `impl:` line names the
    implementer and its `review:` line the reviewers. **The implementer does not
    ACK done to the hub**; it writes `> 实现(<kind>)·提交(#N-rK): <commit>` on the
    unit board `.octos/UNIT_BOARD.md` and tells the unit host. Reviewers write
    their verdicts on the same board; when all pass, the unit host pushes and
-   ACKs the hub. Inner loops on a unit always run unsandboxed.)
+   ACKs the hub. Use only the permissions authorized by the operator.
 
 - `done` — executed. Explanation carries evidence: commit hash, test results,
   and the verbatim verification commands you ran (crate / module / feature all

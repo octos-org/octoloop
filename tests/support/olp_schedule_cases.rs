@@ -771,3 +771,140 @@ fn outer_handoff_reports_open_tasks_and_never_treats_another_lease_as_its_own() 
     assert!(!r.to_string().contains("only sandbox"));
     assert_eq!(s.json(&["task", "status", "--log", "log"]), status);
 }
+
+#[test]
+fn unclaimed_pane_receipt_never_wakes_again_and_only_a_real_return_prompts_rework() {
+    let s = Site::new();
+    s.unit("m07");
+    let mut p = plan("install", "m07", &[], 0);
+    p["pane"] = json!("w1:p1");
+    s.add(p);
+    let a = s.assign("install");
+    let log = s.path("log");
+    let env = [
+        ("OLP_STORE", "log"),
+        ("OLP_HUB", "local"),
+        ("OLP_UNIT_ID", "m07"),
+        ("OLP_LOG", log.to_str().unwrap()),
+    ];
+    let inbox = || at_unit(&s, &["remote", "inbox", "w1:p1"]);
+    let notify = || {
+        s.run(
+            &[
+                "remote",
+                "watch",
+                "--once",
+                "--notify",
+                r#"echo "$OLP_NOTIFY_KIND $OLP_NOTIFY_CARDS" >> notices"#,
+            ],
+            "",
+            &env,
+            0,
+        )
+    };
+    assert_eq!(inbox()["items"][0]["number"], 1);
+    s.done("1", &a);
+    notify();
+    let first = inbox();
+    assert_eq!(first["items"], json!([]));
+    assert_eq!(first["pickup_only"][0]["number"], 1);
+    assert!(first["pickup_only"][0].get("body").is_none());
+    s.ok(ACCEPT);
+    notify();
+    assert!(!s.path("notices").exists());
+    assert_eq!(s.compact()["cards_archived"], json!([]));
+    let pending = inbox();
+    let next = &pending["pickup_only"][0]["next"];
+    assert_eq!(next.as_object().unwrap().len(), 1);
+    assert_eq!(
+        next["claim"],
+        format!("octoloop remote progress 1 claimed --attempt-seq {a}")
+    );
+    s.ok(&["card", "return", "1", "try again", "--log", "log"]);
+    let returned = inbox();
+    assert_eq!(returned["items"], json!([]));
+    assert_eq!(returned["held"][0]["returned"]["text"], "try again");
+    let b = returned["held"][0]["attempt_seq"].to_string();
+    assert_ne!(b, a);
+    notify();
+    notify();
+    assert_eq!(
+        std::fs::read_to_string(s.path("notices")).unwrap(),
+        "returned 1\n"
+    );
+    s.done("1", &b);
+    s.ok(ACCEPT);
+    s.run(
+        &["remote", "progress", "1", "claimed", "--attempt-seq", &a],
+        "",
+        &env,
+        3,
+    );
+    s.run(
+        &["remote", "progress", "1", "claimed", "--attempt-seq", &b],
+        "",
+        &env,
+        0,
+    );
+    assert!(inbox().get("pickup_only").is_none());
+    assert_eq!(s.compact()["cards_archived"], json!([1]));
+}
+
+#[test]
+fn snoozed_unclaimed_panes_sleep_and_unclaimed_returns_keep_their_instructions() {
+    let s = Site::new();
+    s.unit("m07");
+    s.run(
+        &[
+            "card", "open", "--unit", "m07", "--pane", "w1:p1", "--log", "log", "--title", "test",
+        ],
+        "do once",
+        &[],
+        0,
+    );
+    let inbox = || at_unit(&s, &["remote", "inbox"]);
+    s.ok(&[
+        "card",
+        "snooze",
+        "1",
+        "wait",
+        "--until",
+        "2099-01-01",
+        "--log",
+        "log",
+    ]);
+    let sleeping = inbox();
+    assert_eq!(sleeping["items"], json!([]));
+    assert_eq!(sleeping["snoozed"][0]["until"], "2099-01-01");
+    s.ok(&[
+        "card",
+        "return",
+        "1",
+        "updated requirements",
+        "--log",
+        "log",
+    ]);
+    let active = inbox();
+    assert_eq!(active["held"], json!([]));
+    assert_eq!(
+        active["items"][0]["returned"]["text"],
+        "updated requirements"
+    );
+    assert!(active["items"][0]["next"]["rework"].is_string());
+    assert_eq!(active["items"][0]["attempt_seq"], 3);
+    s.ok(&[
+        "card",
+        "snooze",
+        "1",
+        "freeze",
+        "--until",
+        "2099-01-01",
+        "--log",
+        "log",
+    ]);
+    assert_eq!(inbox()["snoozed"][0]["attempt_seq"], 3);
+    assert_eq!(
+        at_unit(&s, &["remote", "inbox", "w1:p2"]).get("snoozed"),
+        None
+    );
+}

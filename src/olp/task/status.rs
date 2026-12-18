@@ -21,6 +21,7 @@ pub(super) fn report(
     let graph = Graph::read(log, events, floor)?;
     let unlocks = graph.unlocks();
     let require = approval::requirement(events)?;
+    let snoozed = crate::olp::cards::snoozed(events, chrono::Local::now().date_naive());
     let mut grants = BTreeMap::new();
     let mut evidence: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
     let mut owners: BTreeMap<_, _> = floor
@@ -109,6 +110,10 @@ pub(super) fn report(
             },
             |(_, s)| s.state.as_str()
         ));
+        if let Some(until) = current.and_then(|(n, _)| snoozed.get(n)) {
+            row["state"] = "snoozed".into();
+            row["snoozed_until"] = json!(until);
+        }
         row["priority"] = task.plan.priority.into();
         row["waiting_for"] = json!(missing);
         row["satisfies_dependencies"] = json!(complete);

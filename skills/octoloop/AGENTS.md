@@ -195,20 +195,20 @@ R2 诚实验证声明(verified/partially/unverified)。
 **在多机部署的单元上做内环**(本机的 `~/.octos/outer/unit.conf` 里有
 `hub=` 与 `unit=` 就是这种情况;规则见协议附录 C):
 
-- **读板**读本机的只读镜像(`<repo>/.octos/OUTER_LOOP_REVIEW.md`)。**每次
+- **事件日志**（`store = log`）用 `octoloop remote inbox [窗格]` 核对本轮任务。按 `next` 执行，领取、进度、推送和回执保留 `--attempt-seq <S>`。`S` 取本次通知的 `attempt_seq`，断线后不得把旧结果换到新轮次。`pickup_only` 只做 `next.claim`，`snoozed` 等待到期，`manual_review` 交给操作者。禁止自动重放 GO_ONCE。
+- **Markdown 通道**读本机的只读镜像(`<repo>/.octos/OUTER_LOOP_REVIEW.md`)。**每次
   读板前先执行 `octoloop remote mirror` 同步它**:大外环派卡后
   会立刻唤醒你,镜像里可能还没有那张新卡。它是只读的,不要改它。
 - **你是实现方还是复验方,看单元主持怎么分配**(卡上的 `impl:`、`review:`
   行;见 unit 模式)。实现方做完**不向 hub 回执**,而是写到单元复验板
   `.octos/UNIT_BOARD.md`:`> 实现(<种类>)·提交(#N-rK): <提交号>`,然后告诉
   单元主持;向 hub 回执是单元主持在复验通过后的事。卡住、`wontdo` 时照常用
-  `octoloop remote ack <N> blocked|wontdo <说明>` 直接告诉 hub——
-  它把 `> 内环(<单元号>)·#N ACK(…): …` 追加到 hub 的权威黑板。退出码 75 表示
-  hub 暂时连不上、已排队,继续干活即可,不要重复发。
+  `octoloop remote ack <N> blocked|wontdo <说明> --attempt-seq <S>` 通知 hub。
+  日志通道若遇退出码 75，保留原命令重试。旧 Markdown 通道省略代次，已排队的回执不要重复发。
 - **只做派给本单元的卡**(条目里的 `unit:` 行是本机的单元号),同一时间
   一张;分支名是 `task/<N>`。
 - **仍然只 commit,不 push**。推送是单元主持的事:全部复验方通过后由它执行
-  `octoloop repo push <N> --verified-by <单元号>-<复验方>+<复验方>`,把分支
+  `octoloop repo push <N> --verified-by <单元号>-<复验方>+<复验方> --attempt-seq <S>`,把分支
   推到 hub 的本地仓库。自己直接 `git push` 会被 hub 拒收;任何人都不推 GitHub。
 - **复验方的打回**写在单元复验板上,编号是 `#N-r1`、`#N-r2`,按它返工;它不是
   新的任务号。
@@ -225,7 +225,7 @@ R2 诚实验证声明(verified/partially/unverified)。
 集群(协议附录 C,olp/v3)里每台单元有一个**单元主持**:大外环派卡时唤醒的就是
 它。它不写代码,只组织单元里的内环,确保**复验通过才交回 hub**——大外环不复验。
 
-1. **读卡**:`octoloop remote mirror` 同步镜像,读派给本单元的卡。
+1. **读卡**。日志通道先执行 `octoloop remote inbox [窗格]`。按 `items` 或 `held` 的 `next` 领取、办理或返工，保留本轮的 `attempt_seq` 为 `S`。`pickup_only` 只补确认，`snoozed` 等待到期，`manual_review` 交给操作者核对。返工按 `returned.text` 办理。中断后不得自动重放 GO_ONCE。旧 Markdown 通道用 `octoloop remote mirror` 同步镜像，并省略下文的 `--attempt-seq <S>`。
    `impl:` 行是实现方的种类,`review:` 行是复验方的种类(一个或多个)。没有这两行
    时自己定:实现方一个,复验方至少一个且与实现方不同。
 2. **备好内环**:每个角色一个 herdr 窗格、一个独立的克隆(复验方的克隆与实现方
@@ -241,11 +241,11 @@ R2 诚实验证声明(verified/partially/unverified)。
    提交、跑全部测试、找问题;要求它们独立结论、不看彼此。每个复验方在单元复验
    板写 `> 复验(<种类>)·通过(#N-r1): <跑了什么、结论>` 或 `·打回(#N-r1): <问题>`。
 5. **返工**:有一个打回就把打回的内容交给实现方做 `#N-r2`,再从第 4 步来。轮次
-   太多(例如 3 轮)仍过不了,就 `octoloop remote ack <N> blocked <原因>`
+   太多(例如 3 轮)仍过不了,就 `octoloop remote ack <N> blocked <原因> --attempt-seq <S>`
    交回 hub,由大外环改派或拆卡。
 6. **交回**:全部通过后由你推送
-   `octoloop repo push <N> --verified-by <单元号>-<复验方>+<复验方>`(在实现
-   方的克隆里),再 `octoloop remote ack <N> done <说明>`:提交号、
+   `octoloop repo push <N> --verified-by <单元号>-<复验方>+<复验方> --attempt-seq <S>`(在实现
+   方的克隆里),再 `octoloop remote ack <N> done <说明> --attempt-seq <S>`:提交号、
    轮次、每个复验方跑了什么与结论。hub 凭这些收单,不会替你补做复验。
 
 等内环停下用 `herdr agent wait <窗格> --until idle --until done --until blocked`

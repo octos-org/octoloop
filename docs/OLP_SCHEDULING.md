@@ -85,6 +85,8 @@ octoloop card accept "$card" "已复核本轮交付及两项证据" --log "$log"
 
 `outer resume --project "$project" --board "$log" --json` 的 `task_handoff` 按同一日志快照列出待处理的登记任务、当前轮次的会话绑定和调度配置。没有有效 R7 租约时仍可读简报，退出码为 3。绑定不能证明原进程还活着。按[会话接续指南](OLP_SESSION.md)在原机器先执行 `octoloop resume "$id" --check --json`。
 
+当指定窗格的卡在领取前就已回执或采认，`remote inbox` 只在 `pickup_only` 列出原卡号和轮次。使用其中的 `next.claim` 补确认送达即可。补确认前归档仍会保留这张卡，监听器不会要求重做。搁置中的新卡列入 `snoozed`。打回后以新轮次提示一次返工，不会再以同一张新卡唤醒。
+
 带 `go_once` 的任务在预览和自动拉取中都要求人工核对后手工派单。Hub 将此类任务单列给新版单元，由本机 `OLP_EXEC_LEDGER` 核对。原始首次投递可以交给单元处理尚未消费的票据。已领取、返工或恢复时，须有成功的持久结果或明确撤销记录才允许自动提示。未签发、账本损坏、正在执行、结果未知等情况进入 `remote inbox` 的 `manual_review`。此处不给执行正文和领取命令。配置了 `remote watch --notify` 的单元可收到 `OLP_NOTIFY_KIND=manual_review` 提示。旧客户端不能自动处理这类任务。
 
 对账、调度、提醒与会话恢复都不会调用 `exec run`。未声明的设备动作、外部授权以及已在运行的程序仍需站点单独约束。

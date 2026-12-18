@@ -216,6 +216,69 @@ fn write(log: &Log, unit: &str, n: u64, mut draft: Draft, attempt: Option<u64>) 
     }
 }
 
+/// A delivery marker and a request for work are different facts. Old
+/// pane deliveries still need a late pickup to release archival protection,
+/// but after the receipt they must never carry instructions to run again.
+fn delivery_inbox(events: &[Event], unit: &str, pane: Option<&str>) -> serde_json::Value {
+    use std::collections::BTreeSet;
+    let now = chrono::Utc::now();
+    let held: Vec<cards::Held> = cards::held_by(events, unit, now)
+        .into_iter()
+        .filter(|card| pane.is_none_or(|p| p == card.pane))
+        .collect();
+    let in_hand: BTreeSet<_> = held.iter().map(|card| card.number).collect();
+    let snoozed = cards::snoozed(events, now.with_timezone(&chrono::Local).date_naive());
+    let mut deferred = Vec::new();
+    for event in events.iter().filter(|e| {
+        e.kind == "dispatched"
+            && e.unit.as_deref() == Some(unit)
+            && pane.is_none_or(|p| e.data["pane"] == p)
+    }) {
+        let Some(n) = event.card else { continue };
+        if let Some(until) = snoozed.get(&n) {
+            let seq = cards::activation(events, n).map_or(event.seq, |e| e.seq);
+            deferred.push(json!({"number":n,"attempt_seq":seq,"until":until}));
+        }
+    }
+    let mut items = Vec::new();
+    let mut pickup = Vec::new();
+    for item in cards::pending_for(events, unit) {
+        let n = item.number;
+        if pane.is_some_and(|p| p != item.pane) || in_hand.contains(&n) || snoozed.contains_key(&n)
+        {
+            continue;
+        }
+        let attempt = item.attempt_seq;
+        if events
+            .iter()
+            .rev()
+            .take_while(|e| e.seq > attempt)
+            .any(|e| {
+                e.card == Some(n) && matches!(e.kind.as_str(), "ack" | "accepted" | "archived")
+            })
+        {
+            pickup.push(json!({"number":n,"attempt_seq":attempt}));
+            continue;
+        }
+        let mut row = json!(item);
+        if let Some(start) = cards::activation(events, n).filter(|e| e.kind == "returned") {
+            row["returned"] = json!({"seq":attempt,"text":start.data["text"]});
+        }
+        items.push(row);
+    }
+    let tuning = json!({
+        "follow_up_after": super::tune::value_for(events,"follow_up_after",unit),
+    });
+    let mut report = json!({"unit":unit,"items":items,"held":held,"tuning":tuning});
+    if !pickup.is_empty() {
+        report["pickup_only"] = pickup.into();
+    }
+    if !deferred.is_empty() {
+        report["snoozed"] = deferred.into();
+    }
+    report
+}
+
 /// `argv` is everything after `olp remote serve-log`.
 pub fn run(argv: &[String]) -> i32 {
     let (mut unit, mut dir) = (None, None);
@@ -629,19 +692,7 @@ pub fn run(argv: &[String]) -> i32 {
                     return LOG_FAILED;
                 }
             };
-            let items: Vec<cards::Pending> = cards::pending_for(&events, &unit)
-                .into_iter()
-                .filter(|item| pane.is_none_or(|p| p == item.pane))
-                .collect();
-            let held: Vec<cards::Held> = cards::held_by(&events, &unit, chrono::Utc::now())
-                .into_iter()
-                .filter(|card| pane.is_none_or(|p| p == card.pane))
-                .collect();
-            // The thresholds the unit's watcher works by are the hub's to set.
-            let tuning = json!({
-                "follow_up_after": super::tune::value_for(&events, "follow_up_after", &unit),
-            });
-            let mut report = json!({"unit": unit, "items": items, "held":held,"tuning":tuning});
+            let mut report = delivery_inbox(&events, &unit, pane);
             if let Err(e) = super::task::notifications::hub(
                 &log,
                 std::path::Path::new(&dir),

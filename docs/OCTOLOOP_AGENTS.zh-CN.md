@@ -23,7 +23,7 @@
      读黑板 → 执行 → commit(绝不 push)→ ACK(done|wontdo|blocked)
 ```
 
-便宜模型干活、可反复重跑;贵模型只花在审查与裁决上。**推送权只在外环**,
+实现方负责执行，外环负责审查与裁决。**推送权只在外环**,
 每个 commit 都过两双眼睛。
 
 ## 1. 只认一个身份
@@ -39,8 +39,23 @@
 
 ## 2. 内环契约
 
-内环契约**与 agent 无关**:任何能读文件、跑命令、被窗格驱动的 agent 都能
-当内环。只有四条:
+遵守项目的 `OLP_DENY_AGENTS`、权限巡检与审批要求。执行器已登录仍须核对授权。
+
+**事件日志单元（`store = log`）。** 从 `octoloop remote inbox [窗格]` 收卡，Markdown 镜像只读。
+单元主持根据 `items` 和 `held` 的 `next` 办理，将本次通知中的 `attempt_seq` 记为 `S`。
+返工先读 `returned.text`。下面演示主持领取新卡，在实现和独立复验通过后推送并回执。
+
+```sh
+octoloop remote progress "$N" claimed --attempt-seq "$S"
+# 等所有指定复验方核验同一提交并通过后再执行
+octoloop repo push "$N" --verified-by "$reviewers" --attempt-seq "$S"
+octoloop remote ack "$N" done "$evidence" --attempt-seq "$S"
+```
+
+重试保留原 `S`，严禁给旧结果换上新轮次。`pickup_only` 只执行 `next.claim` 补确认。
+`snoozed` 等待到期。`manual_review` 暂停处理，请操作员核对。中断后严禁自动重放 GO_ONCE。
+
+**Markdown 黑板。** 使用黑板时遵守以下四条。
 
 1. **读** `<repo>/.octos/OUTER_LOOP_REVIEW.md` 的 `Active` 区。
 2. **执行**编号最小且尚无 `ACK(` 行的条目。已 ACK 的条目与
@@ -54,14 +69,16 @@
 ACK(done|wontdo|blocked): <说明>
 ```
 
-   (多机部署的单元上,黑板是只读镜像:**每次读板前先执行
+   (使用 Markdown 通道时，单元上的黑板是只读镜像。**每次读板前先执行
    `octoloop remote mirror` 同步它**,否则可能读不到刚派来的卡。这条命令在
    任何目录都能用。请通过 `octoloop remote ack <N> done|wontdo|blocked <说明>`
-   向 hub 的权威黑板追加回执。olp/v3 起单元里分工:卡上的 `impl:` 行是
+   向 hub 的权威黑板追加回执。)
+
+   两种通道均按 olp/v3 分工。卡上的 `impl:` 行是
    实现方、`review:` 行是复验方。**实现方做完不向 hub 回执 done**,而是在单元
    复验板 `.octos/UNIT_BOARD.md` 写 `> 实现(<种类>)·提交(#N-rK): <提交号>` 并告诉
    单元主持;复验方把结论写在同一块板上;全部通过后由单元主持推送并向 hub 回执。
-   单元上的内环一律免沙箱启动。)
+   单元内环按操作者明确授权的权限启动。
 
 - `done` — 已执行。说明里附证据:commit hash、测试结果,以及你跑过的
   **逐字复验命令**(crate / 模块 / feature 全写明)。

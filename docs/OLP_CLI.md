@@ -79,7 +79,7 @@ octoloop repo promote "$n" --repo "$hub" --board "$new_log" --dry-run
 (`.spec/task-olp-unit-serve.spec.md`):只能对派给自己的卡回执(`ack`)、报进度节点
 (`progress`)、单条或批量报用量(`usage` / `usage-batch`),只能读到自己的卡的事件(`events`)。单元上的命令(`.spec/task-olp-unit-client.spec.md`):
 `unit.conf` 里写了 `store = log` 时,`remote ack`、`remote mirror` 走这条通道,另有
-`remote progress <N> claimed | review <轮次> | rework <轮次>`;没写时一切照旧。
+`remote progress <N> claimed|review <轮次>|rework <轮次> --attempt-seq <S>`。`claimed` 不带复验轮次。
 指定 `--unit` 的 `card open` 与 `card dispatch` 使用同一套派单检查。单元按收件箱的 `next` 执行，保留原 `--attempt-seq`。任务计划派出的卡从首轮起就要求代次，普通卡在打回后也必须携带。
 `card ack` 与(事件日志通道下的)`remote ack` 支持可选的 `--fail-on-blocked`(或环境变量
 `OLP_FAIL_ON_BLOCKED=1`):默认行为不变(成功写完退出 0);启用后仅当回执结果为 `blocked` 且已成功
@@ -98,19 +98,20 @@ octoloop repo promote "$n" --repo "$hub" --board "$new_log" --dry-run
 
 派卡与唤醒(`.spec/task-olp-delivery-wake.spec.md`):`card open --unit U --pane <窗格>` 写进日志
 就是送达;单元用 `remote inbox [<窗格>]` 看还没领取的卡(`body` 是卡的全文,`next` 是接下来的
-领取与回执命令),用 `remote progress <N> claimed` 领取。`remote watch <窗格>` 是单元上的值守(不是 agent):有新卡且 agent 空闲时往窗格发一句
+领取与回执命令)，按 `next.claim` 里的 `remote progress <N> claimed --attempt-seq <S>` 领取。
+`pickup_only` 只补领取确认，禁止再次执行。`snoozed` 等待到期。`manual_review` 请操作者核对，禁止自动重放 GO_ONCE。
+`remote watch <窗格>` 是单元上的值守(不是 agent):有新卡且 agent 空闲时往窗格发一句
 固定短句"有新派卡,请执行:octoloop remote inbox <窗格>,再按输出里的 next 领取、办理、回执",
 不带卡的内容。窗格里是 herdr 跟不上的 agent(如 Kimi Code:一开始工作就改掉进程标题)时加 `--typed`:herdr 不肯发话而窗格没被挡住时,值守自己把短句敲进去,看到屏幕回显才按回车,那一行离开输入框才算送达。发话后 agent 开始工作才算提醒过;没接住的隔 `--retry` 秒再发一次,连续两次没接住就
 不再追发。窗格被对话框或审批挡住(herdr 报 `blocked`)时不往里打字;持续接不了卡就向 hub
 上报 `progress <N> undelivered`,外环的 `olp inbox` 会把这张卡列出来并写明"送达失败"。
-已领取的卡 `--follow-up` 秒(默认 900)没有新事件、窗格又空闲时,说明主持停在了半路:值守发一句
-"已领取的卡 #N 还没有回执,而这个窗格已经空闲:请接着办理…",同一张卡在没有新事件期间最多发两次,
-之后由 hub 的停滞判定(`board stall`)接手。`remote inbox` 的输出里 `held` 列出这些已领取未回执的卡。
+已领取的卡 `--follow-up` 秒(默认 900)没有新进展、窗格又空闲时,说明主持停在了半路:值守发一句
+"已领取的卡 #N 还没有回执,而这个窗格已经空闲:请接着办理…",同一张卡没有新进展时最多发两次。再过一个催办周期仍未响应时，向 Hub 补记一次 `alert`，告警本身不会重置静默时钟。`remote inbox` 的输出里 `held` 列出这些已领取未回执的卡。
 `remote inbox` 带窗格时只给派到这个窗格的卡;不带窗格时给本单元全部的卡,包括派卡时没有指定窗格的
-(主持是人时用这个)。被外环打回的卡在 `held` 里带 `returned`(打回的说明);值守看到它,不等
+(主持是人时用这个)。被外环打回的卡带 `returned`（返工说明），只会出现在 `held` 或 `items` 其中一处;值守看到它,不等
 `--follow-up`,窗格一空闲就发一句只带编号的短句请它返工。
 `remote watch … --notify <命令>`:有新派卡、卡被打回、已领取的卡静默过久时各执行一次这条命令,短句从
-stdin 给它(`OLP_NOTIFY_KIND` 是 `new`/`returned`/`quiet`,`OLP_NOTIFY_CARDS` 是卡号),用什么通知由
+stdin 给它(`OLP_NOTIFY_KIND` 是 `new`/`returned`/`quiet`/`manual_review`,`OLP_NOTIFY_CARDS` 是卡号),用什么通知由
 命令决定。带 `--notify` 时可以不给窗格:`remote watch --notify <命令>` 只通知、不往任何窗格发话。
 内环用 `ask_outer` 提问时,提问服务(`olp ask mcp`)在 `store = log` 的单元上自动运行
 `remote question ask|answer|timeout <提问id>`,把提问和它的结局记进 hub 的日志:外环值守看到
@@ -346,7 +347,7 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 `${OLP_PI_AGENT_DIR:-~/.pi/agent}` / 项目 `.pi/` 工具门控,配合 `PI_OK_EXT` / `PI_OK_PKG` 放行)与 Codex 严格模式
 (`--strict-codex` 或 `OLP_STRICT_CODEX=1`,按生产严格启动文法支持 `--no-daemon`/`--cd`/任意位置 `resume <uuid>`/`exec`
 与白名单 `-c` 键,显式沙箱/审批限制判 `sandboxed`,其余判 `unknown`)。心跳插件巡检名一律带 `plugin:` 前缀,hub 要求必选内置项 `disk`、`full` 与 `agent`/`serve` 齐备,`receive` 在每单元锁内按 `sent_at`(±120s)与 `nonce` 防乱序与重放。
-**Antigravity 内环。** 按 [Google 条款第 6 条](https://antigravity.google/terms/)与[官方 FAQ](https://antigravity.google/docs/faq/)（2026-12-16 核对），允许把完整任务交给本人登录、未经修改的官方 CLI。支持 `agy`、`antigravity`、`antigravity-cli` 作为实现和复验方。凭据由官方运行时管理，禁止提取令牌、多人共用个人订阅、修改运行时或转作通用模型代理。权限巡检独立执行，缺少明确启动证据时为 `unknown`，启用沙箱时不会判为 `full`。请保留项目自身的生产审批与资源授权检查。
+**Antigravity 内环。** 按 [Google 条款第 6 条](https://antigravity.google/terms/)与[官方 FAQ](https://antigravity.google/docs/faq/)（2026-12-18 核对），允许把完整任务交给本人登录、未经修改的官方 CLI。支持 `agy`、`antigravity`、`antigravity-cli` 作为实现和复验方。凭据由官方运行时管理，禁止提取令牌、多人共用个人订阅、修改运行时或转作通用模型代理。权限巡检独立执行，缺少明确启动证据时为 `unknown`，启用沙箱时不会判为 `full`。请保留项目自身的生产审批与资源授权检查。
 
 `unit heartbeat` 通过 `agy login --status` 探测本地 CLI（可用 `OLP_AGY` 指定可执行文件）。只上报是否安装和登录状态，不传账号或登录输出。0 表示已登录，1 表示未登录，超时和其他退出码表示未知。已登录时，显式派卡和自动选单元都不需要提前常驻复验窗格。仅凭安装且登录未知时不自动选作 agy 复验方。已有运行窗格可作为能力证据，明确未登录仍会拒绝。
 启动权限识别支持项目、附加目录、日志文件和运行模式的分隔或等号写法。`--mode auto` 本身不证明完整权限，沙箱、计划模式和参数歧义不会授予完整权限。
@@ -357,7 +358,7 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 
 | 新命令 | 现在的入口 | 在哪运行 |
 |---|---|---|
-| `olp relay open <上级卡号> <单元> --log <日志目录> --title <标题> [派卡选项]` | Rust(`src/olp/relay.rs`) | 下级 hub |
+| `olp relay open <上级卡号> <单元> --parent-attempt-seq <上级轮次> --log <日志目录> --title <标题> [派卡选项]` | Rust(`src/olp/relay.rs`) | 下级 hub |
 | `olp relay status [<上级卡号>] --log <日志目录> [--json]` | Rust(`src/olp/relay.rs`) | 下级 hub |
 | `olp relay deliver <上级卡号> --log <日志目录> [--repo <工作克隆>] [--from low] [--to hub] [--base main] [--verified-by 署名] [--ack] [--dry-run]` | Rust(`src/olp/relay.rs`) | 下级 hub |
 | `olp relay watch --log <日志目录> [--notify <命令>] [--auto-ack] [--once] [--interval 秒]` | Rust(`src/olp/relay.rs`) | 下级 hub |
@@ -365,7 +366,7 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 
 一个集群可以整体登记成另一个集群的一台单元(`docs/OLP_FEDERATION.md`,`.spec/task-olp-relay.spec.md`)。
 下级 hub 的主持用 `relay open` 把上级的卡拆成本地卡:就是一次 `card dispatch`,事件里多记一项
-`parent`(上级卡号)。对应关系只在下级的日志里,上级不需要知道。`relay status` 按上级卡列出本地卡
+`parent`（上级卡号），并用 `--parent-attempt-seq` 保存上级收件箱的原轮次。对应关系只在下级的日志里,上级不需要知道。`relay status` 按上级卡列出本地卡
 各自到哪一步:本地卡(作废的不算)全部采认即可交付;有回执 `blocked` / `wontdo` 的等主持判断。
 
 `relay deliver` 在一个工作克隆里(远程 `--from` 是下级 hub 的仓库,`--to` 是上级的)把本地卡的
@@ -401,7 +402,7 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 | `olp repo init <裸仓库> --board <板>` | Rust(`src/olp/repo.rs`),原 `olp-git-hub.py init` | hub |
 | `olp repo serve --unit U --repo R` | Rust(`src/olp/repo.rs`),原 `olp-git-hub.py serve` | hub(ssh 强制命令) |
 | `olp repo connect-local --unit U --repo R` | Rust(`src/olp/repo.rs`),原 `olp-git-hub.py connect-local` | 单元(单机部署) |
-| `olp repo push <N> --verified-by S [--force]` | Rust(`src/olp/localpr.rs`),原 `olp-task-push.sh` | 单元 |
+| `olp repo push <N> --verified-by <署名> [--attempt-seq <S>] [--force]` | Rust(`src/olp/localpr.rs`),原 `olp-task-push.sh` | 单元 |
 | `olp repo status --repo R --board <板>` | Rust(`src/olp/localpr.rs`),原 `olp-local-pr.py status` | hub |
 | `olp repo verify-merge before/after --repository OWNER/REPO --pr N --head SHA --receipt FILE …` | `src/olp/merge.rs` | hub |
 | `olp repo promote <N> --repo R --board <板>` | Rust(`src/olp/localpr.rs`),原 `olp-local-pr.py promote` | hub |

@@ -102,7 +102,6 @@ pub(in crate::olp) fn project(events: &[Event]) -> BTreeMap<u64, TaskOutcome> {
             {
                 item.state = "working".into();
             }
-            "snoozed" => item.state = "snoozed".into(),
             _ => (),
         }
     }

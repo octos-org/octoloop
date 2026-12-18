@@ -112,6 +112,47 @@ fn native_init_lays_the_scaffold_once() {
     assert_eq!(out.status.code(), Some(2));
 }
 
+#[test]
+fn new_projects_and_bundled_unit_hosts_preserve_the_original_delivery_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let check = |card: &str| {
+        for rule in [
+            "octoloop remote inbox",
+            "attempt_seq",
+            "pickup_only",
+            "snoozed",
+            "manual_review",
+            "OLP_DENY_AGENTS",
+            "GO_ONCE",
+        ] {
+            assert!(card.contains(rule), "missing {rule}");
+        }
+        for command in ["octoloop remote ack ", "octoloop repo push "] {
+            assert!(
+                card.lines()
+                    .any(|line| line.contains(command) && line.contains("--attempt-seq")),
+                "unscoped example for {command}"
+            );
+        }
+    };
+    for lang in ["en", "zh"] {
+        let project = dir.path().join(lang);
+        std::fs::create_dir(&project).unwrap();
+        let out = olp(&home, &project, &["init"], &[("OLP_INIT_LANG", lang)]);
+        assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+        let card = std::fs::read_to_string(project.join("AGENTS.md")).unwrap();
+        assert!(card.contains("claimed --attempt-seq"));
+        check(&card);
+    }
+    let installed = olp(&home, dir.path(), &["skill", "install", "--home-only"], &[]);
+    assert!(installed.status.success(), "{}", stderr(&installed));
+    let record = std::fs::read_to_string(home.join(".octos/outer/octoscode-home")).unwrap();
+    let skill = Path::new(record.trim()).join("skills/octoloop/AGENTS.md");
+    check(&std::fs::read_to_string(skill).unwrap());
+}
+
 /// Scenario: 安装卡只依赖 Rust 二进制和规程目录
 #[test]
 fn native_skill_card_uses_the_bundled_protocol() {

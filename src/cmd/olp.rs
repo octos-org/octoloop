@@ -404,7 +404,7 @@ const COMMANDS: &[Entry] = &[
         group: "remote",
         action: Some("inbox"),
         target: Target::Rust(crate::olp::client::inbox),
-        help: "事件日志:派给本单元、还没领取的卡;领取用 remote progress <N> claimed",
+        help: "事件日志收件箱，按 next 领取并保留 --attempt-seq",
     },
     Entry {
         group: "remote",

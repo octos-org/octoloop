@@ -8,7 +8,8 @@
 ## 1. hub 上:建仓库
 
 ```bash
-scripts/olp-git-hub.py init /srv/olp/hub.git --board <repo>/.octos/OUTER_LOOP_REVIEW.md
+# board 为本项目日志目录或 Markdown 黑板的绝对路径
+octoloop repo init /srv/olp/hub.git --board "$board"
 ```
 
 建裸仓库、装两个钩子、把黑板路径记进仓库配置。重跑是安全的(换了脚本路径或
@@ -19,11 +20,11 @@ scripts/olp-git-hub.py init /srv/olp/hub.git --board <repo>/.octos/OUTER_LOOP_RE
 在 hub 的 `~/.ssh/authorized_keys` 里,每个单元一行:
 
 ```
-command="/path/bin/octoscode olp repo serve --unit m07 --repo /srv/olp/hub.git",no-pty,no-port-forwarding,no-agent-forwarding ssh-ed25519 AAAA… m07-git
+command="/path/bin/octoloop repo serve --unit m07 --repo /srv/olp/hub.git",no-pty,no-port-forwarding,no-agent-forwarding ssh-ed25519 AAAA… m07-git
 ```
 
-`/path/bin/octoscode` 写 `command -v octoscode` 的结果(sshd 执行强制命令时 PATH
-很短)。升级 octoscode 后不用改;`octoscode olp doctor` 检查这些行。
+`/path/bin/octoloop` 写 `command -v octoloop` 的结果(sshd 执行强制命令时 PATH
+很短)。升级后请确认该路径仍指向当前 octoloop;`octoloop doctor` 检查这些行。
 
 这个密钥只能对这个仓库做 git 推送与拉取,钩子看到的单元号由这一行决定,单元
 自己改不了。**不要给单元发不带强制命令的密钥**:不带单元号的推送被视为 hub
@@ -52,10 +53,11 @@ unit: m07
 olp/v3 起,单元主持在卡上指定的复验方全部通过后推送,署名写出各复验方:
 
 ```bash
-octoscode olp repo push 212 --verified-by m07-codex+claude
+# 日志通道示例，S 取本轮 remote inbox 返回的 attempt_seq
+octoloop repo push 212 --verified-by m07-codex+claude --attempt-seq "$S"
 ```
 
-返工或 rebase 到新种子后覆盖先前推过的分支,加 `--force`。
+Markdown 通道省略 `--attempt-seq`。重试推送保留原轮次。收到 `returned` 后先按说明返工并重新复验，再用新轮次推送。确需覆盖先前推过的分支时加 `--force`。
 
 用哪些复验方写在卡的 `review:` 行上。通常的做法:operator 给出范围或原则(哪台机器上
 有哪些可用的 agent、什么样的卡用几个——这些只有 operator 知道),大外环派卡时按卡的
@@ -94,16 +96,16 @@ hub 的钩子会拒收:
 拒收,提示改用 `connect-local`:照收会绕开上面的规则,黑板上也不会登记。
 
 黑板登记失败不回滚推送,只在推送方的输出里告警——这时请直接告知大外环。
-hub 上的写板脚本依赖 `flock`,非交互 ssh 的 PATH 里要能找到它。
+日志通道若在接收和登记之间发生打回，Git 引用可能已更新。先核对 Hub 分支、回执和 `attempt_seq`，不可给旧提交换上新轮次重试。
 
 ## 单机:hub 仓库在本机
 
 hub 与单元在同一台机器时,在单元的工作仓库里执行一次:
 
 ```bash
-scripts/olp-git-hub.py connect-local --unit m01 --repo /srv/olp/hub.git
+octoloop repo connect-local --unit m01 --repo /srv/olp/hub.git
 ```
 
 它把 `hub` 远程指向本机的裸仓库,并让 git 的推送与拉取经同一个 `serve` 进行,单元号由
-这里给出,推送规则不变。之后 `scripts/olp-task-push.sh` 照常使用。同一个用户下没有身份
+这里给出,推送规则不变。之后 `octoloop repo push` 照常使用。同一个用户下没有身份
 隔离,见 `docs/OLP_CLUSTER.md` §8。
