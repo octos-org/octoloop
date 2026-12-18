@@ -154,7 +154,7 @@ pub(super) fn duty_state(project: &str) -> String {
         .unwrap_or_else(|| "ERROR".to_string())
 }
 
-fn state_path(project: &str) -> PathBuf {
+pub(super) fn state_path(project: &str) -> PathBuf {
     let real = std::fs::canonicalize(project).unwrap_or_else(|_| PathBuf::from(project));
     let digest = Sha256::digest(real.to_string_lossy().as_bytes());
     let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();

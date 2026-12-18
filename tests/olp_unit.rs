@@ -98,6 +98,11 @@ impl Hub {
         cmd.args(["olp", "unit"])
             .env("OLP_UNITS_DIR", self.units_dir())
             .env("OLP_UNIT_CHECKS_DIR", self.checks_dir())
+            // The explicit login-status tests replace these with fixtures.
+            // Ordinary heartbeats must not query real provider accounts.
+            .env("OLP_CLAUDE", self.dir.path().join("no-claude"))
+            .env("OLP_CODEX", self.dir.path().join("no-codex"))
+            .env("OLP_AGY", self.dir.path().join("no-agy"))
             .env("OLP_PI_AGENT_DIR", self.dir.path().join("pi-agent"))
             .env("OLP_HERDR", self.dir.path().join("herdr"));
         cmd

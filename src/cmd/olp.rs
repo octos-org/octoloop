@@ -610,6 +610,20 @@ const COMMANDS: &[Entry] = &[
         target: Target::Rust(crate::olp::protect::status),
         help: "读取资源清单，检查托管代次和释放证据",
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Entry {
+        group: "session",
+        action: None,
+        target: Target::Rust(crate::olp::session::run),
+        help: "绑定、核对或撤销精确恢复会话",
+    },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Entry {
+        group: "resume",
+        action: None,
+        target: Target::Rust(crate::olp::session::resume),
+        help: "按 UUID 对账并续接已登记的会话",
+    },
     Entry {
         group: "task",
         action: None,
@@ -677,6 +691,7 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         ("watch", Some("ack")) => meta_of(Any, yes, no),
         ("watch", Some("unsubscribe")) => meta_of(Any, yes, no),
         ("resource", Some("status")) => meta_of(Any, no, no),
+        ("session" | "resume", None) => meta_of(Any, None, None),
         ("task" | "approval", None) => meta_of(Hub, None, None),
         ("reader", None) => meta_of(Any, None, no),
         ("board", Some("recover")) => meta_of(Hub, yes, yes),

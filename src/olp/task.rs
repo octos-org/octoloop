@@ -27,6 +27,9 @@ pub(super) struct Plan {
     pub resource: Option<Binding>,
     #[serde(default)]
     pub requires_human_approval: bool,
+    /// Local ledger IDs. Default omitted to keep existing signed plans stable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub go_once: Vec<String>,
 }
 
 impl Plan {
@@ -69,7 +72,13 @@ impl Plan {
     }
 
     fn validate(&self, log: &Path) -> Result<()> {
-        if !ops::valid_name(&self.id)
+        if self.go_once.len() > 32
+            || self
+                .go_once
+                .iter()
+                .enumerate()
+                .any(|(i, n)| !ops::valid_name(n) || self.go_once[..i].contains(n))
+            || !ops::valid_name(&self.id)
             || !super::unit::is_unit(&self.unit)
             || self.body.trim().is_empty()
             || self.review.iter().any(|s| !super::unit::is_unit(s))

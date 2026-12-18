@@ -21,6 +21,8 @@
 //!   guard saw (`olp guard forward`), recorded once per key;
 //! - `inbox [<窗格>]` — this unit's cards that were dispatched to a pane and
 //!   not claimed yet (`progress <N> claimed` claims one);
+//! - `reconcile` is read-only. `session-bind` / `session-close` only
+//!   affect the authenticated unit's own attempts. No remote approval API.
 //! - `events [<之后的序号>]` — the events about this unit's cards, as JSON
 //!   Lines. Other units' cards are not shown.
 //!
@@ -275,6 +277,27 @@ pub fn run(argv: &[String]) -> i32 {
     let log = Log::at(&dir);
     let card = |word: &str| word.parse::<u64>().ok().filter(|n| *n > 0);
     match request.as_slice() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        [cmd @ ("reconcile" | "session-bind" | "session-close")] => {
+            let body = match one_line() {
+                Ok(text) => text,
+                Err(e) => return refuse(&e),
+            };
+            match super::session::remote(std::path::Path::new(&dir), &unit, cmd, &body) {
+                Ok(value) => {
+                    println!("{value}");
+                    0
+                }
+                Err(super::ops::Fault(code, why)) => {
+                    if code == 4 || code == 75 {
+                        eprintln!("olp-hub: 会话状态不可读取");
+                        LOG_FAILED
+                    } else {
+                        refuse(&why)
+                    }
+                }
+            }
+        }
         ["ack", n, result, key @ ..] if key.len() <= 1 => {
             // A key lets a retried ACK be recorded once. It is the unit's
             // own: `<unit>:…`.

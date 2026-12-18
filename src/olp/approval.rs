@@ -123,6 +123,12 @@ impl Request {
         Ok(buf)
     }
     fn validate(&self, events: &[Event], policy: &Policy, task: &Task) -> Result<()> {
+        if matches!(self.operation, Purpose::Dispatch) && task.assigned(events).is_some() {
+            return fail(5, "任务已经派出");
+        }
+        self.check_binding(events, policy, task)
+    }
+    fn check_binding(&self, events: &[Event], policy: &Policy, task: &Task) -> Result<()> {
         if self.namespace != NS
             || self.project != policy.project
             || self.log != policy.log
@@ -136,21 +142,18 @@ impl Request {
         {
             return fail(5, "审批与项目、计划、签署人或撤销代次不符，或已过期");
         }
-        match &self.operation {
-            Purpose::Dispatch if task.assigned(events).is_some() => return fail(5, "任务已经派出"),
-            Purpose::Promote {
-                card,
-                attempt_seq,
-                head,
-                accepted_seq,
-                ..
-            } => {
-                let (n, a, sha, s) = candidate(events, task)?;
-                if (*card, *attempt_seq, head.as_str(), *accepted_seq) != (n, a, sha, s) {
-                    return fail(5, "批准的候选提交或采认轮次已经改变");
-                }
+        if let Purpose::Promote {
+            card,
+            attempt_seq,
+            head,
+            accepted_seq,
+            ..
+        } = &self.operation
+        {
+            let (n, a, sha, s) = candidate(events, task)?;
+            if (*card, *attempt_seq, head.as_str(), *accepted_seq) != (n, a, sha, s) {
+                return fail(5, "批准的候选提交或采认轮次已经改变");
             }
-            _ => (),
         }
         Ok(())
     }
@@ -312,7 +315,7 @@ fn verified(events: &[Event], task: &Task, op: &Purpose, path: &Path) -> Result<
     }
     let e = grant(events, task, op)?;
     let request: Request = serde_json::from_value(e.data["request"].clone())?;
-    request.validate(events, &policy, task)?;
+    request.check_binding(events, &policy, task)?;
     let fingerprint = verify(
         &policy,
         &request,
@@ -325,6 +328,21 @@ fn verified(events: &[Event], task: &Task, op: &Purpose, path: &Path) -> Result<
         digest: identify(e, &policy)?,
         expires: request.expires_at,
     })
+}
+
+/// Resuming revalidates an existing grant. It can neither mint one
+/// nor approve an already dispatched plan.
+pub(super) fn resume(
+    events: &[Event],
+    task: Option<&Task>,
+    resource: bool,
+    path: &Path,
+) -> Result<()> {
+    if required(events, task, resource)? {
+        let t = task.ok_or_else(|| Fault(5, "当前策略要求有签批的任务".into()))?;
+        verified(events, t, &Purpose::Dispatch, path)?;
+    }
+    Ok(())
 }
 
 pub(super) fn preflight(events: &[Event], t: &Task, path: &Path) -> Result<Option<Proof>> {

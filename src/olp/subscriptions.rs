@@ -101,7 +101,7 @@ fn dir(path: &Path) -> PathBuf {
     }
 }
 
-fn location(path: &Path) -> PathBuf {
+pub(super) fn location(path: &Path) -> PathBuf {
     dir(path).join("subscriptions.json")
 }
 
@@ -590,6 +590,14 @@ fn tick(path: &Path) -> Result<(Value, bool, Option<Duration>)> {
 }
 
 pub fn serve(argv: &[String]) -> i32 {
+    serve_registered(argv, || {}, || false)
+}
+
+pub(super) fn serve_registered(
+    argv: &[String],
+    ready: impl FnOnce(),
+    requested: impl Fn() -> bool,
+) -> i32 {
     ops::cli(argv, |args: Serve| {
         if !(1..=3600).contains(&args.interval) || args.timeout == Some(0) {
             return fail(2, "轮询间隔须为 1 至 3600 秒，超时须为正数");
@@ -613,13 +621,17 @@ pub fn serve(argv: &[String]) -> i32 {
             &(),
             args.once,
         )?;
+        let mut ready = Some(ready);
         let start = Instant::now();
         let deadline = args.timeout.map(|n| Duration::from_secs(n.into()));
         loop {
             let (mut stats, more, wake) = tick(&path)?;
             stats["has_more"] = json!(more);
-            if args.once || stats["active"] == 0 || lease.stopped() {
+            if args.once || stats["active"] == 0 || lease.stopped() || requested() {
                 return Ok(stats);
+            }
+            if let Some(started) = ready.take() {
+                started();
             }
             let period = if more {
                 Duration::ZERO
@@ -628,7 +640,8 @@ pub fn serve(argv: &[String]) -> i32 {
             };
             let period = wake.map_or(period, |t| t.min(period));
             let wait = deadline.map_or(period, |t| period.min(t.saturating_sub(start.elapsed())));
-            if lease.wait(wait) || deadline.is_some_and(|t| start.elapsed() >= t) {
+            if lease.wait_until(wait, &requested) || deadline.is_some_and(|t| start.elapsed() >= t)
+            {
                 return Ok(stats);
             }
         }

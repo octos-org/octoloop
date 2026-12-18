@@ -1,11 +1,17 @@
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let restoring = args.get(1).is_some_and(|s| s == "resume")
+        || (args.get(1).is_some_and(|s| s == "olp") && args.get(2).is_some_and(|s| s == "resume"));
     // SAFETY: before threads, plugins, the async runtime or any command.
     // A terminal credential belongs to the registering process only.
     unsafe {
         std::env::remove_var("OSC7577_TOKEN");
         std::env::remove_var("PROGRAM_RESUME_TOKEN");
+        if restoring {
+            // The wrapper owns any registration, never the nested provider.
+            std::env::remove_var("HERDR_ENV");
+        }
     }
-    let args: Vec<String> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) && args.len() == 2 {
         println!(
             "octoloop {} ({} {})",

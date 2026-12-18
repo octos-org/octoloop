@@ -94,6 +94,50 @@ fn link(hub: Option<&String>, unit: Option<&String>) -> Result<Link, String> {
     Ok(Link { hub, unit, log })
 }
 
+/// Resolve from the same local configuration as inbox. A locator can
+/// never specify an SSH executable, host, unit or remote command line.
+fn session_link() -> super::ops::Result<(Link, String)> {
+    use super::ops::{self, Fault, fail};
+    if !log_mode() {
+        return fail(5, "恢复需要 store=log 的单元配置");
+    }
+    let l = link(None, None).map_err(|why| Fault(5, why))?;
+    let path = if l.hub == LOCAL {
+        Some(Path::new(&l.log).canonicalize()?)
+    } else {
+        None
+    };
+    let digest = ops::digest(&serde_json::to_vec(&(
+        &l.hub,
+        &l.unit,
+        path,
+        std::env::var_os("OLP_SSH"),
+    ))?);
+    Ok((l, digest))
+}
+
+pub(super) fn session_target() -> super::ops::Result<(String, String)> {
+    session_link().map(|(l, d)| (l.unit, d))
+}
+
+pub(super) fn session_rpc(
+    expected: &str,
+    command: &str,
+    body: &str,
+) -> super::ops::Result<serde_json::Value> {
+    use super::ops::{Fault, fail};
+    let (l, digest) = session_link()?;
+    if digest != expected {
+        return fail(5, "单元配置或 Hub 目标已改变");
+    }
+    let reply = send_words(&l, &[command.to_owned()], body)
+        .ok_or_else(|| Fault(4, "无法连接 Hub，暂停恢复".into()))?;
+    if reply.code != 0 {
+        return fail(5, format!("Hub 对账失败 {}", reply.stderr));
+    }
+    Ok(serde_json::from_slice(&reply.stdout)?)
+}
+
 struct Reply {
     code: i32,
     stdout: Vec<u8>,

@@ -307,9 +307,12 @@ impl Lease {
     }
 
     pub(super) fn wait(&self, period: Duration) -> bool {
+        self.wait_until(period, || false)
+    }
+    pub(super) fn wait_until(&self, period: Duration, requested: impl Fn() -> bool) -> bool {
         let start = Instant::now();
         loop {
-            if self.stopped() {
+            if requested() || self.stopped() {
                 return true;
             }
             let left = period.saturating_sub(start.elapsed());

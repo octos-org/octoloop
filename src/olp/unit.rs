@@ -782,7 +782,7 @@ fn is_codex_cfg_key(key: &str) -> bool {
     false
 }
 
-fn is_uuid(s: &str) -> bool {
+pub(super) fn is_uuid(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 36 {
         return false;

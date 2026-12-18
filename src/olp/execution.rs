@@ -537,42 +537,68 @@ pub fn revoke(argv: &[String]) -> i32 {
 
 pub fn status(argv: &[String]) -> i32 {
     ops::cli(argv, |a: Identifier| {
-        let (dir, ticket) = issued(&ledger(a.ledger.as_deref(), false)?, &a.id)?;
-        // A result is published after consumption and before releasing the lock.
-        // Read in reverse order and recheck a missing result if the lock is free.
-        let result_path = dir.join("result.json");
-        let mut result: Option<Completion> = ops::read(&result_path)?;
-        let spent: Option<Receipt> = ops::read(&dir.join("consumed.json"))?;
-        let mut active = false;
-        if result.is_none() && spent.as_ref().is_some_and(|r| !r.revoked) {
-            let file = File::open(dir.join("attempt.lock"))?;
-            match FileExt::try_lock_shared(&file) {
-                Ok(()) => result = ops::read(&result_path)?,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => active = true,
-                Err(e) => return Err(e.into()),
-            }
+        inspect_status(a.ledger.as_deref(), &a.id)
+    })
+}
+
+fn inspect_status(path: Option<&Path>, id: &str) -> Result<Value> {
+    let (dir, ticket) = issued(&ledger(path, false)?, id)?;
+    // A result is published after consumption and before releasing the lock.
+    // Read in reverse order and recheck a missing result if the lock is free.
+    let result_path = dir.join("result.json");
+    let mut result: Option<Completion> = ops::read(&result_path)?;
+    let spent: Option<Receipt> = ops::read(&dir.join("consumed.json"))?;
+    let mut active = false;
+    if result.is_none() && spent.as_ref().is_some_and(|r| !r.revoked) {
+        let file = File::open(dir.join("attempt.lock"))?;
+        match FileExt::try_lock_shared(&file) {
+            Ok(()) => result = ops::read(&result_path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => active = true,
+            Err(e) => return Err(e.into()),
         }
-        let state = match (&spent, &result) {
-            (None, None) if ticket.expires_at <= Utc::now() => "EXPIRED",
-            (None, None) => "PENDING",
-            (None, Some(_)) => return fail(4, "结果存在但缺少消费记录，禁止重放"),
-            (Some(r), _) if r.ticket_sha256 != sha(&ticket)? => {
-                return fail(4, "消费记录与授权不符");
+    }
+    let state = match (&spent, &result) {
+        (None, None) if ticket.expires_at <= Utc::now() => "EXPIRED",
+        (None, None) => "PENDING",
+        (None, Some(_)) => return fail(4, "结果存在但缺少消费记录，禁止重放"),
+        (Some(r), _) if r.ticket_sha256 != sha(&ticket)? => {
+            return fail(4, "消费记录与授权不符");
+        }
+        (Some(r), Some(out)) => {
+            if r.revoked || out.receipt_sha256 != sha(r)? {
+                return fail(4, "结果记录与消费凭据不符");
             }
-            (Some(r), Some(out)) => {
-                if r.revoked || out.receipt_sha256 != sha(r)? {
-                    return fail(4, "结果记录与消费凭据不符");
-                }
-                &out.state
-            }
-            (Some(r), None) if r.revoked => "REVOKED",
-            (Some(_), None) if active => "IN_PROGRESS",
-            (Some(_), None) => "INTERRUPTED_UNKNOWN",
-        };
-        Ok(
-            json!({"id":a.id,"plan_sha256":ticket.plan_sha256,"issued_at":ticket.issued_at,
+            &out.state
+        }
+        (Some(r), None) if r.revoked => "REVOKED",
+        (Some(_), None) if active => "IN_PROGRESS",
+        (Some(_), None) => "INTERRUPTED_UNKNOWN",
+    };
+    Ok(
+        json!({"id":id,"plan_sha256":ticket.plan_sha256,"issued_at":ticket.issued_at,
             "expires_at":ticket.expires_at,"consumed":spent.is_some(),"consumed_at":spent.as_ref().map(|r|r.at),
             "state":state,"result":result}),
-        )
-    })
+    )
+}
+
+/// A locator stores only the digest of the immutable ticket, never the
+/// capability itself. Pending tickets can be bound but cannot auto-resume.
+pub(super) fn resume_ticket(id: &str, register: bool) -> Result<String> {
+    let root = ledger(None, false)?;
+    let (_, ticket) = issued(&root, id)?;
+    let report = inspect_status(Some(&root), id)?;
+    let state = report["state"].as_str().unwrap_or_default();
+    let safe = match state {
+        "PENDING" => register,
+        "COMPLETED" => report["result"]["exit_code"] == 0,
+        "REVOKED" => true,
+        _ => false,
+    };
+    if !safe {
+        return fail(
+            5,
+            format!("GO_ONCE {state}，停止恢复并要求人工核销，禁止重放"),
+        );
+    }
+    sha(&ticket)
 }

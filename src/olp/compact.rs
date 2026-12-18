@@ -96,7 +96,12 @@ pub struct Retention {
 fn governance(e: &Event) -> bool {
     matches!(
         e.kind.as_str(),
-        "approval_policy" | "task_created" | "approved" | "approval_revoked"
+        "approval_policy"
+            | "task_created"
+            | "approved"
+            | "approval_revoked"
+            | "session_bound"
+            | "session_closed"
     )
 }
 

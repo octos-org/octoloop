@@ -13,6 +13,8 @@
 
 [派单、返工与人工签批](OLP_GOVERNANCE.md) 说明 `task`、`approval`、`--attempt-seq` 与 Git 接收门禁。合约见 `.spec/task-olp-governance.spec.md`。
 
+[精确会话接续](OLP_SESSION.md) 说明 `session register|list|revoke`、`resume <UUID> [--check --json]` 与 Hub 只读对账。合约见 `.spec/task-olp-session.spec.md`。
+
 ## 1. 写入和迁移
 
 新项目运行 `octoloop init .`，先检查 `AGENTS.md`。迁移已有项目时保留原板、历史归档、
@@ -491,7 +493,7 @@ MCP 原生写入 `OUTER_LOOP_MCP.md`。若仍有旧的 `board_append.sh`，传�
 - **严格只读**:直接无锁读事件日志与单元登记/心跳文件,绝不写入 `--log`、`--units-dir`、任何锁文件,也不调用 `herdr`。
 - **大外环主控识别**:按优先级解析主控 Agent(`outer-duty` HELD 持锁者 → `--outer-agent` / `OLP_OUTER_AGENT` → 最近外环事件 `actor` → `未识别`),并在快照 `outer` 与拓扑 Tier-1 / 顶栏突出展示。
 - **路由**:`GET /`(内置面板 HTML)、`GET /api/snapshot`(完整 JSON 快照)、`GET /api/stream`(SSE 实时推送 `event: snapshot` + 每 15 秒 `: ping`)。
-- **鉴权**:`--auth <user:pass>` 或环境变量 `OLP_DASHBOARD_AUTH` 启用 HTTP Basic Auth(覆盖所有路由,未通过返回 `401` + `WWW-Authenticate: Basic realm="OctoLoop"`);绑定非回环地址且未配鉴权时在 stderr 给出告警。
+- **鉴权** 推荐安全注入环境变量 `OLP_DASHBOARD_AUTH`，兼容选项 `--auth <user:pass>` 会在进程列表暴露凭据。启用 HTTP Basic Auth(覆盖所有路由,未通过返回 `401` + `WWW-Authenticate: Basic realm="OctoLoop"`);绑定非回环地址且未配鉴权时在 stderr 给出告警。
 - **端口**:默认 `127.0.0.1:7788`,支持 `:0` / `127.0.0.1:0` 随机端口,启动后向 stdout 输出实际 `http://<addr>/`。
 
 ## 3. 写进系统里的命令
