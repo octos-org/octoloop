@@ -908,3 +908,138 @@ fn snoozed_unclaimed_panes_sleep_and_unclaimed_returns_keep_their_instructions()
         None
     );
 }
+
+#[test]
+fn pending_and_claimed_deliveries_recheck_generation_without_blocking_other_units() {
+    let s = Site::new();
+    s.unit("m07");
+    s.unit("m08");
+    let mut p = plan("install", "m07", &[], 0);
+    p["resource"] = json!({"id":"lab","generation":4});
+    p["body"] = json!("fenced content");
+    s.add(p);
+    let lease = |generation: u64, state: &str| {
+        let obs = ["local", "station"].map(|name| {
+            json!({
+                "source":name, "state":state, "generation":generation,
+                "observed_at":"2020-01-01T00:00:00Z", "expires_at":UNTIL,
+                "evidence_sha256":"e".repeat(64)
+            })
+        });
+        let data = json!({"version":2,"expires_at":UNTIL,"cards":[],"resources":[{
+            "id":"lab","mode":"WRITE","generation":generation,"state":state,
+            "units":["m07"],"cards":[1],"observations":obs,"evidence_sha256":"a".repeat(64)
+        }]});
+        s.write("leases", data.to_string());
+    };
+    let manifest = [("OLP_PROTECT_MANIFEST", "leases")];
+    lease(4, "ABSENT");
+    let out = s.run(DISPATCH, "", &manifest, 0);
+    let a = serde_json::from_slice::<Value>(&out.stdout).unwrap()["attempt_seq"].to_string();
+    s.run(
+        &[
+            "card", "open", "--unit", "m08", "--title", "other", "--log", "log",
+        ],
+        "unrelated",
+        &manifest,
+        0,
+    );
+    let report = |unit: &str| {
+        let out = s.run(
+            &["remote", "serve-log", "--unit", unit, "--log", "log"],
+            "",
+            &[manifest[0], ("SSH_ORIGINAL_COMMAND", "inbox")],
+            0,
+        );
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let stopped = || {
+        let r = report("m07");
+        assert_eq!(r["items"], json!([]));
+        assert_eq!(r["held"], json!([]));
+        assert!(r.get("ticket_checks").is_none());
+        assert_eq!(r["manual_review"][0]["attempt_seq"].to_string(), a);
+        assert!(!r.to_string().contains("fenced content"));
+    };
+    assert_eq!(report("m07")["items"][0]["number"], 1);
+    for (generation, state) in [(4, "KEPT"), (4, "HELD"), (5, "ABSENT")] {
+        lease(generation, state);
+        stopped();
+        assert_eq!(report("m08")["items"][0]["number"], 2);
+    }
+    lease(4, "ABSENT");
+    s.run(
+        &["remote", "serve-log", "--unit", "m07", "--log", "log"],
+        "",
+        &[
+            manifest[0],
+            (
+                "SSH_ORIGINAL_COMMAND",
+                &format!("attempt={a} progress 1 claimed"),
+            ),
+        ],
+        0,
+    );
+    assert_eq!(report("m07")["held"][0]["number"], 1);
+    lease(6, "ABSENT");
+    stopped();
+    s.write("leases", "invalid");
+    stopped();
+    std::fs::remove_file(s.path("leases")).unwrap();
+    stopped();
+    assert_eq!(
+        at_unit(&s, &["remote", "inbox"])["manual_review"][0]["number"],
+        1
+    );
+    lease(4, "ABSENT");
+    assert_eq!(report("m07")["held"][0]["number"], 1);
+}
+
+#[test]
+fn direct_cards_also_stop_waking_after_site_policy_changes() {
+    let s = Site::new();
+    s.run(
+        &[
+            "card",
+            "open",
+            "--unit",
+            "m07",
+            "--pane",
+            "w1:p1",
+            "--log",
+            "log",
+            "--title",
+            "plain",
+            "--skip-health",
+            "--impl",
+            "codex",
+            "--review",
+            "claude",
+        ],
+        "task text",
+        &[],
+        0,
+    );
+    assert_eq!(at_unit(&s, &["remote", "inbox"])["items"][0]["number"], 1);
+    let report = |key: &str, value: &str| {
+        let out = s.run(
+            &["remote", "serve-log", "--unit", "m07", "--log", "log"],
+            "",
+            &[(key, value), ("SSH_ORIGINAL_COMMAND", "inbox")],
+            0,
+        );
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(r["items"], json!([]));
+        assert_eq!(r["manual_review"][0]["number"], 1);
+        assert!(!r.to_string().contains("task text"));
+    };
+    report("OLP_DENY_AGENTS", "claude");
+    s.write("leases",json!({"version":2,"expires_at":UNTIL,"cards":[],"resources":[
+        {"id":"lab","generation":2,"state":"KEPT","mode":"WRITE","cards":[1],"units":[],"evidence_sha256":"e".repeat(64)}]}).to_string());
+    report("OLP_PROTECT_MANIFEST", "leases");
+    s.init("all");
+    assert_eq!(
+        at_unit(&s, &["remote", "inbox"])["manual_review"][0]["number"],
+        1
+    );
+}

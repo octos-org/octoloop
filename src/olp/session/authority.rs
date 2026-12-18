@@ -2,11 +2,11 @@
 //! paths, raw session IDs, command lines or terminal credentials.
 use super::{Provider, Role};
 use crate::olp::{
-    approval, cards,
+    cards,
     log::{Draft, Event, Floor, Log},
     ops::{self, Fault, Result, fail},
-    protect::{Binding as Resource, Protection, valid_hash},
-    task::{Task, graph::Graph},
+    protect::{Protection, valid_hash},
+    task::{self, Task, graph::Graph},
     unit,
 };
 use serde::{Deserialize, Serialize};
@@ -134,41 +134,25 @@ fn assess(
         .provider
         .ok_or_else(|| Fault(5, "缺少执行者".into()))?
         .name();
-    let implementer = d.data["impl"].as_str().filter(|x| !x.is_empty());
-    let reviewers: Vec<String> = match d.data.get("review") {
-        None | Some(Value::Null) => vec![],
-        Some(v) => serde_json::from_value(v.clone())?,
-    };
-    unit::check_roles(implementer, &reviewers).map_err(|why| Fault(5, why))?;
-    if scope.role == Role::InnerAgent
-        && implementer.is_some_and(|name| unit::canonical_agent(name) != provider)
-        && !reviewers
-            .iter()
-            .any(|name| unit::canonical_agent(name) == provider)
-    {
-        return fail(5, "Agent 不是该任务指定的执行者或复验者");
-    }
-    let resource: Option<Resource> = serde_json::from_value(d.data["resource"].clone())?;
-    Protection::load(None)
-        .and_then(|p| {
-            p.dispatch(
-                resource.as_ref(),
-                &a.unit,
-                d.key.as_deref().unwrap_or_default(),
-                &[n],
-            )
-        })
-        .map_err(|s| Fault(5, s))?;
     let task = d.data["task"]["id"]
         .as_str()
         .map(|id| Task::get(events, id))
         .transpose()?;
-    if let Some(t) = &task {
-        if d.data["task"] != t.binding() || t.assigned(events).map(|e| e.seq) != Some(d.seq) {
-            return fail(5, "任务计划与派单不一致");
-        }
+    if task
+        .as_ref()
+        .is_some_and(|t| t.assigned(events).map(|e| e.seq) != Some(d.seq))
+    {
+        return fail(5, "任务计划与派单不一致");
     }
-    approval::resume(events, task.as_ref(), resource.is_some(), path)?;
+    let protection = Protection::load(None).map_err(|s| Fault(5, s))?;
+    task::check_wake(
+        events,
+        path,
+        d,
+        task.as_ref(),
+        &protection,
+        (scope.role == Role::InnerAgent).then_some(provider),
+    )?;
     Ok(task.map(|t| t.plan.go_once).unwrap_or_default())
 }
 

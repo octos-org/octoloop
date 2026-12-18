@@ -812,6 +812,9 @@ fn replace(path: &Path, content: &str) -> std::io::Result<()> {
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 #[serde(default)]
 struct WatchState {
+    /// A return before claim starts a new delivery even when the card
+    /// number never left the queue between polls.
+    waiting_attempts: BTreeMap<String, u64>,
     /// When each waiting card was last nudged; negative when the agent did
     /// not pick that nudge up.
     nudged: BTreeMap<String, i64>,
@@ -826,8 +829,8 @@ struct WatchState {
     /// Follow-ups on claimed cards without a receipt: the card's last event
     /// when it was followed up, how many times since, and when.
     followed: BTreeMap<String, (u64, u32, u64)>,
-    /// What `--notify` already said: `new:<N>`, `returned:<N>:<seq>`,
-    /// `quiet:<N>:<seq>`. Each is said once.
+    /// One new delivery per number. Each later return is keyed by its
+    /// activation sequence, each follow-up by the last real action.
     notified: std::collections::BTreeSet<String>,
 }
 
@@ -1191,7 +1194,7 @@ fn notice(kind: &str, cards: &[String], pane: Option<&str>) -> String {
         }
         "new" => format!("有新派卡 #{numbers}:执行 {inbox} 查看(items),按 next 领取、办理、回执"),
         "returned" => format!(
-            "卡 #{numbers} 被外环打回:执行 {inbox},打回的说明在 held 里该卡的 returned.text"
+            "卡 #{numbers} 被外环打回:执行 {inbox},请在 items 或 held 中查该卡的 returned.text，按本轮 next 办理"
         ),
         _ => {
             format!("已领取的卡 #{numbers} 还没有回执:执行 {inbox} 查看(held),办完或办不了都要回执")
@@ -1277,7 +1280,7 @@ pub fn watch(argv: &[String]) -> i32 {
         let ok = match word.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "{WATCH_USAGE}\n\n单元值守:有新派卡且窗格里的 agent 空闲时,往窗格发一句固定短句。不读卡的内容。\n发话后 agent 没有开始工作(例如有对话框挡着)的,--retry 秒后再发一次;连续两次都没接住就不再追着发,\n改按 --renudge 的间隔。\n窗格持续 --retry 秒接不了卡(被对话框或审批挡住、里面没有 agent、发话没人接)时向 hub 报告送达失败,外环的收件箱里会看到。已开始工作而卡仍未领取的,--renudge 秒后再发。\n已领取的卡 --follow-up 秒没有新事件、窗格又空闲(主持停在半路)时,发一句请它接着办并回执;同一张卡在没有新事件期间最多发两次,\n之后由 hub 的停滞判定接手。卡被外环打回时不等这段时间,窗格一空闲就请它返工。\n--notify <命令>:有新派卡、卡被打回、已领取的卡静默过久时,各执行一次这条命令(sh -c),短句从 stdin 给它,\n环境变量 OLP_NOTIFY_KIND(new/returned/quiet)、OLP_NOTIFY_CARDS(卡号,逗号分隔)、OLP_NOTIFY_UNIT。用什么通知由命令决定;\n短句只带卡号。命令失败的下一轮再试。带 --notify 时可以不给窗格:主持是人,只通知、不往任何窗格发话。\n--typed:窗格里是 herdr 跟不上的 agent(如 Kimi Code,一开始工作 herdr 就认不出它)时用。herdr 不肯发话而窗格没被挡住时,\n值守直接把短句敲进去:先等屏幕静止,敲入后要在屏幕上看到这句话才按回车,那一行离开输入框才算送达。只对确实放着 agent 的窗格用。"
+                    "{WATCH_USAGE}\n\n单元值守:有新派卡且窗格里的 agent 空闲时,往窗格发一句固定短句。不读卡的内容。\n发话后 agent 没有开始工作(例如有对话框挡着)的,--retry 秒后再发一次;连续两次都没接住就不再追着发,\n改按 --renudge 的间隔。\n窗格持续 --retry 秒接不了卡(被对话框或审批挡住、里面没有 agent、发话没人接)时向 hub 报告送达失败,外环的收件箱里会看到。已开始工作而卡仍未领取的,--renudge 秒后再发。\n已领取的卡 --follow-up 秒没有新进展、窗格又空闲(主持停在半路)时,发一句请它接着办并回执;同一张卡在没有新进展期间最多发两次。\n再次超时向 Hub 发出本轮告警。卡被外环打回时不等这段时间,窗格一空闲就请它返工。\n--notify <命令>:有新派卡、卡被打回、已领取的卡静默过久时,各执行一次这条命令(sh -c),短句从 stdin 给它,\n环境变量 OLP_NOTIFY_KIND(new/returned/quiet/manual_review)、OLP_NOTIFY_CARDS(卡号,逗号分隔)、OLP_NOTIFY_UNIT。用什么通知由命令决定;\n短句只带卡号。命令失败的下一轮再试。带 --notify 时可以不给窗格:主持是人,只通知、不往任何窗格发话。\n--typed:窗格里是 herdr 跟不上的 agent(如 Kimi Code,一开始工作 herdr 就认不出它)时用。herdr 不肯发话而窗格没被挡住时,\n值守直接把短句敲进去:先等屏幕静止,敲入后要在屏幕上看到这句话才按回车,那一行离开输入框才算送达。只对确实放着 agent 的窗格用。"
                 );
                 return 0;
             }
@@ -1392,10 +1395,11 @@ pub fn watch(argv: &[String]) -> i32 {
                     let mut now_due: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
                     for item in report["items"].as_array().into_iter().flatten() {
                         if let Some(n) = item["number"].as_u64() {
-                            now_due
-                                .entry("new")
-                                .or_default()
-                                .push((format!("new:{n}"), n.to_string()));
+                            let (kind, key) = match item["returned"]["seq"].as_u64() {
+                                Some(seq) => ("returned", format!("returned:{n}:{seq}")),
+                                None => ("new", format!("new:{n}")),
+                            };
+                            now_due.entry(kind).or_default().push((key, n.to_string()));
                         }
                     }
                     for card in report["held"].as_array().into_iter().flatten() {
@@ -1404,11 +1408,11 @@ pub fn watch(argv: &[String]) -> i32 {
                         else {
                             continue;
                         };
-                        if card["returned"]["seq"].as_u64().is_some() {
+                        if let Some(returned) = card["returned"]["seq"].as_u64() {
                             now_due
                                 .entry("returned")
                                 .or_default()
-                                .push((format!("returned:{n}:{seq}"), n.to_string()));
+                                .push((format!("returned:{n}:{returned}"), n.to_string()));
                         } else if card["quiet_seconds"].as_i64().unwrap_or(0)
                             >= i64::try_from(follow_up).unwrap_or(i64::MAX)
                         {
@@ -1455,16 +1459,36 @@ pub fn watch(argv: &[String]) -> i32 {
                     }
                     break 'round;
                 };
-                let waiting: Vec<String> = report["items"]
-                    .as_array()
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(|i| i["number"].as_u64())
-                            .map(|n| n.to_string())
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let mut waiting = Vec::new();
+                let mut rework = false;
+                let mut changed = false;
+                let mut attempts = BTreeMap::new();
+                for item in report["items"].as_array().into_iter().flatten() {
+                    let Some(n) = item["number"].as_u64() else {
+                        continue;
+                    };
+                    let card = n.to_string();
+                    let returned = item["returned"]["seq"].as_u64();
+                    rework |= returned.is_some();
+                    if let Some(seq) = item["attempt_seq"].as_u64().or(returned) {
+                        // Keep pre-upgrade first-delivery timers. Without a
+                        // saved attempt they cannot suppress a real return.
+                        let prior = st.waiting_attempts.get(&card);
+                        if prior.map_or(returned.is_some(), |old| *old != seq) {
+                            st.nudged.remove(&card);
+                            st.picked.remove(&card);
+                            st.reported.remove(&card);
+                            changed = true;
+                        }
+                        attempts.insert(card.clone(), seq);
+                    }
+                    waiting.push(card);
+                }
+                st.waiting_attempts = attempts;
+                if changed {
+                    st.misses = 0;
+                    st.stuck = None;
+                }
                 let attempt_for = |bucket: &str, card: &str| {
                     report[bucket].as_array()?.iter().find(|i| {
                         i["number"].as_u64().map(|n| n.to_string()).as_deref() == Some(card)
@@ -1552,7 +1576,12 @@ pub fn watch(argv: &[String]) -> i32 {
                         "--timeout",
                         &timeout,
                     ]);
-                    match say(pane, &wake_sentence(pane), typed, idle) {
+                    let mut sentence = wake_sentence(pane);
+                    if rework {
+                        sentence
+                            .push_str("。其中有打回的卡，请先查看 items 中该卡的 returned.text");
+                    }
+                    match say(pane, &sentence, typed, idle) {
                         Some(Prompted::Started) => {
                             let at = i64::try_from(now()).unwrap_or(i64::MAX);
                             // One sentence covers everything that waits.

@@ -99,7 +99,8 @@ octoloop repo promote "$n" --repo "$hub" --board "$new_log" --dry-run
 派卡与唤醒(`.spec/task-olp-delivery-wake.spec.md`):`card open --unit U --pane <窗格>` 写进日志
 就是送达;单元用 `remote inbox [<窗格>]` 看还没领取的卡(`body` 是卡的全文,`next` 是接下来的
 领取与回执命令)，按 `next.claim` 里的 `remote progress <N> claimed --attempt-seq <S>` 领取。
-`pickup_only` 只补领取确认，禁止再次执行。`snoozed` 等待到期。`manual_review` 请操作者核对，禁止自动重放 GO_ONCE。
+`pickup_only` 只补领取确认，禁止再次执行。`snoozed` 等待到期。`manual_review` 请操作者核对资源、签批和依赖，禁止自动重放 GO_ONCE。详见[待核对任务](OLP_SCHEDULING.md#重启与人工核对)。
+即使尚未领取原卡，打回也会产生新的 `attempt_seq`。上轮的通知和失败记录不会抑制新一轮。`--notify` 按轮次发送 `returned`，返工说明从 `remote inbox` 的 `returned.text` 读取。
 `remote watch <窗格>` 是单元上的值守(不是 agent):有新卡且 agent 空闲时往窗格发一句
 固定短句"有新派卡,请执行:octoloop remote inbox <窗格>,再按输出里的 next 领取、办理、回执",
 不带卡的内容。窗格里是 herdr 跟不上的 agent(如 Kimi Code:一开始工作就改掉进程标题)时加 `--typed`:herdr 不肯发话而窗格没被挡住时,值守自己把短句敲进去,看到屏幕回显才按回车,那一行离开输入框才算送达。发话后 agent 开始工作才算提醒过;没接住的隔 `--retry` 秒再发一次,连续两次没接住就

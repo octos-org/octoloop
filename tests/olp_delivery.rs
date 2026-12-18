@@ -926,3 +926,49 @@ fn remote_help_lists_the_actions_this_binary_has() {
     // The actions a script still handles keep their own help below.
     assert!(text.contains("flush"), "{text}");
 }
+
+#[test]
+fn before_claim_each_return_refreshes_pane_and_notification_only_once() {
+    let site = Site::new();
+    assert!(
+        site.open("delivery", &["--unit", "m07", "--pane", "w1:p1"])
+            .status
+            .success()
+    );
+    let told = site.dir.path().join("told");
+    let command = format!(
+        r#"echo "$OLP_NOTIFY_KIND|$OLP_NOTIFY_CARDS|$(cat)" >> '{}'"#,
+        told.display()
+    );
+    let round = || {
+        let out = site.unit(&["watch", "w1:p1", "--once", "--notify", &command]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    for i in 0..3 {
+        if i > 0 {
+            let out = site.outer(&["return", "1", &format!("confidential-{i}")]);
+            assert!(out.status.success(), "{}", stderr(&out));
+        }
+        round();
+        if i == 0 {
+            // Prior versions persisted the timer but not its attempt.
+            // Keep it for an ordinary delivery, never across a return.
+            let state = site.dir.path().join("watch.json");
+            let mut old: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+            old.as_object_mut().unwrap().remove("waiting_attempts");
+            std::fs::write(&state, serde_json::to_vec(&old).unwrap()).unwrap();
+        }
+        round();
+        let messages = std::fs::read_to_string(&told).unwrap();
+        let prompts = site.prompts();
+        assert_eq!(messages.lines().count(), i + 1, "{messages}");
+        assert_eq!(prompts.len(), i + 1, "{prompts:?}");
+        assert!(!messages.contains("confidential") && !prompts.join(" ").contains("confidential"));
+        if i > 0 {
+            let last = messages.lines().last().unwrap();
+            assert!(last.starts_with("returned|1|") && last.contains("items"));
+            assert!(prompts[i].contains("returned.text"));
+        }
+    }
+}

@@ -6,7 +6,11 @@ pub(super) mod schedule;
 mod status;
 use super::log::{Draft, Event, Log};
 use super::ops::{self, Fault, Result, fail};
-use super::{dispatch, protect::Binding};
+use super::{
+    approval, dispatch,
+    protect::{Binding, Protection},
+    unit,
+};
 use clap::{Parser, Subcommand};
 use graph::Graph;
 use serde::{Deserialize, Serialize};
@@ -150,6 +154,59 @@ impl Task {
             .iter()
             .find(|e| e.kind == "dispatched" && e.data["task"]["id"] == self.plan.id)
     }
+}
+
+/// A wake-up can bring a stopped agent back to work. Reapply the same
+/// role, resource and approval gates as explicit session reconciliation,
+/// including for assignments made without a task plan. This grants no
+/// authority to acquire a resource or consume an execution ticket.
+pub(super) fn check_wake(
+    events: &[Event],
+    path: &Path,
+    sent: &Event,
+    task: Option<&Task>,
+    protection: &Protection,
+    inner: Option<&str>,
+) -> Result<()> {
+    let (Some(n), Some(owner)) = (sent.card, sent.unit.as_deref()) else {
+        return fail(4, "缺少派单卡号或单元");
+    };
+    let implementer = sent.data["impl"].as_str().filter(|x| !x.is_empty());
+    let reviewers: Vec<String> = match sent.data.get("review") {
+        None | Some(Value::Null) => vec![],
+        Some(v) => serde_json::from_value(v.clone())?,
+    };
+    unit::check_roles(implementer, &reviewers).map_err(|s| Fault(5, s))?;
+    if let Some(provider) = inner {
+        if implementer.is_some_and(|name| unit::canonical_agent(name) != provider)
+            && !reviewers
+                .iter()
+                .any(|name| unit::canonical_agent(name) == provider)
+        {
+            return fail(5, "Agent 不是该任务指定的执行者或复验者");
+        }
+    }
+    let binding: Option<Binding> = serde_json::from_value(sent.data["resource"].clone())?;
+    if let Some(t) = task {
+        if sent.data["task"] != t.binding()
+            || t.plan.resource != binding
+            || t.plan.implementer.as_deref() != implementer
+            || t.plan.review != reviewers
+        {
+            return fail(5, "任务计划与派单不一致");
+        }
+    } else if sent.data.get("task").is_some() {
+        return fail(4, "找不到已派发任务的计划");
+    }
+    protection
+        .dispatch(
+            binding.as_ref(),
+            owner,
+            sent.key.as_deref().unwrap_or_default(),
+            &[n],
+        )
+        .map_err(|s| Fault(5, s))?;
+    approval::resume(events, task, binding.is_some(), path)
 }
 
 #[derive(Parser)]

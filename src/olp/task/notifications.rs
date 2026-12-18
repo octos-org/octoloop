@@ -1,12 +1,12 @@
 //! Only actionable deliveries may produce automatic wake-ups. Keep
 //! ticket-bearing cards out of the ordinary wire buckets, so an older
 //! watcher that cannot reconcile a local ledger cannot start them.
-use super::{Task, graph::Graph};
+use super::{check_wake, graph::Graph};
 use crate::olp::{
-    approval, execution,
+    execution,
     log::{Event, Floor, Log},
     ops::{Fault, Result, fail},
-    unit,
+    protect::Protection,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -14,13 +14,6 @@ use std::path::Path;
 
 fn freeze(list: &mut Vec<Value>, row: &Value, reason: &str) {
     list.push(json!({"number":row["number"],"attempt_seq":row["attempt_seq"],"reason":reason}));
-}
-
-fn permitted(events: &[Event], graph: &Graph, path: &Path, task: &Task) -> Result<()> {
-    graph.admit(task)?;
-    unit::check_roles(task.plan.implementer.as_deref(), &task.plan.review)
-        .map_err(|s| Fault(5, s))?;
-    approval::resume(events, Some(task), task.plan.resource.is_some(), path)
 }
 
 pub(in crate::olp) fn hub(
@@ -32,13 +25,19 @@ pub(in crate::olp) fn hub(
 ) -> Result<()> {
     let assigned: BTreeMap<_, _> = events
         .iter()
-        .filter(|e| e.kind == "dispatched" && e.data.get("task").is_some())
+        .filter(|e| e.kind == "dispatched")
         .filter_map(|e| e.card.map(|n| (n, e)))
         .collect();
-    if assigned.is_empty() {
+    if !["items", "held"]
+        .iter()
+        .any(|k| report[*k].as_array().is_some_and(|a| !a.is_empty()))
+    {
         return Ok(());
     }
     let graph = Graph::read(log, events, floor)?;
+    // One current manifest per inbox snapshot. Never send local paths or
+    // diagnostics about a different unit's resources over the wire.
+    let protection = Protection::load(None);
     let mut checks = vec![];
     let mut manual = vec![];
     for bucket in ["items", "held"] {
@@ -48,29 +47,26 @@ pub(in crate::olp) fn hub(
         let mut eligible = Vec::new();
         for row in rows.drain(..) {
             let Some(sent) = row["number"].as_u64().and_then(|n| assigned.get(&n)) else {
-                eligible.push(row);
-                continue;
+                return fail(4, "收件箱缺少对应派单");
             };
-            let Some(task) = sent.data["task"]["id"]
+            let task = sent.data["task"]["id"]
                 .as_str()
-                .and_then(|id| graph.plans.get(id))
-            else {
-                return fail(4, "找不到已派发任务的计划");
-            };
-            if sent.data["task"] != task.binding() {
-                return fail(4, "派单与任务绑定不符");
-            }
-            if permitted(events, &graph, path, task).is_err() {
+                .and_then(|id| graph.plans.get(id));
+            let allowed = protection.as_ref().is_ok_and(|leases| {
+                task.is_none_or(|t| graph.admit(t).is_ok())
+                    && check_wake(events, path, sent, task, leases, None).is_ok()
+            });
+            if !allowed {
                 freeze(
                     &mut manual,
                     &row,
-                    "Hub 上的前置任务、执行者或签批需人工核对",
+                    "请核对 Hub 上的前置任务、执行者、资源代次和签批",
                 );
-            } else if task.plan.go_once.is_empty() {
-                eligible.push(row);
-            } else {
+            } else if let Some(task) = task.filter(|t| !t.plan.go_once.is_empty()) {
                 let initial = bucket == "items" && row["attempt_seq"] == sent.seq;
                 checks.push(json!({"bucket":bucket,"row":row,"initial":initial,"tickets":task.plan.go_once}));
+            } else {
+                eligible.push(row);
             }
         }
         *rows = eligible;
