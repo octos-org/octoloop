@@ -659,24 +659,33 @@ fn process_starttime(pid: u32) -> u64 {
 /// for operators; 0 when unreadable.
 #[cfg(target_os = "macos")]
 pub fn process_starttime(pid: u32) -> u64 {
-    #[allow(unsafe_code)]
-    unsafe {
-        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let read = libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdinfo).cast(),
-            size,
-        );
-        if read != size {
-            return 0;
-        }
+    process_info(pid).map_or(0, |info| {
         info.pbi_start_tvsec
             .saturating_mul(1_000_000)
             .saturating_add(info.pbi_start_tvusec)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the ABI structure is aligned, writable and exactly `size`
+    // bytes. Only a complete PROC_PIDTBSDINFO result initializes it.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            i32::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
     }
+    // SAFETY: proc_pidinfo returned a full integer-only proc_bsdinfo.
+    Some(unsafe { info.assume_init() })
 }
 
 /// macOS guardian (reaper) implementation. Everything that runs after

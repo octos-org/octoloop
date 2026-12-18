@@ -115,6 +115,9 @@ exit 0
             title,
         ])
         .args(extra);
+        if extra.contains(&"--unit") {
+            cmd.args(["--skip-health", "--allow-busy"]);
+        }
         self.run(cmd, "卡的正文:机密细节不该出现在唤醒里\n")
     }
 
@@ -223,16 +226,18 @@ fn a_dispatched_card_waits_in_the_units_inbox_until_claimed() {
         report["items"][0],
         serde_json::json!({
             "number": 1,
+            "attempt_seq":1,
             "title": "给 m07 窗格 p1",
             "pane": "w1:p1",
             "impl": "octoscode",
             "review": ["codex"],
             "body": "卡的正文:机密细节不该出现在唤醒里",
             "next": {
-                "claim": "octoloop remote progress 1 claimed",
-                "ack": "octoloop remote ack 1 done|wontdo|blocked <说明>",
+                "claim": "octoloop remote progress 1 claimed --attempt-seq 1",
+                "push":"octoloop repo push 1 --verified-by <复验署名> --attempt-seq 1",
+                "ack": "octoloop remote ack 1 done|wontdo|blocked <说明> --attempt-seq 1",
                 "usage": "octoloop remote usage 1 --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)",
-                "host": "这张卡指定了实现方 octoscode、复验方 codex:你是单元主持,不要自己实现。按 OctoLoop 上岗卡（项目 AGENTS.md 或已安装的 OctoLoop 规程）的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoloop repo push 1 --verified-by <单元号>-<复验方>+<复验方>,再回执"
+                "host": "这张卡指定了实现方 octoscode、复验方 codex:你是单元主持,不要自己实现。按 OctoLoop 上岗卡（项目 AGENTS.md 或已安装的 OctoLoop 规程）的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoloop repo push 1 --verified-by <单元号>-<复验方>+<复验方> --attempt-seq 1,再回执"
             }
         })
     );
@@ -705,12 +710,21 @@ fn a_returned_card_is_said_to_its_pane_at_once() {
             .status
             .success()
     );
-    let ack = |text: &str| {
+    let ack = |text: &str, a: &str| {
         let mut cmd = Command::new(BIN);
-        cmd.args(["olp", "remote", "ack", "1", "done", text])
-            .env("OLP_UNIT_CONF", site.dir.path().join("unit.conf"))
-            .env("OLP_UNIT_ID", "m07")
-            .env("HOME", site.dir.path());
+        cmd.args([
+            "olp",
+            "remote",
+            "ack",
+            "1",
+            "done",
+            text,
+            "--attempt-seq",
+            a,
+        ])
+        .env("OLP_UNIT_CONF", site.dir.path().join("unit.conf"))
+        .env("OLP_UNIT_ID", "m07")
+        .env("HOME", site.dir.path());
         let out = site.run(cmd, "");
         assert!(out.status.success(), "{}", stderr(&out));
     };
@@ -726,7 +740,7 @@ fn a_returned_card_is_said_to_its_pane_at_once() {
     };
     // Claimed and answered: nothing is in hand while the outer loop decides.
     assert!(site.unit(&["progress", "1", "claimed"]).status.success());
-    ack("第一版");
+    ack("第一版", "1");
     assert!(inbox()["items"].as_array().unwrap().is_empty());
     assert!(inbox()["held"].as_array().unwrap().is_empty());
     round(&[]);
@@ -765,9 +779,15 @@ fn a_returned_card_is_said_to_its_pane_at_once() {
         round(&["--follow-up", "0"]);
     }
     assert_eq!(site.prompts().len(), 2, "{:?}", site.herdr_calls());
+    assert_eq!(inbox()["held"][0]["last_seq"], 4);
+    assert_eq!(inbox()["held"][0]["returned"]["seq"], 4);
+    let alerts =
+        std::fs::read_to_string(std::path::Path::new(&site.log()).join("events-000001.jsonl"))
+            .unwrap();
+    assert_eq!(alerts.matches("已催办两次").count(), 1);
     // The unit moved: the return is no longer the last word.
     assert!(
-        site.unit(&["progress", "1", "review", "2"])
+        site.unit(&["progress", "1", "review", "2", "--attempt-seq", "4"])
             .status
             .success()
     );
@@ -775,7 +795,7 @@ fn a_returned_card_is_said_to_its_pane_at_once() {
     round(&[]);
     assert_eq!(site.prompts().len(), 2);
     // Answered again and returned again: a new return is said again.
-    ack("第二版");
+    ack("第二版", "4");
     assert!(site.outer(&["return", "1", "还差一处"]).status.success());
     let said = round(&[]);
     assert!(said.contains("被外环打回"), "{said}");

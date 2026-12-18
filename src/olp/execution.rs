@@ -132,10 +132,13 @@ impl Checked {
         for k in &spec.pass_env {
             if !env_name(k)
                 || !names.insert(k)
-                || ["LD_", "DYLD_", "OLP_"].iter().any(|s| k.starts_with(s))
+                || ["LD_", "DYLD_", "OLP_", "OSC7577_", "REX_", "HERDR_"]
+                    .iter()
+                    .any(|s| k.starts_with(s))
                 || matches!(
                     k.as_str(),
                     "PATH"
+                        | "PROGRAM_RESUME_TOKEN"
                         | "ENV"
                         | "BASH_ENV"
                         | "SHELLOPTS"

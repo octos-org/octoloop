@@ -130,6 +130,16 @@ impl Site {
     /// The unit does local card `n`: a commit on `task/<n>`, pushed to the
     /// lower hub, with a usage report and an answer.
     fn b1_does(&self, n: &str, file: &str, tokens: &str) {
+        let attempt = self
+            .events("low-log")
+            .into_iter()
+            .rev()
+            .find(|e| {
+                e["card"] == n.parse::<u64>().unwrap()
+                    && matches!(e["kind"].as_str(), Some("dispatched" | "returned"))
+            })
+            .unwrap()["seq"]
+            .to_string();
         let work = self.path("b1");
         self.git(&work, &["fetch", "-q", "hub"]);
         let branch = format!("task/{n}");
@@ -150,10 +160,33 @@ impl Site {
         std::fs::write(work.join(file), text).unwrap();
         self.git(&work, &["add", file]);
         self.git(&work, &["commit", "-q", "-m", &format!("{branch}: {file}")]);
-        self.ok(self.b1(&["repo", "push", n, "--verified-by", "b1-self"]));
-        self.ok(self.b1(&["remote", "progress", n, "claimed"]));
+        self.ok(self.b1(&[
+            "repo",
+            "push",
+            n,
+            "--verified-by",
+            "b1-self",
+            "--attempt-seq",
+            &attempt,
+        ]));
+        self.ok(self.b1(&[
+            "remote",
+            "progress",
+            n,
+            "claimed",
+            "--attempt-seq",
+            &attempt,
+        ]));
         self.ok(self.b1(&["remote", "usage", n, "--in", tokens, "--model", "kimi-k3"]));
-        self.ok(self.b1(&["remote", "ack", n, "done", &format!("{file} 已写好")]));
+        self.ok(self.b1(&[
+            "remote",
+            "ack",
+            n,
+            "done",
+            &format!("{file} 已写好"),
+            "--attempt-seq",
+            &attempt,
+        ]));
     }
 
     /// An upper hub with two cards (#2 is city-b's), a lower hub made by
@@ -472,7 +505,20 @@ fn an_upper_card_is_split_delivered_as_one_branch_and_answered() {
         "甲还差一行",
     ]);
     site.ok(site.run(back, ""));
-    site.verdict("return", "1", "上级要求再加一行");
+    let upper_attempt = site.events("up-log").last().unwrap()["seq"].to_string();
+    site.ok(site.lower(
+        &[
+            "card",
+            "return",
+            "1",
+            "上级要求再加一行",
+            "--log",
+            &low_log,
+            "--parent-attempt-seq",
+            &upper_attempt,
+        ],
+        "",
+    ));
     let watch = |extra: &[&str]| {
         let mut args = vec!["relay", "watch", "--log", &low_log, "--once"];
         args.extend_from_slice(extra);

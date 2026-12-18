@@ -37,6 +37,8 @@ impl Site {
                 &[
                     "card",
                     "open",
+                    "--skip-health",
+                    "--allow-busy",
                     "--log",
                     &site.log(),
                     "--title",
@@ -636,6 +638,8 @@ fn hanging_herdr_does_not_hang_remote_watch() {
         &[
             "card",
             "open",
+            "--skip-health",
+            "--allow-busy",
             "--log",
             &site.log(),
             "--title",
@@ -768,6 +772,8 @@ fn remote_watch_honors_agent_policy_at_startup_and_mid_run() {
         &[
             "card",
             "open",
+            "--skip-health",
+            "--allow-busy",
             "--log",
             &site.log(),
             "--title",

@@ -260,7 +260,7 @@ fn evaluate(number: u64, head: &str, events: &[Kind], tracked: Option<&str>) -> 
     let last_push = events
         .iter()
         .rev()
-        .take_while(|e| **e != Kind::InvalidPush)
+        .take_while(|e| !matches!(e, Kind::InvalidPush | Kind::Returned))
         .find_map(|e| match e {
             Kind::Pushed { unit, sha } => Some((unit.clone(), sha.clone())),
             _ => None,
@@ -550,6 +550,17 @@ fn promote(argv: &[String]) -> Result<i32, Fail> {
             ),
         ));
     }
+    let approve = || {
+        super::approval::promote(
+            Path::new(&args.board),
+            number,
+            &head,
+            Path::new(&args.repo),
+            &args.remote,
+        )
+        .map_err(|e| Fail(e.0, e.1))
+    };
+    approve()?;
     let reference = format!("refs/heads/task/{number}");
     let remote_matches = || {
         let (ok, out, _) = git(
@@ -575,6 +586,7 @@ fn promote(argv: &[String]) -> Result<i32, Fail> {
         return Ok(0);
     }
     super::duty::gate("olp-local-pr").map_err(|code| Fail(code, String::new()))?;
+    approve()?;
     let (ok, _, err) = git(
         &args.repo,
         &[
@@ -620,10 +632,17 @@ fn push(argv: &[String]) -> i32 {
         eprintln!("olp-task-push: {why}");
         2
     };
+    let mut attempt = None;
     let (mut number, mut signer, mut remote, mut force) = (None, None, "hub".to_string(), false);
     let mut words = argv.iter();
     while let Some(word) = words.next() {
         match word.as_str() {
+            "--attempt-seq" if attempt.is_none() => match super::cards::parse_attempt(
+                words.next().map(String::as_str).unwrap_or_default(),
+            ) {
+                Ok(seq) => attempt = Some(seq),
+                Err(reason) => return die(&reason),
+            },
             "--verified-by" => match words.next() {
                 Some(value) => signer = Some(value.clone()),
                 None => return die("--verified-by 需要复验署名"),
@@ -640,7 +659,7 @@ fn push(argv: &[String]) -> i32 {
     }
     let Some(number) = number else {
         return die(
-            "用法: octoscode olp repo push <N> --verified-by <复验署名> [--remote hub] [--force]",
+            "用法: octoscode olp repo push <N> --verified-by <复验署名> [--attempt-seq S] [--remote hub] [--force]",
         );
     };
     if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
@@ -677,11 +696,14 @@ fn push(argv: &[String]) -> i32 {
     }
     let mut cmd = Command::new("git");
     cmd.args(["push", "-o", &format!("olp-verified={sha}:{signer}")]);
+    if let Some(seq) = attempt {
+        cmd.args(["-o", &format!("olp-attempt={seq}")]);
+    }
     if force {
         cmd.arg("--force");
     }
-    cmd.arg(&remote)
-        .arg(format!("refs/heads/{branch}:refs/heads/{branch}"));
+    cmd.args(["--no-follow-tags", "--", &remote])
+        .arg(format!("{sha}:refs/heads/{branch}"));
     match cmd.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(e) => die(&format!("无法运行 git: {e}")),
@@ -692,7 +714,7 @@ fn push(argv: &[String]) -> i32 {
 pub fn run(action: &str, argv: &[String]) -> i32 {
     if argv.iter().any(|w| w == "-h" || w == "--help") {
         println!(
-            "用法: octoscode olp repo status --repo <hub.git> --board <黑板或日志目录> [--remote github] [--json]\n      octoscode olp repo promote <N> --repo <hub.git> --board <黑板或日志目录> [--remote github] [--dry-run]\n      octoscode olp repo push <N> --verified-by <复验署名> [--remote hub] [--force]   (单元上)\n退出码:0 成功;1 promote 被闸门拒绝或推送失败;2 用法错误;6 主审权已失效"
+            "用法: octoscode olp repo status --repo <hub.git> --board <黑板或日志目录> [--remote github] [--json]\n      octoscode olp repo promote <N> --repo <hub.git> --board <黑板或日志目录> [--remote github] [--dry-run]\n      octoscode olp repo push <N> --verified-by <复验署名> [--attempt-seq S] [--remote hub] [--force]   (单元上)\n退出码:0 成功;1 promote 被闸门拒绝或推送失败;2 用法错误;6 主审权已失效"
         );
         return 0;
     }

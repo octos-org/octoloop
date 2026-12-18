@@ -111,9 +111,9 @@ impl Hub {
     }
 }
 
-/// Scenario: 有人在工作、或日志刚有动静,都不算静默
+/// Scenario: 单元正在工作不能掩盖其他卡失联，全局静默单独保留
 #[test]
-fn working_units_and_a_fresh_log_are_not_a_stall() {
+fn a_working_unit_does_not_mask_a_silent_peer() {
     let hub = Hub::new();
     hub.beat("m07", "working");
     hub.beat("m08", "idle");
@@ -129,9 +129,11 @@ fn working_units_and_a_fresh_log_are_not_a_stall() {
     hub.card("m08", "等着的卡");
     // One holder is working: a long build is normal.
     let seen = hub.stall(&["--quiet", "0"]);
-    assert_eq!(seen["stalled"], false, "{seen}");
+    assert_eq!(seen["stalled"], true, "{seen}");
     assert_eq!(seen["working_units"], serde_json::json!(["m07"]));
-    assert!(seen["alerts"].as_array().unwrap().is_empty());
+    assert_eq!(seen["cluster_silent"], false);
+    assert_eq!(seen["alerts"].as_array().unwrap().len(), 1);
+    assert_eq!(seen["alerts"][0]["number"], 2);
 
     // Nobody works now, but the log moved a moment ago.
     hub.beat("m07", "idle");
@@ -261,12 +263,11 @@ fn a_unit_with_its_own_limit_is_judged_by_its_own_silence() {
     set("14400");
     let seen = hub.stall(&["--quiet", "0", "--state", "/dev/null"]);
     assert_eq!(numbers(&seen), [2], "{seen}");
-    // One hour: reported, though the log just had a new event and the
-    // general limit (ten minutes, no --quiet) is far from reached.
+    // Both cards are two hours old. A fresh tuning event resets neither clock.
     set("3600");
     let seen = hub.stall(&["--state", "/dev/null"]);
     assert_eq!(seen["stalled"], true, "{seen}");
-    assert_eq!(numbers(&seen), [1], "{seen}");
+    assert_eq!(numbers(&seen), [1, 2], "{seen}");
     // ...and though another unit is at work.
     hub.beat("m07", "working");
     let seen = hub.stall(&["--quiet", "0", "--state", "/dev/null"]);
@@ -277,7 +278,7 @@ fn a_unit_with_its_own_limit_is_judged_by_its_own_silence() {
     set("none");
     let seen = hub.stall(&["--quiet", "0", "--state", "/dev/null"]);
     assert_eq!(numbers(&seen), [1, 2], "{seen}");
-    assert_eq!(hub.stall(&["--state", "/dev/null"])["stalled"], false);
+    assert_eq!(numbers(&hub.stall(&["--state", "/dev/null"])), [1, 2]);
 }
 
 /// Scenario: 同一段沉默不连着报,变了才再报,最多三次
@@ -295,7 +296,7 @@ fn the_same_silence_is_not_reported_over_and_over() {
     assert_eq!(again["stalled"], true);
     assert_eq!(count(&run()), 0); // run 3
 
-    // Something happened to card 2: it is reported afresh, card 1 is not.
+    // A past snooze is not a work report. Neither timer should be reset.
     let log = hub.log();
     hub.ok(
         &[
@@ -319,7 +320,7 @@ fn the_same_silence_is_not_reported_over_and_over() {
         .collect();
     assert_eq!(numbers, vec![1, 2], "{seen}");
     assert_eq!(seen["alerts"][0]["reports"], 2);
-    assert_eq!(seen["alerts"][1]["reports"], 1);
+    assert_eq!(seen["alerts"][1]["reports"], 2);
 
     // Card 1 gets its third report three runs later, and then no more.
     let mut reports_of_1 = 2;

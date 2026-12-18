@@ -641,7 +641,17 @@ fn hub_reads_the_card_from_an_event_log_and_records_the_push_there() {
     let open = |title: &str, extra: &[&str]| {
         use std::io::Write;
         let mut child = Command::new(&bin)
-            .args(["olp", "card", "open", "--log", log_str, "--title", title])
+            .args([
+                "olp",
+                "card",
+                "open",
+                "--skip-health",
+                "--allow-busy",
+                "--log",
+                log_str,
+                "--title",
+                title,
+            ])
             .args(extra)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())

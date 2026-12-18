@@ -11,6 +11,8 @@
 
 [归档、订阅和执行校验指南](OLP_RELIABILITY.md) 包含事务恢复、读者交接、v2 清单、一次性执行、合并核验与发布前复验步骤。
 
+[派单、返工与人工签批](OLP_GOVERNANCE.md) 说明 `task`、`approval`、`--attempt-seq` 与 Git 接收门禁。合约见 `.spec/task-olp-governance.spec.md`。
+
 ## 1. 写入和迁移
 
 新项目运行 `octoloop init .`，先检查 `AGENTS.md`。迁移已有项目时保留原板、历史归档、
@@ -74,6 +76,7 @@ octoloop repo promote "$n" --repo "$hub" --board "$new_log" --dry-run
 (`progress`)、单条或批量报用量(`usage` / `usage-batch`),只能读到自己的卡的事件(`events`)。单元上的命令(`.spec/task-olp-unit-client.spec.md`):
 `unit.conf` 里写了 `store = log` 时,`remote ack`、`remote mirror` 走这条通道,另有
 `remote progress <N> claimed | review <轮次> | rework <轮次>`;没写时一切照旧。
+指定 `--unit` 的 `card open` 与 `card dispatch` 使用同一套派单检查。单元按收件箱的 `next` 执行，保留原 `--attempt-seq`。任务计划派出的卡从首轮起就要求代次，普通卡在打回后也必须携带。
 `card ack` 与(事件日志通道下的)`remote ack` 支持可选的 `--fail-on-blocked`(或环境变量
 `OLP_FAIL_ON_BLOCKED=1`):默认行为不变(成功写完退出 0);启用后仅当回执结果为 `blocked` 且已成功
 写入时,在 stderr 提示 `已记录 blocked 回执(退出码 10)` 并返回退出码 10(`done`/`wontdo` 仍为 0,

@@ -35,7 +35,7 @@ impl Hub {
         ] {
             let mut args = vec!["--title", title];
             if let Some(unit) = unit {
-                args.extend(["--unit", unit]);
+                args.extend(["--unit", unit, "--skip-health"]);
             }
             assert!(hub.outer("open", &args, "正文\n").status.success());
         }
@@ -336,13 +336,38 @@ fn an_ack_after_a_return_is_a_new_answer() {
 
     assert!(hub.outer("return", &["1", "再试一次"], "").status.success());
     assert_eq!(hub.partition(1), "working");
-    // The same result with the same words, after the return.
+    // Late first-round traffic cannot be mistaken for a new answer.
+    assert_eq!(ack().status.code(), Some(3));
+    assert_eq!(
+        hub.unit(
+            "m07",
+            "attempt=1 ack 1 wontdo m07:ack:1:abc",
+            "做不了:缺权限\n"
+        )
+        .status
+        .code(),
+        Some(3)
+    );
+    assert_eq!(
+        hub.unit("m07", "attempt=1 progress 1 review 1", "")
+            .status
+            .code(),
+        Some(3)
+    );
+    assert_eq!(hub.partition(1), "working");
+    let ack = || {
+        hub.unit(
+            "m07",
+            "attempt=5 ack 1 wontdo m07:ack:1:abc",
+            "做不了:缺权限\n",
+        )
+    };
     let out = ack();
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("已记录"), "{}", stdout(&out));
     let last = hub.events().pop().unwrap();
     assert_eq!(last["kind"], "ack");
-    assert_eq!(last["key"], "m07:ack:1:abc:r1");
+    assert_eq!(last["key"], "m07:ack:1:abc:a5");
     assert_eq!(hub.partition(1), "inbox", "the card is answered again");
     // A retry of that one is still a retry.
     let before = hub.events().len();

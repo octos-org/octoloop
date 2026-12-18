@@ -35,7 +35,7 @@ const USAGE: &str = "用法: octoscode olp card dispatch <单元号|auto> --log 
   --avoid 文本        这张卡不许碰的东西(文件、目录、接口);可重复
   --verify-of M       这是 #M 的回测卡:不能派给做 #M 的那台单元
   --parent P          这张卡是上级卡 #P 拆出来的本地卡(下级 hub 上用,通常经 olp relay open)
-  --wake 窗格         卡送到这台单元的这个窗格(进它的收件箱,由单元值守唤醒)
+  --parent-attempt-seq S  绑定上级卡的激活序号，交付时沿用\n  --wake 窗格         卡送到这台单元的这个窗格(进它的收件箱,由单元值守唤醒)
   --key K             幂等键;不给时由单元号、标题、正文与分工算出
   --by 署名           默认 hub
   --skip-health       不查单元健康,也不核对复验方(登记没部署时)
@@ -44,7 +44,7 @@ const USAGE: &str = "用法: octoscode olp card dispatch <单元号|auto> --log 
   --allow-reviewers   复验方不在单元心跳里、或没登录也派(operator 点名时)
   --stale-after 秒    心跳多久算失联,默认 180
   --policy 命令       auto 选单元时改问外部策略(也可设 OLP_DISPATCH_POLICY);失败时退回内置规则
-  --policy-crate 目录 用 Relax 从源码跑一个 Rust 策略包(需要 --features relax)
+  --strict-policy     auto 策略缺失、失败或越权时拒绝派单\n  --policy-crate 目录 用 Relax 从源码跑一个 Rust 策略包(需要 --features relax)
   --samples 文件      auto 选单元时把事实与判定记进样本(最多 2000 行;也可设 OLP_DISPATCH_SAMPLES)
   --replay 文件       不派卡,用样本里的事实重算并比较判定(全同退出码 0,有不同退出码 1)
   --json              以 JSON 输出结果
@@ -410,6 +410,7 @@ struct Args {
     verify_of: Option<u64>,
     /// The upper cluster's card this local card is a part of (`olp relay`).
     parent: Option<u64>,
+    parent_attempt: Option<u64>,
     pane: Option<String>,
     stale_after: u64,
     skip_health: bool,
@@ -423,13 +424,14 @@ struct Args {
     date: Option<String>,
     /// External policy for `auto` unit selection or `--replay`.
     policy: Option<policy::Source>,
+    strict_policy: bool,
     /// Path to record dispatch samples for `auto`.
     samples: Option<PathBuf>,
     /// Offline replay mode over a recorded samples file.
     replay: Option<String>,
 }
 
-fn parse(argv: &[String]) -> Result<Option<Args>, String> {
+fn parse(argv: &[String], opening: bool) -> Result<Option<Args>, String> {
     let mut args = Args {
         stale_after: unit::DEFAULT_STALE,
         policy: std::env::var("OLP_DISPATCH_POLICY")
@@ -455,6 +457,13 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
         match word.as_str() {
             "-h" | "--help" => return Ok(None),
             "--json" => args.json = true,
+            "--strict-policy" => args.strict_policy = true,
+            "--unit" if opening && args.unit.is_empty() => {
+                args.unit = value()?;
+                if !unit::is_unit(&args.unit) || args.unit == "auto" {
+                    return Err("--unit 需要合法的具体单元号".into());
+                }
+            }
             "--skip-health" => args.skip_health = true,
             "--allow-busy" => args.allow_busy = true,
             "--allow-backlog" => args.allow_backlog = true,
@@ -484,6 +493,9 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
                         .filter(|n| *n > 0)
                         .ok_or("--verify-of 要一个卡号")?,
                 );
+            }
+            "--parent-attempt-seq" if args.parent_attempt.is_none() => {
+                args.parent_attempt = Some(super::cards::parse_attempt(&value()?)?)
             }
             "--parent" => {
                 args.parent = Some(
@@ -525,12 +537,26 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             other => rest.push(other.to_string()),
         }
     }
+    if args.parent_attempt.is_some() && args.parent.is_none() {
+        return Err("--parent-attempt-seq 需要上级卡号".into());
+    }
     match (resource, generation) {
         (None, None) => {}
         (Some(id), Some(n)) => {
             args.resource = Some(Binding::parse(&format!("{id}@{n}")).ok_or("资源名或代次无效")?);
         }
         _ => return Err("--resource 与 --generation 必须一起给出".into()),
+    }
+    if opening
+        && (args.board.is_some()
+            || args.replay.is_some()
+            || !rest.is_empty()
+            || args.date.is_some())
+    {
+        return Err("card open 使用 --log 和可选的 --unit 指定目标".into());
+    }
+    if args.strict_policy && (args.policy.is_none() || rest.as_slice() != ["auto"]) {
+        return Err("--strict-policy 要求 auto 以及显式或已配置的策略".into());
     }
     if args.replay.is_some() {
         if !rest.is_empty() || !args.log.is_empty() || args.board.is_some() {
@@ -540,6 +566,20 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
     }
     match rest.as_slice() {
         [unit] => args.unit = unit.clone(),
+        [] if opening => {
+            if args.unit.is_empty()
+                && (args.pane.is_some()
+                    || args.resource.is_some()
+                    || args.verify_of.is_some()
+                    || args.parent.is_some()
+                    || args.allow_busy
+                    || args.allow_backlog
+                    || args.allow_reviewers
+                    || args.skip_health)
+            {
+                return Err("--pane、资源绑定、派送和覆盖选项必须与 --unit 一起给".into());
+            }
+        }
         [] => return Err("缺少单元号".to_string()),
         more => return Err(format!("多余的参数: {}", more[1..].join(" "))),
     }
@@ -560,6 +600,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
     }
     unit::check_roles(args.implementer.as_deref(), &args.review)?;
     for name in std::iter::once(&args.unit)
+        .filter(|name| !name.is_empty())
         .chain(&args.implementer)
         .chain(&args.review)
     {
@@ -579,7 +620,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
     if unique.len() != args.review.len() {
         return Err("--review 里有重复的内环".to_string());
     }
-    if args.implementer.is_some() && args.review.is_empty() {
+    if !args.unit.is_empty() && args.implementer.is_some() && args.review.is_empty() {
         return Err(
             "指定了 --impl 就要用 --review 指定至少一个复验方:单元复验通过才交回".to_string(),
         );
@@ -817,7 +858,8 @@ fn same_board_request(
 
 fn same_log_request(first: &Event, args: &Args, key: &str, data: &serde_json::Value) -> bool {
     if first.actor == super::render::IMPORT_ACTOR {
-        return args.parent.is_none()
+        return data.get("task").is_none()
+            && args.parent.is_none()
             && same_board_request(
                 args,
                 data["body"].as_str().unwrap_or(""),
@@ -837,6 +879,7 @@ fn same_log_request(first: &Event, args: &Args, key: &str, data: &serde_json::Va
         "verify_of",
         "parent",
         "resource",
+        "task",
     ]
     .iter()
     .all(|&field| first.data[field] == data[field])
@@ -1086,6 +1129,9 @@ fn dispatch_key(scope: &str, args: &Args, body: &str, avoid: &[String]) -> Strin
     // The same text under another upper card is another card.
     if let Some(parent) = args.parent {
         said.push_str(&format!("\nparent={parent}"));
+        if let Some(a) = args.parent_attempt {
+            said.push_str(&format!("\nparent_attempt={a}"));
+        }
     }
     if let Some(b) = &args.resource {
         said.push_str(&format!("\n{}", b.marker()));
@@ -1105,15 +1151,39 @@ impl Args {
 
 /// `argv` is what follows `olp card dispatch`.
 pub fn run(argv: &[String]) -> i32 {
-    let prog = "olp card dispatch";
-    let mut args = match parse(argv) {
+    run_mode(argv, false, None)
+}
+
+pub(super) fn open(argv: &[String]) -> i32 {
+    run_mode(argv, true, None)
+}
+
+pub(super) fn validate_task(argv: &[String]) -> Result<(), String> {
+    parse(argv, false)?.ok_or("无效的任务参数")?;
+    Ok(())
+}
+
+pub(super) fn task(argv: &[String], task: &super::task::Task) -> i32 {
+    run_mode(argv, false, Some(task))
+}
+
+fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) -> i32 {
+    let (prog, usage) = if opening {
+        (
+            "olp card open",
+            "用法: octoloop card open --log <目录> --title <标题> [--unit U [--pane P]] [--impl A] [--review A,B] [--key K] [--by 署名] [--json]   指定单元时应用 card dispatch 的派单门禁与选项",
+        )
+    } else {
+        ("olp card dispatch", USAGE)
+    };
+    let mut args = match parse(argv, opening) {
         Ok(Some(args)) => args,
         Ok(None) => {
-            println!("{USAGE}");
+            println!("{usage}");
             return 0;
         }
         Err(why) => {
-            eprintln!("{prog}: {why}\n{USAGE}");
+            eprintln!("{prog}: {why}\n{usage}");
             return 2;
         }
     };
@@ -1127,8 +1197,10 @@ pub fn run(argv: &[String]) -> i32 {
             return 4;
         }
     };
-    let mut body = String::new();
-    if std::io::stdin().read_to_string(&mut body).is_err() || body.trim().is_empty() {
+    let mut body = task.map(|t| t.plan.body.clone()).unwrap_or_default();
+    if (task.is_none() && std::io::stdin().read_to_string(&mut body).is_err())
+        || body.trim().is_empty()
+    {
         eprintln!("{prog}: 正文为空(从 stdin 喂)");
         return 2;
     }
@@ -1140,7 +1212,38 @@ pub fn run(argv: &[String]) -> i32 {
         return code;
     }
     let log = Log::at(&args.log);
+    if args.unit.is_empty() {
+        let mut data = json!({"title":args.title,"body":body,"impl":args.implementer,"review":args.review,"pane":null});
+        if !args.avoid.is_empty() {
+            data["avoid"] = json!(args.avoid);
+        }
+        return super::card::open_unassigned(
+            &log,
+            format!("外环({})", args.by.as_deref().unwrap_or("hub")),
+            data,
+            args.key,
+            args.json,
+        );
+    }
     let today = chrono::Local::now().date_naive();
+    let proof = if let Some(t) = task {
+        let events = match log.read() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{prog}: {e}");
+                return 4;
+            }
+        };
+        match super::approval::preflight(&events, t, Path::new(&args.log)) {
+            Ok(v) => v,
+            Err(super::ops::Fault(code, why)) => {
+                eprintln!("{prog}: {why}");
+                return code;
+            }
+        }
+    } else {
+        None
+    };
     let mut policy_reason: Option<String> = None;
     let (target, key) = if args.unit == "auto" {
         // Compute the effective key WITHOUT the chosen unit so retrying the
@@ -1183,6 +1286,10 @@ pub fn run(argv: &[String]) -> i32 {
                 .as_ref()
                 .map(|source| ask_policy(source, &facts));
             if let Some(Err(why)) = &asked {
+                if args.strict_policy {
+                    eprintln!("{prog}: 策略失败({why})，--strict-policy 拒绝派单");
+                    return 1;
+                }
                 eprintln!("{prog}: 策略没有给出可用的判定({why}),改用内置规则");
             }
             if let Some(path) = &args.samples {
@@ -1244,8 +1351,15 @@ pub fn run(argv: &[String]) -> i32 {
     }
     if let Some(parent) = args.parent {
         data["parent"] = json!({ "card": parent });
+        if let Some(a) = args.parent_attempt {
+            data["parent"]["attempt_seq"] = a.into();
+        }
     }
     let mut reused: Option<u64> = None;
+    if let Some(t) = task {
+        data["task"] = t.binding();
+    }
+    let mut original_seq = None;
     let result = log.append_with_floor(|events, floor| {
         args.protection.recheck(args.manifest.as_deref())?;
         args.resource_check(target,&key,None)?;
@@ -1268,8 +1382,12 @@ pub fn run(argv: &[String]) -> i32 {
                 return Err(format!("键 {key} 已绑定 #{number}，与本次派卡内容或窗格不符"));
             }
             args.resource_check(target,&key,Some(number))?;
+            original_seq=Some(first.seq);
             reused = Some(number);
             return Ok(Vec::new());
+        }
+        if task.is_none() && key.starts_with("task/") {
+            return Err("task/ 键保留给 task dispatch".into());
         }
         if !args.skip_health {
             let Some(health) = unit::health(target, args.stale_after) else {
@@ -1370,6 +1488,7 @@ pub fn run(argv: &[String]) -> i32 {
             }
         }
         args.protection.recheck(args.manifest.as_deref())?;
+        super::approval::admit(events,task,args.resource.is_some(),proof.as_ref()).map_err(|e|e.1)?;
         Ok(vec![Draft {
             kind: "dispatched".to_string(),
             card: Some(next),
@@ -1402,6 +1521,7 @@ pub fn run(argv: &[String]) -> i32 {
             "created": created,
             "key": key,
             "pane": args.pane,
+            "attempt_seq": written.first().map(|e|e.seq).or(original_seq),
         });
         if let Some(reason) = &policy_reason {
             out["reason"] = json!(reason);
@@ -1467,7 +1587,9 @@ mod tests {
         for bad in ["hub（测试）", "a（b", "a）b", "a(b)"] {
             let argv =
                 ["m07", "--log", "/tmp/log", "--title", "t", "--by", bad].map(str::to_string);
-            let err = parse(&argv).err().expect("should reject parens in --by");
+            let err = parse(&argv, false)
+                .err()
+                .expect("should reject parens in --by");
             assert!(err.contains("不含括号"), "{bad:?}: {err}");
         }
     }
@@ -1475,17 +1597,21 @@ mod tests {
     #[test]
     fn auto_is_rejected_for_markdown_board_and_accepted_for_log() {
         let board_argv = ["auto", "--board", "/tmp/board.md", "--title", "t"].map(str::to_string);
-        let err = parse(&board_argv).err().expect("auto must fail on --board");
+        let err = parse(&board_argv, false)
+            .err()
+            .expect("auto must fail on --board");
         assert!(err.contains("--log"), "{err}");
 
         let log_argv = ["auto", "--log", "/tmp/log", "--title", "t"].map(str::to_string);
-        let parsed = parse(&log_argv).unwrap().expect("auto accepted on --log");
+        let parsed = parse(&log_argv, false)
+            .unwrap()
+            .expect("auto accepted on --log");
         assert_eq!(parsed.unit, "auto");
 
         for flag in ["--pane", "--wake"] {
             let pane_argv =
                 ["auto", "--log", "/tmp/log", "--title", "t", flag, "w1:p1"].map(str::to_string);
-            let err = parse(&pane_argv)
+            let err = parse(&pane_argv, false)
                 .err()
                 .expect("auto with --pane/--wake must fail");
             assert!(err.contains("--pane") || err.contains("--wake"), "{err}");
@@ -1496,7 +1622,7 @@ mod tests {
                 "m07", "--log", "/tmp/log", "--title", "t", "--impl", agent, "--review", "codex",
             ]
             .map(str::to_string);
-            assert!(parse(&cli).unwrap().is_some());
+            assert!(parse(&cli, false).unwrap().is_some());
         }
     }
 
@@ -1587,7 +1713,9 @@ mod tests {
             "/tmp/pkg",
         ]
         .map(str::to_string);
-        let err = parse(&argv).err().expect("should refuse --policy-crate");
+        let err = parse(&argv, false)
+            .err()
+            .expect("should refuse --policy-crate");
         assert!(err.contains("Relax"), "{err}");
     }
 

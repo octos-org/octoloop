@@ -347,7 +347,14 @@ fn alert_forward_reaches_a_hub_that_keeps_an_event_log() {
     let tool = env!("CARGO_BIN_EXE_octoloop");
     let log = dir.path().join("log");
     let mut open = Command::new(tool)
-        .args(["olp", "card", "open", "--log"])
+        .args([
+            "olp",
+            "card",
+            "open",
+            "--skip-health",
+            "--allow-busy",
+            "--log",
+        ])
         .arg(&log)
         .args(["--title", "给 m07 的卡", "--unit", "m07"])
         .stdin(Stdio::piped())
@@ -438,7 +445,14 @@ fn an_alert_that_waited_goes_out_once_the_hub_is_back() {
     let tool = env!("CARGO_BIN_EXE_octoloop");
     let log = dir.path().join("log");
     let mut open = Command::new(tool)
-        .args(["olp", "card", "open", "--log"])
+        .args([
+            "olp",
+            "card",
+            "open",
+            "--skip-health",
+            "--allow-busy",
+            "--log",
+        ])
         .arg(&log)
         .args(["--title", "给 m07 的卡", "--unit", "m07"])
         .stdin(Stdio::piped())

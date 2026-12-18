@@ -611,6 +611,18 @@ const COMMANDS: &[Entry] = &[
         help: "读取资源清单，检查托管代次和释放证据",
     },
     Entry {
+        group: "task",
+        action: None,
+        target: Target::Rust(crate::olp::task::run),
+        help: "登记、派发和核对事件日志中的任务",
+    },
+    Entry {
+        group: "approval",
+        action: None,
+        target: Target::Rust(crate::olp::approval::run),
+        help: "在 Hub 上生成、验签和撤销人工审批",
+    },
+    Entry {
         group: "reader",
         action: None,
         target: Target::Rust(crate::olp::reader::run),
@@ -665,6 +677,7 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         ("watch", Some("ack")) => meta_of(Any, yes, no),
         ("watch", Some("unsubscribe")) => meta_of(Any, yes, no),
         ("resource", Some("status")) => meta_of(Any, no, no),
+        ("task" | "approval", None) => meta_of(Hub, None, None),
         ("reader", None) => meta_of(Any, None, no),
         ("board", Some("recover")) => meta_of(Hub, yes, yes),
         ("init", None) | ("skill", Some("install")) => meta_of(Any, yes, no),

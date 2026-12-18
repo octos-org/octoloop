@@ -103,7 +103,10 @@ struct Reply {
 /// One request to the hub side. `None`: the hub was not reached.
 fn send(link: &Link, request: &[String], stdin: &str) -> Option<Reply> {
     let writes = matches!(
-        request.first().map(String::as_str),
+        request
+            .iter()
+            .find(|s| !s.starts_with("attempt="))
+            .map(String::as_str),
         Some("ack" | "progress" | "usage" | "usage-batch" | "question" | "alert")
     );
     // A unit that is a whole cluster says so in its conf (`cluster = …`).
@@ -194,20 +197,26 @@ struct Words {
     unit: Option<String>,
     to: Option<String>,
     fail_on_blocked: bool,
+    attempt: Option<u64>,
     rest: Vec<String>,
     help: bool,
 }
 
 fn words(argv: &[String]) -> Result<Words, String> {
-    words_with(argv, false)
+    words_with(argv, false, false)
 }
 
-fn words_with(argv: &[String], allow_fail_on_blocked: bool) -> Result<Words, String> {
+fn words_with(
+    argv: &[String],
+    allow_fail_on_blocked: bool,
+    allow_attempt: bool,
+) -> Result<Words, String> {
     let mut out = Words {
         hub: None,
         unit: None,
         to: None,
         fail_on_blocked: false,
+        attempt: None,
         rest: Vec::new(),
         help: false,
     };
@@ -223,12 +232,21 @@ fn words_with(argv: &[String], allow_fail_on_blocked: bool) -> Result<Words, Str
             "--hub" => out.hub = Some(value()?),
             "--unit" => out.unit = Some(value()?),
             "--to" => out.to = Some(value()?),
+            "--attempt-seq" if allow_attempt && out.attempt.is_none() => {
+                out.attempt = Some(super::cards::parse_attempt(&value()?)?)
+            }
             "--fail-on-blocked" if allow_fail_on_blocked => out.fail_on_blocked = true,
             other if other.starts_with("--") => return Err(format!("不认识的参数: {other}")),
             other => out.rest.push(other.to_string()),
         }
     }
     Ok(out)
+}
+
+fn scope(request: &mut Vec<String>, attempt: Option<u64>) {
+    if let Some(seq) = attempt {
+        request.insert(0, format!("attempt={seq}"));
+    }
 }
 
 fn deliver(prog: &str, link: &Link, request: &[String], text: &str) -> i32 {
@@ -267,15 +285,14 @@ pub fn unit_name(hub: Option<&String>, unit: Option<&String>) -> Result<String, 
     link(hub, unit).map(|link| link.unit)
 }
 
-const ACK_USAGE: &str =
-    "用法: octoloop remote ack <N> <done|wontdo|blocked> <说明…> [--fail-on-blocked]";
-const PROGRESS_USAGE: &str = "用法: octoloop remote progress <N> claimed | review <轮次> | rework <轮次> [说明…]\n      (另有 undelivered:值守进程报告窗格没有接住卡,一般不用手工发)";
+const ACK_USAGE: &str = "用法: octoloop remote ack <N> <done|wontdo|blocked> <说明…> [--attempt-seq S] [--fail-on-blocked]";
+const PROGRESS_USAGE: &str = "用法: octoloop remote progress <N> claimed | review <轮次> | rework <轮次> [说明…] [--attempt-seq S]\n      (另有 undelivered:值守进程报告窗格没有接住卡,一般不用手工发)";
 const MIRROR_USAGE: &str = "用法: octoloop remote mirror [--to <Markdown 文件>]";
 
 /// `olp remote ack` on the event-log channel.
 pub fn ack(argv: &[String]) -> i32 {
     let prog = "olp remote ack";
-    let w = match words_with(argv, true) {
+    let w = match words_with(argv, true, true) {
         Ok(w) if w.help => {
             println!("{ACK_USAGE}");
             return 0;
@@ -306,12 +323,9 @@ pub fn ack(argv: &[String]) -> i32 {
     let digest = Sha256::digest(format!("{n}\n{result}\n{}", text.trim()).as_bytes());
     let tag: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     let key = format!("{}:ack:{n}:{tag}", link.unit);
-    let code = deliver(
-        prog,
-        &link,
-        &["ack".into(), n.clone(), result.clone(), key],
-        &text,
-    );
+    let mut request = vec!["ack".into(), n.clone(), result.clone(), key];
+    scope(&mut request, w.attempt);
+    let code = deliver(prog, &link, &request, &text);
     let fail_on_blocked = w.fail_on_blocked || super::card::fail_on_blocked_env();
     if code == 0 && result == "blocked" && fail_on_blocked {
         eprintln!("{prog}: 已记录 blocked 回执(退出码 10)");
@@ -323,7 +337,7 @@ pub fn ack(argv: &[String]) -> i32 {
 /// `olp remote progress`: a progress node of one of this unit's cards.
 pub fn progress(argv: &[String]) -> i32 {
     let prog = "olp remote progress";
-    let w = match words(argv) {
+    let w = match words_with(argv, false, true) {
         Ok(w) if w.help => {
             println!("{PROGRESS_USAGE}");
             return 0;
@@ -361,6 +375,7 @@ pub fn progress(argv: &[String]) -> i32 {
     };
     let mut full = vec!["progress".to_string()];
     full.extend(request);
+    scope(&mut full, w.attempt);
     deliver(prog, &link, &full, &text)
 }
 
@@ -989,6 +1004,12 @@ pub fn inbox(argv: &[String]) -> i32 {
 /// what `body` says, then ACK. A hub too old to send the body is read
 /// through the mirror instead.
 fn with_next_steps(report: &mut serde_json::Value) {
+    let scoped = |card: &serde_json::Value| {
+        card["attempt_seq"]
+            .as_u64()
+            .map(|a| format!(" --attempt-seq {a}"))
+            .unwrap_or_default()
+    };
     // A card in hand still owes a receipt; one that came back says so.
     for card in report
         .get_mut("held")
@@ -999,8 +1020,10 @@ fn with_next_steps(report: &mut serde_json::Value) {
         let Some(n) = card.get("number").and_then(|v| v.as_u64()) else {
             continue;
         };
+        let attempt = scoped(card);
         let mut next = serde_json::json!({
-            "ack": format!("octoloop remote ack {n} done|wontdo|blocked <说明>"),
+            "ack": format!("octoloop remote ack {n} done|wontdo|blocked <说明>{attempt}"),
+            "push":format!("octoloop repo push {n} --verified-by <复验署名>{attempt}"),
         });
         if card.get("returned").is_some() {
             next["rework"] = serde_json::json!(
@@ -1020,9 +1043,11 @@ fn with_next_steps(report: &mut serde_json::Value) {
         let Some(n) = item.get("number").and_then(|v| v.as_u64()) else {
             continue;
         };
+        let attempt = scoped(item);
         let mut next = serde_json::json!({
-            "claim": format!("octoloop remote progress {n} claimed"),
-            "ack": format!("octoloop remote ack {n} done|wontdo|blocked <说明>"),
+            "claim": format!("octoloop remote progress {n} claimed{attempt}"),
+            "ack": format!("octoloop remote ack {n} done|wontdo|blocked <说明>{attempt}"),
+            "push":format!("octoloop repo push {n} --verified-by <复验署名>{attempt}"),
             // Optional, and only what the agent knows: never an estimate.
             "usage": format!("octoloop remote usage {n} --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)"),
         });
@@ -1046,7 +1071,7 @@ fn with_next_steps(report: &mut serde_json::Value) {
                 }
             };
             next["host"] = serde_json::json!(format!(
-                "这张卡指定了实现方 {}、复验方 {}:你是单元主持,不要自己实现。按 OctoLoop 上岗卡（项目 AGENTS.md 或已安装的 OctoLoop 规程）的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoloop repo push {n} --verified-by <单元号>-<复验方>+<复验方>,再回执",
+                "这张卡指定了实现方 {}、复验方 {}:你是单元主持,不要自己实现。按 OctoLoop 上岗卡（项目 AGENTS.md 或已安装的 OctoLoop 规程）的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoloop repo push {n} --verified-by <单元号>-<复验方>+<复验方>{attempt},再回执",
                 named(implementer),
                 named(&review.join("、")),
             ));
@@ -1079,7 +1104,7 @@ pub fn wake_sentence(pane: &str) -> String {
 /// Fixed but for the numbers: nothing of the cards' text.
 pub fn follow_up_sentence(pane: &str, cards: &[String]) -> String {
     format!(
-        "已领取的卡 #{} 还没有回执,而这个窗格已经空闲:请接着办理(卡的全文在 octoloop remote inbox {pane} 输出的 held 里);办完或办不了都要回执(octoloop remote ack <N> done|blocked <说明>)",
+        "已领取的卡 #{} 还没有回执,而这个窗格已经空闲:请接着办理(卡的全文在 octoloop remote inbox {pane} 输出的 held 里);办完或办不了都要回执(按 held 中携带代次的 next.ack)",
         cards.join("、#")
     )
 }
@@ -1088,7 +1113,7 @@ pub fn follow_up_sentence(pane: &str, cards: &[String]) -> String {
 /// for the numbers: the reason is in the inbox, not here.
 pub fn returned_sentence(pane: &str, cards: &[String]) -> String {
     format!(
-        "卡 #{} 被外环打回:请执行 octoloop remote inbox {pane},打回的说明在输出的 held 里该卡的 returned.text;按说明返工后重新回执(octoloop remote ack <N> done|blocked <说明>)",
+        "卡 #{} 被外环打回:请执行 octoloop remote inbox {pane},打回的说明在输出的 held 里该卡的 returned.text;按说明返工后重新回执(按 held 中携带代次的 next.ack)",
         cards.join("、#")
     )
 }
@@ -1367,6 +1392,17 @@ pub fn watch(argv: &[String]) -> i32 {
                             .collect()
                     })
                     .unwrap_or_default();
+                let attempt_for = |bucket: &str, card: &str| {
+                    report[bucket].as_array()?.iter().find(|i| {
+                        i["number"].as_u64().map(|n| n.to_string()).as_deref() == Some(card)
+                    })?["attempt_seq"]
+                        .as_u64()
+                };
+                let undelivered = |card: &str| {
+                    let mut req = vec!["progress".into(), card.to_string(), "undelivered".into()];
+                    scope(&mut req, attempt_for("items", card));
+                    req
+                };
                 // Forget cards that are no longer waiting.
                 st.nudged.retain(|card, _| waiting.contains(card));
                 st.reported.retain(|card| waiting.contains(card));
@@ -1384,7 +1420,7 @@ pub fn watch(argv: &[String]) -> i32 {
                     })
                     .collect();
                 for (card, times) in abandoned {
-                    let request = ["progress", card.as_str(), "undelivered"].map(str::to_string);
+                    let request = undelivered(&card);
                     let text = format!(
                         "窗格 {pane}:agent 已 {times} 次开始工作,卡仍未领取(可能出错或额度用完)"
                     );
@@ -1502,8 +1538,7 @@ pub fn watch(argv: &[String]) -> i32 {
                             if st.reported.contains(card) {
                                 continue;
                             }
-                            let request =
-                                ["progress", card.as_str(), "undelivered"].map(str::to_string);
+                            let request = undelivered(card);
                             let text = format!("窗格 {pane}:{why}");
                             match send(&link, &request, &text) {
                                 Some(reply) if reply.code == 0 => {
@@ -1555,6 +1590,30 @@ pub fn watch(argv: &[String]) -> i32 {
                         })
                     })
                 });
+                // A third silent interval is a hub alert, not another prompt.
+                // A lost reply retries that exact key. The alert itself never
+                // changes last_seq and therefore cannot re-arm the timer.
+                for (card, seq, _) in &held {
+                    if let Some((_, times, at)) = st.followed.get_mut(card) {
+                        if *times == 2 && now() >= at.saturating_add(follow_up) {
+                            let Some(a) = attempt_for("held", card) else {
+                                continue;
+                            };
+                            let key = format!("{}:follow:{card}:{a}:{seq}", link.unit);
+                            let mut req = vec!["alert".to_string(), key, format!("#{card}")];
+                            scope(&mut req, Some(a));
+                            if send(
+                                &link,
+                                &req,
+                                &format!("窗格 {pane} 已催办两次，卡 #{card} 仍无新进展"),
+                            )
+                            .is_some_and(|r| r.code == 0)
+                            {
+                                *times = 3;
+                            }
+                        }
+                    }
+                }
                 let mut behind: Vec<(String, u64, bool)> = held
                     .into_iter()
                     .filter(|(card, _, _)| {

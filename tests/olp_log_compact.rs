@@ -74,7 +74,17 @@ impl Hub {
     fn open(&self, title: &str, unit: &str, key: &str) -> (u64, bool) {
         let out = self.card(
             "open",
-            &["--title", title, "--unit", unit, "--key", key, "--json"],
+            &[
+                "--title",
+                title,
+                "--unit",
+                unit,
+                "--skip-health",
+                "--allow-busy",
+                "--key",
+                key,
+                "--json",
+            ],
         );
         assert!(out.status.success(), "{}", stderr(&out));
         let said: serde_json::Value = serde_json::from_str(stdout(&out).trim()).unwrap();
@@ -747,7 +757,14 @@ fn voided_opens_cannot_be_reissued_by_key_and_conflicting_archives_are_preserved
         h.card(
             "open",
             &[
-                "--title", "cancel", "--unit", "m07", "--key", "revoked", "--json",
+                "--title",
+                "cancel",
+                "--unit",
+                "m07",
+                "--skip-health",
+                "--key",
+                "revoked",
+                "--json",
             ],
         )
     };

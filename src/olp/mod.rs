@@ -6,6 +6,7 @@
 
 pub mod answer;
 pub mod append;
+pub(crate) mod approval;
 pub mod archive;
 pub mod board;
 pub mod card;
@@ -56,6 +57,7 @@ pub mod stall;
 pub(crate) mod subscriptions;
 pub mod summary;
 pub mod symptom;
+pub(crate) mod task;
 pub(crate) mod transaction;
 pub mod tune;
 pub mod unit;

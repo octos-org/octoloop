@@ -165,27 +165,30 @@ fn said_before(
     }
 }
 
-/// Append `draft` about the unit's card `n`. `per_round`: the key counts
-/// within one round of the card — after the outer loop returned the card,
-/// the same words are a new answer, not a retry of the old one.
-fn write(log: &Log, unit: &str, n: u64, mut draft: Draft, per_round: bool) -> i32 {
+/// Compare the captured attempt under the same lock as the write.
+fn write(log: &Log, unit: &str, n: u64, mut draft: Draft, attempt: Option<u64>) -> i32 {
     let result = log.append_with_floor(|events, floor| {
         // Nothing more is written about a card that is only in the archive.
         if floor.gone.contains_key(&n) {
             return Err(format!("#{n} 已了结并归档,不再接受写入"));
         }
         own_card(events, n, unit)?;
-        if per_round {
-            let returns = events
-                .iter()
-                .filter(|e| e.card == Some(n) && e.kind == "returned")
-                .count();
-            if returns > 0 {
-                draft.key = draft.key.take().map(|key| format!("{key}:r{returns}"));
-            }
+        if matches!(draft.kind.as_str(), "ack" | "progress") {
+            cards::bind_attempt(events, n, attempt, &mut draft)?;
         }
         if let Some(key) = &draft.key {
-            if said_before(log, events, floor, key, &draft.kind, draft.card)? {
+            if let Some(first) = log
+                .event_for_key(events, floor, key)
+                .map_err(|e| e.to_string())?
+            {
+                if first.kind != draft.kind
+                    || first.card != draft.card
+                    || (draft.kind == "ack"
+                        && (first.data["text"] != draft.data["text"]
+                            || first.data["result"] != draft.data["result"]))
+                {
+                    return Err(format!("键 {key} 已用于其他请求，与这次要写的不是同一件事"));
+                }
                 return Ok(Vec::new());
             }
         }
@@ -221,7 +224,7 @@ pub fn run(argv: &[String]) -> i32 {
             "--log" => dir = words.next().cloned(),
             "-h" | "--help" => {
                 println!(
-                    "用法(ssh 强制命令): octoscode olp remote serve-log --unit <单元号> --log <日志目录>\n\n单元的请求来自 SSH_ORIGINAL_COMMAND:ack <N> <结果>、progress <N> <节点> [轮次]、question <ask|answer|timeout> <提问id>、alert <键> <任务标签>、inbox [窗格]、events [序号]。\n写入的请求前面可以有一个词 who=<human|agent|tool>[,<agent>[,<模型>]],说明事件是谁写的。"
+                    "用法(ssh 强制命令): octoscode olp remote serve-log --unit <单元号> --log <日志目录>\n\n单元的请求来自 SSH_ORIGINAL_COMMAND:ack <N> <结果>、progress <N> <节点> [轮次]、question <ask|answer|timeout> <提问id>、alert <键> <任务标签>、inbox [窗格]、events [序号]。\nack 和 progress 请求须保留原派单或返工通知的 attempt=<序号> 前缀，放在可选的 who 之后。写入的请求前面可以有一个词 who=<human|agent|tool>[,<agent>[,<模型>]],说明事件是谁写的。"
                 );
                 return 0;
             }
@@ -257,6 +260,18 @@ pub fn run(argv: &[String]) -> i32 {
     if claimed.is_some() {
         request.remove(0);
     }
+    let attempt = if let Some(word) = request.first().and_then(|s| s.strip_prefix("attempt=")) {
+        let Ok(seq) = cards::parse_attempt(word) else {
+            return refuse("attempt_seq 不合法");
+        };
+        request.remove(0);
+        if !matches!(request.first(), Some(&"ack" | &"progress" | &"alert")) {
+            return refuse("此操作不支持 attempt_seq");
+        }
+        Some(seq)
+    } else {
+        None
+    };
     let log = Log::at(&dir);
     let card = |word: &str| word.parse::<u64>().ok().filter(|n| *n > 0);
     match request.as_slice() {
@@ -287,7 +302,7 @@ pub fn run(argv: &[String]) -> i32 {
                 key,
                 data: json!({ "result": result, "text": text }),
             };
-            write(&log, &unit, n, draft, true)
+            write(&log, &unit, n, draft, attempt)
         }
         ["progress", n, rest @ ..] => {
             let Some(n) = card(n) else {
@@ -320,7 +335,7 @@ pub fn run(argv: &[String]) -> i32 {
                 key: Some(format!("{unit}:progress:{n}:{node}:{round}")),
                 data: json!({ "node": node, "round": round, "text": text }),
             };
-            write(&log, &unit, n, draft, false)
+            write(&log, &unit, n, draft, attempt)
         }
         ["usage", n, key @ ..] if key.len() <= 1 => {
             // What the work on a card cost, as the unit says it: tokens,
@@ -355,7 +370,7 @@ pub fn run(argv: &[String]) -> i32 {
                 key: Some(key),
                 data,
             };
-            write(&log, &unit, n, draft, false)
+            write(&log, &unit, n, draft, attempt)
         }
         ["usage-batch", n] => {
             // Multiple usage reports for one card in one request, each with
@@ -451,6 +466,10 @@ pub fn run(argv: &[String]) -> i32 {
             let named = label.strip_prefix('#').and_then(card);
             let result = log.append_with_floor(|events, floor| {
                 let card = named.filter(|n| own_card(events, *n, &unit).is_ok());
+                if let Some(a) = attempt {
+                    let n = card.ok_or("告警未绑定本单元的卡")?;
+                    cards::check_attempt(events, n, Some(a))?;
+                }
                 if said_before(&log, events, floor, key, "alert", card)? {
                     return Ok(Vec::new());
                 }
@@ -460,7 +479,7 @@ pub fn run(argv: &[String]) -> i32 {
                     actor: format!("单元({unit})·负哨({label})"),
                     unit: Some(unit.clone()),
                     key: Some(key.to_string()),
-                    data: json!({ "text": text }),
+                    data: json!({ "text": text, "attempt_seq":attempt }),
                 }])
             });
             match result {

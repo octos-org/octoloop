@@ -1,4 +1,10 @@
 fn main() {
+    // SAFETY: before threads, plugins, the async runtime or any command.
+    // A terminal credential belongs to the registering process only.
+    unsafe {
+        std::env::remove_var("OSC7577_TOKEN");
+        std::env::remove_var("PROGRAM_RESUME_TOKEN");
+    }
     let args: Vec<String> = std::env::args().collect();
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) && args.len() == 2 {
         println!(

@@ -186,3 +186,27 @@ fn doctor_identifies_installed_script_remnants_without_running_them() {
     assert_eq!(legacy.len(), 2, "{result}");
     assert!(!dir.path().join("unexpectedly-ran").exists());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn doctor_does_not_depend_on_global_ps_or_lsof() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["ps", "lsof"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, "#!/bin/sh\ntouch process-list-ran\nexit 77\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", dir.path().display());
+    let out = olp(
+        dir.path(),
+        dir.path(),
+        &["doctor", "--json"],
+        &[("PATH", &path)],
+    );
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).is_ok(),
+        "{out:?}"
+    );
+    assert!(!dir.path().join("process-list-ran").exists());
+}

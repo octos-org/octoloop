@@ -156,3 +156,53 @@ pub(super) fn exclusive(path: &Path, record: &impl Serialize) -> Result<()> {
     }
     Ok(())
 }
+
+/// One local operator transition under the log's existing write lock.
+pub(super) fn mutate(
+    log: &super::log::Log,
+    decide: impl FnOnce(&[super::log::Event], &super::log::Floor) -> Result<Vec<super::log::Draft>>,
+) -> Result<Vec<super::log::Event>> {
+    gate()?;
+    log.append_with_floor(decide).map_err(|e| match e {
+        super::log::AppendError::Log(err) => err.into(),
+        super::log::AppendError::Refused(err) => err,
+    })
+}
+
+pub(super) fn limited(path: &Path, max: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return fail(4, "只接受普通文件");
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return fail(4, "文件超过限制");
+    }
+    Ok(bytes)
+}
+
+pub(super) fn uuid() -> Result<String> {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    b[6] = (b[6] & 0xf) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex = format!("{:032x}", u128::from_be_bytes(b));
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}

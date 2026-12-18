@@ -91,6 +91,15 @@ pub struct Retention {
     pub messages_rolled: usize,
 }
 
+/// These non-card events define durable governance. A retention window
+/// must never erase a trust anchor, signed plan or revocation.
+fn governance(e: &Event) -> bool {
+    matches!(
+        e.kind.as_str(),
+        "approval_policy" | "task_created" | "approved" | "approval_revoked"
+    )
+}
+
 fn associated_card(e: &Event) -> Option<u64> {
     e.card
         .or_else(|| e.data.get("source_card").and_then(|n| n.as_u64()))
@@ -248,7 +257,8 @@ fn protected_plan(
     let stays = |event: &Event| match associated_card(event) {
         Some(card) => !going.contains(&card),
         None => {
-            if !old(event)
+            if governance(event)
+                || !old(event)
                 || event
                     .linked_card()
                     .is_some_and(|card| protected.contains(&card) || protect.cards.contains(&card))
@@ -334,6 +344,13 @@ pub fn same_reading(events: &[Event], plan: &Plan, now: DateTime<Utc>) -> Result
             .map(|item| json!(item))
             .collect()
     };
+    if !events
+        .iter()
+        .filter(|e| governance(e))
+        .eq(plan.keep.iter().filter(|e| governance(e)))
+    {
+        return Err("任务或审批记录不一致".into());
+    }
     let whole = cards::settled(events, today);
     if let Some(open) = gone.iter().find(|card| !whole.contains(card)) {
         return Err(format!("#{open} 没有了结,却要归档"));

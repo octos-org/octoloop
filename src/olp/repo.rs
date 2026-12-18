@@ -368,11 +368,17 @@ fn read_card(board: &Path, number: u64) -> Result<Card, String> {
         {
             return Err(format!("#{number} 已作废"));
         }
+        if super::cards::unit_of(&events, number).is_some() {
+            super::cards::check_attempt(&events, number, push_attempt()?)?;
+        }
         let scan = super::cards::scan(&events);
         return Ok(scan.entries.get(&number).map(|entry| {
             let review = (!entry.review.is_empty()).then(|| entry.review.clone());
             (entry.unit.clone(), review)
         }));
+    }
+    if push_attempt()?.is_some() {
+        return Err("Markdown 无法核对 --attempt-seq".into());
     }
     let text = std::fs::read_to_string(board).map_err(|e| e.to_string())?;
     if super::board::scan(&text)
@@ -404,6 +410,21 @@ fn is_signer(s: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && s.len() <= SIGNER_MAX
         && chars.all(|c| c.is_ascii_alphanumeric() || "._@+-".contains(c))
+}
+
+/// A push option is immutable across both receive hooks. In particular the
+/// post hook must not derive a new attempt from a concurrent return.
+fn push_attempt() -> Result<Option<u64>, String> {
+    let mut supplied = None;
+    for option in push_options() {
+        if let Some(s) = option.strip_prefix("olp-attempt=") {
+            if supplied.is_some() {
+                return Err("重复的 olp-attempt".into());
+            }
+            supplied = Some(super::cards::parse_attempt(s)?);
+        }
+    }
+    Ok(supplied)
 }
 
 /// The signer, when a push option vouches for exactly `new`.
@@ -597,6 +618,12 @@ fn record(board: &Path, unit: &str, number: &str, new: &str, signer: &str) -> Re
         };
         return Log::at(board)
             .append_with(|events| {
+                let n = card.ok_or("卡号无效")?;
+                if super::cards::unit_of(events, n).flatten().as_deref() != Some(unit) {
+                    return Err("单元不再持有该卡".to_string());
+                }
+                super::cards::bind_attempt(events, n, push_attempt()?, &mut draft)?;
+                let base = draft.key.clone().ok_or("缺少推送键")?;
                 // Only the push recorded last can be this one said again
                 // (the hook run twice). A ref moved back to a commit it
                 // was at before is a new push and is recorded as one.
@@ -676,7 +703,17 @@ fn post_receive() -> i32 {
         if new.bytes().all(|b| b == b'0') {
             continue;
         }
-        let signer = verified_by(new).unwrap_or_else(|| "?".to_string());
+        let Some(signer) = verified_by(new) else {
+            eprintln!("olp-hub: 已收 {reference}，缺少对应提交的复验记录，拒绝登记");
+            continue;
+        };
+        if !is_sha(new)
+            || !is_unit(&unit)
+            || super::unit::check_roles(None, &signed_reviewers(&signer, &unit)).is_err()
+        {
+            eprintln!("olp-hub: 已收 {reference}，单元、提交或复验身份无效，拒绝登记");
+            continue;
+        }
         let short = &new[..12.min(new.len())];
         // A failed record does not undo the push; the pusher is told.
         match record(&board, &unit, number, new, &signer) {
