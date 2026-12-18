@@ -281,27 +281,22 @@ pub fn held_by(events: &[Event], unit: &str, now: chrono::DateTime<chrono::Utc>)
 /// Questions asked through `ask_outer` that were neither answered nor
 /// timed out, in the order they were first asked.
 pub fn pending_questions(events: &[Event]) -> Vec<Question> {
-    let mut asked: Vec<Question> = Vec::new();
-    let mut closed: Vec<&str> = Vec::new();
-    for event in events {
-        let id = text(event, "id");
-        match event.kind.as_str() {
-            "asked" if !id.is_empty() => {
-                let record = Question {
-                    id: id.to_string(),
-                    unit: event.unit.clone(),
-                    question: text(event, "question").trim().to_string(),
-                    line: event.seq as usize,
-                };
-                match asked.iter_mut().find(|q| q.id == record.id) {
-                    Some(existing) => *existing = record,
-                    None => asked.push(record),
-                }
-            }
-            "answered" | "timed_out" => closed.push(id),
-            _ => {}
-        }
-    }
-    asked.retain(|q| !closed.contains(&q.id.as_str()));
-    asked
+    super::board::unresolved(events.iter().filter_map(|e| {
+        let closes = match e.kind.as_str() {
+            "asked" => None,
+            "answered" => Some("answer"),
+            "timed_out" => Some("timeout"),
+            _ => return None,
+        };
+        let id = text(e, "id");
+        (!id.is_empty()).then(|| super::board::QuestionLine {
+            question: Question {
+                id: id.to_string(),
+                unit: e.unit.clone(),
+                question: text(e, "question").trim().to_string(),
+                line: e.seq as usize,
+            },
+            closes,
+        })
+    }))
 }

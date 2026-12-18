@@ -1,4 +1,4 @@
-//! `octoscode olp unit host` — keep the unit's host agent in its herdr pane.
+//! `octoloop unit host` — keep the unit's host agent in its herdr pane.
 //!
 //! The host is the agent that claims a unit's cards and organises the inner
 //! loops. When its program is gone — herdr itself restarted, the agent
@@ -13,26 +13,26 @@
 //! after `--max-restarts` within `--window` seconds.
 //!
 //! Exit codes: 0 the host is running (already, or started now); 1 herdr
-//! failed; 2 usage; 4 restarts are paused.
+//! failed; 2 usage; 4 restarts are paused; 75 a concurrent check is running.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::outer::{
-    Fail, busy_programs, fail, herdr, herdr_bin, now, pane_for_label, quote, submit_again,
+    Fail, RestartBudget, busy_programs, fail, herdr, herdr_bin, pane_for_label, quote, submit_again,
 };
 
 const PROG: &str = "olp unit host";
-const USAGE: &str = "用法: octoscode olp unit host --pane <窗格> | --label <工作区标签> [--cwd 目录] [--session 会话] [--ready 90] [--max-restarts 3] [--window 1800] [--prompt 话 | --no-prompt] [--reset] -- <主持 agent 的启动命令…>
+const USAGE: &str = "用法: octoloop unit host --pane <窗格> | --label <工作区标签> [--cwd 目录] [--session 会话] [--ready 90] [--max-restarts 3] [--window 1800] [--prompt 话 | --no-prompt] [--reset] -- <主持 agent 的启动命令…>
 
 单元主持的保活:窗格里没有程序在跑时(herdr 重启、agent 崩溃、机器重启之后),在原窗格重新启动主持,
 并送一句接班提示,让它先看在手的卡。窗格里有程序在跑就不动。内环由主持自己恢复。
 --pane 与 --label 给且只给一个;--label 指的工作区不存在时新建(用 --cwd)。
-一般由常驻任务每分钟跑一次:octoscode olp keepalive install unit-host --interval 60 -- octoscode olp unit host …
-退出码:0 主持在跑(原本就在,或刚拉起);1 herdr 出错;2 用法;4 重启过于频繁,已暂停";
+一般由常驻任务每分钟跑一次:octoloop keepalive install unit-host --interval 60 -- octoloop unit host …
+退出码:0 主持在跑(原本就在,或刚拉起);1 herdr 或重启记录出错;2 用法;4 重启尝试过于频繁,已暂停;75 同一主持已有保活任务在运行";
 
 struct Args {
     pane: Option<String>,
@@ -109,8 +109,24 @@ fn parse(argv: &[String]) -> Result<Args, Fail> {
     {
         return fail(2, "窗格标识或标签不合法");
     }
+    if a.ready.checked_mul(1000).is_none()
+        || Instant::now()
+            .checked_add(Duration::from_secs(a.ready))
+            .is_none()
+    {
+        return fail(2, "--ready 超出可用时间范围");
+    }
     if a.command.is_empty() {
         return fail(2, "缺少主持 agent 的启动命令(写在 -- 之后)");
+    }
+    super::unit::validate_agent_policy().map_err(|why| Fail(2, why))?;
+    if let Some(name) = std::path::Path::new(&a.command[0])
+        .file_name()
+        .and_then(|n| n.to_str())
+    {
+        if super::unit::is_disallowed_inner_agent(name) {
+            return fail(2, format!("{name}: {}", super::unit::DENIED_AGENT));
+        }
     }
     Ok(a)
 }
@@ -135,12 +151,6 @@ fn state_path(a: &Args) -> PathBuf {
         .join(format!("{name}.json"))
 }
 
-fn save(path: &std::path::Path, data: &Value) {
-    if let Err(e) = super::proc::write_atomic(path, data.to_string().as_bytes()) {
-        eprintln!("{PROG}: 记不下重启记录 {}: {e}", path.display());
-    }
-}
-
 fn takeover(a: &Args, pane: &str) -> Option<String> {
     if a.no_prompt {
         return None;
@@ -149,8 +159,31 @@ fn takeover(a: &Args, pane: &str) -> Option<String> {
         return Some(prompt.clone());
     }
     Some(format!(
-        "单元主持刚被自动重启(窗格里的程序没了,由保活任务拉起)。接班:先运行 `octoscode olp remote inbox {pane}` 看待领取和在手的卡;在手的卡接着办(内环的窗格或进程不在了就按规程重新组织),办完照常回执。"
+        "单元主持刚被自动重启(窗格里的程序没了,由保活任务拉起)。接班:先运行 `octoloop remote inbox {pane}` 看待领取和在手的卡;在手的卡接着办(内环的窗格或进程不在了就按规程重新组织),办完照常回执。"
     ))
+}
+
+/// A service can restart in another pane or session. Verify the actual
+/// recipient after waiting, including before a text or Enter fallback.
+fn may_prompt(pane: &str, session: Option<&str>) -> bool {
+    if !super::unit::has_agent_exclusions() {
+        return true;
+    }
+    let allowed = herdr(&["pane", "get", pane], session).is_ok_and(|got| {
+        got.pointer("/pane/agent")
+            .and_then(Value::as_str)
+            .is_some_and(|id| {
+                let id = id.trim();
+                !id.is_empty()
+                    && !id.eq_ignore_ascii_case("unknown")
+                    && !super::unit::is_disallowed_inner_agent(id)
+            })
+            && got.pointer("/pane/agent_status").and_then(Value::as_str) != Some("blocked")
+    });
+    if !allowed {
+        eprintln!("{PROG}: OLP_DENY_AGENTS 无法确认窗格 {pane} 可以接收接班提示，停止投递");
+    }
+    allowed
 }
 
 /// Wait until herdr sees the agent ready, then hand it the prompt. A
@@ -197,6 +230,9 @@ fn deliver(a: &Args, pane: &str) {
         session,
     )
     .and_then(|_| {
+        if !may_prompt(pane, session) {
+            return fail(2, "接班提示被项目策略拒绝");
+        }
         herdr(
             &[
                 "agent",
@@ -214,7 +250,12 @@ fn deliver(a: &Args, pane: &str) {
             session,
         )
     })
-    .or_else(|first| submit_again(pane, session).ok_or(first));
+    .or_else(|first| {
+        if !may_prompt(pane, session) {
+            return Err(first);
+        }
+        submit_again(pane, session).ok_or(first)
+    });
     match sent {
         Ok(_) => match taken(pane, &text, session) {
             Taken::Yes => println!("prompted pane {pane}"),
@@ -306,6 +347,9 @@ fn taken(pane: &str, text: &str, session: Option<&str>) -> Taken {
     if !waiting {
         return Taken::Yes;
     }
+    if !may_prompt(pane, session) {
+        return Taken::No;
+    }
     match submit_again(pane, session) {
         Some(_) => verdict(&status(pane, session)),
         None => Taken::No,
@@ -327,8 +371,14 @@ fn typed(pane: &str, text: &str, session: Option<&str>, why: &str) {
         }
         last = now;
     }
+    if !may_prompt(pane, session) {
+        return;
+    }
     let sent = herdr(&["pane", "send-text", pane, text], session).and_then(|_| {
         std::thread::sleep(pause);
+        if !may_prompt(pane, session) {
+            return fail(2, "接班提示被项目策略拒绝");
+        }
         herdr(&["pane", "send-keys", pane, "Enter"], session)
     });
     match sent {
@@ -341,12 +391,9 @@ fn typed(pane: &str, text: &str, session: Option<&str>, why: &str) {
 
 fn host(a: Args) -> Result<i32, Fail> {
     let session = a.session.as_deref();
-    let state = state_path(&a);
-    if a.reset {
-        save(&state, &json!({}));
-    }
-    let (pane, created) = match (&a.pane, &a.label) {
-        (Some(pane), _) => (pane.clone(), false),
+    let mut budget = RestartBudget::claim(&state_path(&a), a.reset, a.window)?;
+    let pane = match (&a.pane, &a.label) {
+        (Some(pane), _) => pane.clone(),
         (None, Some(label)) => {
             let home = std::env::var("HOME").unwrap_or_default();
             pane_for_label(label, a.cwd.as_deref().unwrap_or(&home), session)?
@@ -354,27 +401,15 @@ fn host(a: Args) -> Result<i32, Fail> {
         (None, None) => return fail(2, USAGE),
     };
     let busy = busy_programs(&pane, session)?;
-    if !busy.is_empty() && !created {
+    if !busy.is_empty() {
         println!("running in pane {pane} ({})", busy.join(", "));
         return Ok(0);
     }
-    let started = now();
-    let record: Value = std::fs::read_to_string(&state)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_else(|| json!({}));
-    let mut recent: Vec<f64> = record["restarts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_f64)
-        .filter(|t| started - t < a.window as f64)
-        .collect();
-    if recent.len() >= a.max_restarts {
+    if budget.attempts() >= a.max_restarts {
         eprintln!(
-            "{PROG}: 已暂停:{} 秒内重启了 {} 次,主持一起来就退出,需要人看(看过后带 --reset 跑一次)",
+            "{PROG}: 已暂停:{} 秒内已尝试启动 {} 次，请核对窗格后用 --reset 重置",
             a.window,
-            recent.len()
+            budget.attempts()
         );
         return Ok(4);
     }
@@ -384,9 +419,8 @@ fn host(a: Args) -> Result<i32, Fail> {
         .map(|w| quote(w))
         .collect::<Vec<_>>()
         .join(" ");
+    budget.reserve(&pane)?;
     herdr(&["pane", "run", &pane, &line], session)?;
-    recent.push(started);
-    save(&state, &json!({"restarts": recent, "last_pane": pane}));
     // Started means a program is in the pane's foreground and stays there.
     let deadline = Instant::now() + Duration::from_secs(a.ready.min(20));
     loop {

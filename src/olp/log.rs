@@ -22,6 +22,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+mod index;
+pub use index::Generation;
+pub(super) use index::Lookup;
+
+struct StagedBase {
+    file: tempfile::NamedTempFile,
+    index: Option<index::Staged>,
+}
+use sha2::{Digest, Sha256};
 
 /// A segment is closed (and a new one started) once it reaches this size.
 pub const SEGMENT_BYTES: u64 = 8 * 1024 * 1024;
@@ -55,6 +64,29 @@ pub struct Event {
     /// A person, an agent or a tool (`who.rs`); absent when it cannot be told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub who: Option<super::who::Who>,
+}
+
+impl Event {
+    /// A message can refer to a card without being a lifecycle event.
+    pub(super) fn linked_card(&self) -> Option<u64> {
+        self.card
+            .or_else(|| self.data["message_card"].as_u64())
+            .or_else(|| self.data["source_card"].as_u64())
+    }
+
+    /// Event time for metrics and retention. An import's log timestamp is
+    /// when we observed it, not evidence of when the action happened.
+    pub(super) fn occurred_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        // A source snapshot records capture time, not a historical action.
+        let ts = if self.actor == super::render::IMPORT_ACTOR && self.kind != "source_snapshot" {
+            self.data["source_ts"].as_str()?
+        } else {
+            &self.ts
+        };
+        chrono::DateTime::parse_from_rfc3339(ts)
+            .ok()
+            .map(|at| at.with_timezone(&chrono::Utc))
+    }
 }
 
 /// An event before the log gives it a sequence number and a time.
@@ -169,6 +201,13 @@ pub struct Floor {
     pub max_card: u64,
     /// How many events the base leaves out, over all compactions.
     pub dropped: u64,
+    /// First occurrence of each archived idempotency key. None denotes a
+    /// pre-index base, for which retries must consult the original segments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_keys: Option<std::collections::BTreeMap<String, u64>>,
+    /// Stable sequence ranges for historical lookup. Old floors are one range.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generations: Vec<Generation>,
     /// The cards that are only in the archive.
     #[serde(skip)]
     pub gone: std::collections::BTreeMap<u64, Gone>,
@@ -176,7 +215,7 @@ pub struct Floor {
 
 impl Floor {
     fn id(&self) -> String {
-        format!("{}#{}", self.made, self.upto)
+        format!("{}#{}#{}", self.made, self.upto, self.dropped)
     }
 
     /// The archived card `key` was opened with.
@@ -199,9 +238,68 @@ pub struct Rebase {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum BaseLine {
-    Floor(Floor),
+    Floor {
+        #[serde(flatten)]
+        data: Floor,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        integrity_sha256: Option<String>,
+    },
     Gone(Gone),
     Event(Event),
+}
+
+/// Hash the canonical floor (without the checksum itself) followed by
+/// every raw payload line. Older bases have no digest but still carry counts.
+fn base_digest(floor: &Floor) -> Sha256 {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, floor).expect("serialize log floor to SHA-256");
+    hash.update(b"\n");
+    hash
+}
+
+/// A page from the contiguous archive + live stream. The cursor is the
+/// fingerprint of the last acknowledged position, scoped to the log's first event.
+#[derive(Default, Serialize)]
+pub(super) struct HistoryPage {
+    pub log_id: Option<String>,
+    pub archive_upto: u64,
+    pub active_generation: u64,
+    pub head_seq: u64,
+    pub indexed_segments: usize,
+    pub next_seq: u64,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+    pub events: Vec<Event>,
+    #[serde(skip)]
+    pub anchor: Option<String>,
+}
+
+pub(super) fn fingerprint(event: &Event, origin: &str) -> String {
+    let mut digest = Sha256::new();
+    digest.update(origin);
+    // Event fields and serde_json::Value always have a JSON representation.
+    serde_json::to_writer(&mut digest, event).expect("serialize event to SHA-256");
+    format!("{:x}", digest.finalize())
+}
+
+/// Point-in-time sizes of the files consulted by the active reader.
+/// The archive is intentionally excluded, even during segment retirement.
+#[derive(Clone, Debug, Serialize)]
+pub struct Storage {
+    pub head_seq: u64,
+    pub active_events: u64,
+    pub active_bytes: u64,
+    pub base_bytes: u64,
+    pub segment_bytes: u64,
+    pub archive_upto: u64,
+    pub active_generation: u64,
+    pub archived_cards: usize,
+    pub last_compaction_at: Option<String>,
+    pub local_watchers: Option<usize>,
+    pub subscriptions: Option<serde_json::Value>,
+    pub readers: serde_json::Value,
+    pub outstanding: serde_json::Value,
+    pub compactions: Option<serde_json::Value>,
 }
 
 pub struct Log {
@@ -228,9 +326,22 @@ fn segments_in(dir: &Path) -> std::io::Result<Vec<u32>> {
         let index = name
             .strip_prefix("events-")
             .and_then(|rest| rest.strip_suffix(".jsonl"))
-            .filter(|digits| digits.len() == 6)
-            .and_then(|digits| digits.parse::<u32>().ok());
-        if let Some(index) = index {
+            .filter(|digits| digits.len() >= 6 && digits.bytes().all(|c| c.is_ascii_digit()));
+        if let Some(digits) = index {
+            // Width 6 is a minimum. Ignoring 1000000 and later segments
+            // would let a writer allocate the same sequence number twice.
+            let index = digits.parse::<u32>().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("日志分段编号超出范围: {name}"),
+                )
+            })?;
+            if index == 0 || (digits.len() > 6 && digits.starts_with('0')) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("日志分段名称不规范: {name}"),
+                ));
+            }
             found.push(index);
         }
     }
@@ -244,13 +355,13 @@ fn segments_in(dir: &Path) -> std::io::Result<Vec<u32>> {
 /// `active` segment, an error in a closed one.
 fn read_segment(
     path: &Path,
+    mut file: File,
     offset: u64,
     lines_before: usize,
     active: bool,
     head: &mut u64,
     mut take: impl FnMut(Event),
 ) -> Result<(u64, usize), LogError> {
-    let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(offset))?;
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
@@ -275,7 +386,9 @@ fn read_segment(
         let line =
             std::str::from_utf8(raw_line).map_err(|e| corrupt(format!("不是合法的 UTF-8: {e}")))?;
         let event: Event = serde_json::from_str(line).map_err(|e| corrupt(e.to_string()))?;
-        let expected = *head + 1;
+        let expected = head
+            .checked_add(1)
+            .ok_or_else(|| corrupt("序号已用尽".to_owned()))?;
         if event.seq != expected {
             return Err(corrupt(format!("序号是 {},应为 {expected}", event.seq)));
         }
@@ -307,6 +420,14 @@ impl Log {
         self
     }
 
+    fn missing_base(&self) -> LogError {
+        LogError::Corrupt {
+            file: self.dir.join(BASE_FILE),
+            line: 0,
+            why: "存在归档分段但缺少压缩基线，停止读写以免复用序号".to_string(),
+        }
+    }
+
     /// Segment indexes present, ascending.
     fn segments(&self) -> std::io::Result<Vec<u32>> {
         segments_in(&self.dir)
@@ -324,6 +445,8 @@ impl Log {
         let mut reader = BufReader::new(file);
         let mut line = String::new();
         let mut floor: Option<Floor> = None;
+        let mut integrity = None;
+        let mut kept = 0u64;
         let mut last = 0u64;
         let mut at = 0usize;
         loop {
@@ -349,19 +472,53 @@ impl Log {
                 line: at,
                 why,
             };
+            if !line.ends_with('\n') {
+                return Err(corrupt("基线末行不完整".into()));
+            }
             let parsed: BaseLine =
                 serde_json::from_str(trimmed).map_err(|e| corrupt(e.to_string()))?;
             let Some(known) = floor.as_mut() else {
                 match parsed {
-                    BaseLine::Floor(first) => floor = Some(first),
+                    BaseLine::Floor {
+                        data,
+                        integrity_sha256,
+                    } => {
+                        if data.upto == 0
+                            || data.segment == 0
+                            || !data.valid_generations()
+                            || data.dropped > data.upto
+                            || data.archived_keys.as_ref().is_some_and(|keys| {
+                                keys.values().any(|&seq| seq == 0 || seq > data.upto)
+                            })
+                        {
+                            return Err(corrupt("基线序号或归档索引无效".into()));
+                        }
+                        if events.is_some() {
+                            integrity =
+                                integrity_sha256.map(|expected| (base_digest(&data), expected));
+                        }
+                        floor = Some(data);
+                    }
                     _ => return Err(corrupt("第一行应是基线的说明".to_string())),
                 }
                 continue;
             };
+            if let Some((hash, _)) = &mut integrity {
+                hash.update(line.as_bytes());
+            }
             match parsed {
-                BaseLine::Floor(_) => return Err(corrupt("基线的说明只能有一行".to_string())),
+                BaseLine::Floor { .. } => return Err(corrupt("基线的说明只能有一行".to_string())),
                 BaseLine::Gone(gone) => {
-                    known.gone.insert(gone.card, gone);
+                    if kept != 0
+                        || gone.card == 0
+                        || gone.card > known.max_card
+                        || gone.first == 0
+                        || gone.last < gone.first
+                        || gone.last > known.upto
+                        || known.gone.insert(gone.card, gone).is_some()
+                    {
+                        return Err(corrupt("归档卡记录重复或超出基线范围".into()));
+                    }
                 }
                 BaseLine::Event(event) => {
                     // The cards that are gone come first: a caller that
@@ -370,13 +527,35 @@ impl Log {
                     if event.seq <= last || event.seq > known.upto {
                         return Err(corrupt(format!("序号 {} 不在应有的位置", event.seq)));
                     }
+                    kept += 1;
                     last = event.seq;
                     events.push(event);
                 }
             }
         }
         match floor {
-            Some(floor) => Ok(Some(floor)),
+            Some(floor) => {
+                if events.is_some() && kept != floor.upto - floor.dropped {
+                    return Err(LogError::Corrupt {
+                        file: path,
+                        line: at,
+                        why: format!(
+                            "基线保留事件数不符，期望 {}，实际 {kept}",
+                            floor.upto - floor.dropped
+                        ),
+                    });
+                }
+                if integrity
+                    .is_some_and(|(hash, expected)| format!("{:x}", hash.finalize()) != expected)
+                {
+                    return Err(LogError::Corrupt {
+                        file: path,
+                        line: at,
+                        why: "基线摘要与内容不符".into(),
+                    });
+                }
+                Ok(Some(floor))
+            }
             None => Err(LogError::Corrupt {
                 file: path,
                 line: 1,
@@ -395,13 +574,22 @@ impl Log {
         };
         let mut line = String::new();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut line)?;
-        match serde_json::from_str::<BaseLine>(line.trim_end()) {
-            Ok(BaseLine::Floor(floor)) => Ok(Some(floor.id())),
-            Ok(_) => Err(LogError::Corrupt {
-                file: path,
-                line: 1,
-                why: "第一行应是基线的说明".to_string(),
-            }),
+        // Avoid deserializing the whole key index on each identity check.
+        #[derive(Deserialize)]
+        struct Identity {
+            made: String,
+            upto: u64,
+            dropped: u64,
+        }
+        #[derive(Deserialize)]
+        struct Header {
+            floor: Identity,
+        }
+        match serde_json::from_str::<Header>(line.trim_end()) {
+            Ok(Header { floor }) => Ok(Some(format!(
+                "{}#{}#{}",
+                floor.made, floor.upto, floor.dropped
+            ))),
             Err(e) => Err(LogError::Corrupt {
                 file: path,
                 line: 1,
@@ -426,9 +614,30 @@ impl Log {
     /// is left out; any other line that does not parse, or a sequence
     /// number out of step, is an error.
     pub fn read(&self) -> Result<Vec<Event>, LogError> {
+        self.snapshot().map(|(events, _, _)| events)
+    }
+
+    /// Read the active view, the corresponding floor and the real high-water
+    /// mark together. A base can retain no events or end below its own head.
+    pub(super) fn snapshot(&self) -> Result<(Vec<Event>, Floor, u64), LogError> {
         let mut events = Vec::new();
-        self.read_on(&mut events, &mut Mark::default())?;
-        Ok(events)
+        let mut mark = Mark::default();
+        self.read_on(&mut events, &mut mark)?;
+        Ok((events, mark.floor, mark.head))
+    }
+
+    /// Use exactly the same anchor as log tail, consulting the archive
+    /// only when the first or the acknowledged event has been compacted.
+    pub(super) fn cursor(&self, events: &[Event], seq: u64) -> Result<Option<String>, LogError> {
+        if seq == 0 {
+            return Ok(None);
+        }
+        if let Some(first) = events.first().filter(|e| e.seq == 1) {
+            if let Ok(i) = events.binary_search_by_key(&seq, |e| e.seq) {
+                return Ok(Some(fingerprint(&events[i], &fingerprint(first, ""))));
+            }
+        }
+        Ok(self.page(seq, 1, |_| false)?.anchor)
     }
 
     /// Read on from `mark`: push what the log holds after it onto `events`
@@ -460,6 +669,14 @@ impl Log {
                 mark.floor = floor;
             }
         }
+        // A missing base must not turn archived history into an empty log.
+        // If a compaction raced this read, reload the base instead.
+        if mark.base.is_none() && !segments_in(&self.dir.join(ARCHIVE_DIR))?.is_empty() {
+            if self.base_id()?.is_some() {
+                return Ok(false);
+            }
+            return Err(self.missing_base());
+        }
         // Segments below the base's are in the archive, or on their way.
         let segments: Vec<u32> = self
             .segments()?
@@ -477,21 +694,28 @@ impl Log {
             }
             let path = self.dir.join(segment_name(*index));
             let active = position + 1 == segments.len();
-            let taken = read_segment(
+            let file = match File::open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(false); // moved to the archive just now
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let result = read_segment(
                 &path,
+                file,
                 mark.offset,
                 mark.lines,
                 active,
                 &mut mark.head,
                 |event| events.push(event),
             );
-            let (bytes, lines) = match taken {
-                Ok(taken) => taken,
-                Err(LogError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(false); // moved to the archive just now
-                }
-                Err(e) => return Err(e),
-            };
+            // A new base can advance the first visible sequence between
+            // listing the directory and opening a later segment.
+            if result.is_err() && self.base_id()? != mark.base {
+                return Ok(false);
+            }
+            let (bytes, lines) = result?;
             mark.offset += bytes;
             mark.lines += lines;
         }
@@ -556,7 +780,54 @@ impl Log {
         self.append_with_floor(|events, _| decide(events))
     }
 
-    /// Append one non-card event. Checks active events only for key
+    /// Resolve an archived key under the writer lock. Normal misses in a
+    /// compacted log do not rescan old segments. Old bases are still readable.
+    pub(super) fn archived_key(&self, floor: &Floor, key: &str) -> Result<Option<Event>, LogError> {
+        if floor.upto == 0
+            || floor
+                .archived_keys
+                .as_ref()
+                .is_some_and(|index| !index.contains_key(key))
+        {
+            return Ok(None);
+        }
+        let at = floor
+            .archived_keys
+            .as_ref()
+            .and_then(|index| index.get(key).copied());
+        let found = self
+            .page(at.unwrap_or(0).saturating_sub(1), 1, |event| {
+                event.seq <= floor.upto
+                    && at.is_none_or(|seq| seq == event.seq)
+                    && event.key.as_deref() == Some(key)
+            })?
+            .events
+            .pop();
+        if floor.archived_keys.is_some() && found.is_none() {
+            return Err(LogError::Corrupt {
+                file: self.dir.join(BASE_FILE),
+                line: 1,
+                why: format!("归档缺少键 {key}"),
+            });
+        }
+        Ok(found)
+    }
+
+    /// Run an idempotency check against the same snapshot as the write.
+    pub(super) fn event_for_key<'a>(
+        &self,
+        events: &'a [Event],
+        floor: &Floor,
+        key: &str,
+    ) -> Result<Option<std::borrow::Cow<'a, Event>>, LogError> {
+        use std::borrow::Cow;
+        if let Some(e) = events.iter().find(|e| e.key.as_deref() == Some(key)) {
+            return Ok(Some(Cow::Borrowed(e)));
+        }
+        Ok(self.archived_key(floor, key)?.map(Cow::Owned))
+    }
+
+    /// Append one non-card event. Checks active and archived events for key
     /// idempotency: with a key already in the active log, nothing is written
     /// and the earlier event is returned (`false`). If `draft.key` matches an
     /// archived card key in [`Floor::gone`], this returns
@@ -578,6 +849,10 @@ impl Log {
                         key: key.to_string(),
                         card,
                     });
+                }
+                if let Some(found) = self.archived_key(floor, key)? {
+                    earlier = Some(found);
+                    return Ok(Vec::new());
                 }
             }
             Ok(vec![draft])
@@ -603,14 +878,18 @@ impl Log {
             .unwrap_or(first.max(1));
         let path = self.dir.join(segment_name(index));
         let mut full = false;
-        if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) {
-            let len = file.metadata()?.len();
-            let complete = whole_lines(&mut file, len)?;
-            if complete != len {
-                file.set_len(complete)?;
-                file.sync_all()?;
+        match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(mut file) => {
+                let len = file.metadata()?.len();
+                let complete = whole_lines(&mut file, len)?;
+                if complete != len {
+                    file.set_len(complete)?;
+                    file.sync_all()?;
+                }
+                full = complete >= self.segment_bytes;
             }
-            full = complete >= self.segment_bytes;
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
         }
         Ok((index, full))
     }
@@ -622,14 +901,20 @@ impl Log {
         // Cut off a torn tail before writing after it.
         let (mut index, full) = self.open_segment(mark.first_segment)?;
         if full {
-            index += 1;
+            index = index
+                .checked_add(1)
+                .ok_or_else(|| LogError::Io(std::io::Error::other("分段编号已用尽")))?;
         }
         let path = self.dir.join(segment_name(index));
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         let who = super::who::here();
         let mut out = Vec::new();
         let mut buffer = Vec::new();
-        for (seq, draft) in (mark.head + 1..).zip(drafts) {
+        let mut seq = mark.head;
+        for draft in drafts {
+            seq = seq
+                .checked_add(1)
+                .ok_or_else(|| LogError::Io(std::io::Error::other("序号已用尽")))?;
             let event = Event {
                 seq,
                 ts: now.clone(),
@@ -646,14 +931,27 @@ impl Log {
             buffer.push(b'\n');
             out.push(event);
         }
-        let created = !path.exists();
+        if self
+            .dir
+            .join(ARCHIVE_DIR)
+            .join(segment_name(index))
+            .try_exists()?
+        {
+            return Err(LogError::Corrupt {
+                file: path,
+                line: 0,
+                why: "待写入的分段已在归档中，拒绝复用序号".into(),
+            });
+        }
+        let created = !path.try_exists()?;
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
         file.seek(SeekFrom::End(0))?;
-        // One write for the batch: all of it lands, or a torn tail does.
+        // A partial write can leave complete records and a torn final line.
+        // A retry must consult the keys of the records that made it.
         file.write_all(&buffer)?;
         file.sync_all()?;
         if created {
-            sync_dir(&self.dir);
+            sync_dir(&self.dir)?;
         }
         Ok(out)
     }
@@ -672,27 +970,49 @@ impl Log {
         &self,
         decide: impl FnOnce(&[Event], &Floor) -> Result<Rebase, E>,
     ) -> Result<Option<Floor>, AppendError<E>> {
-        let lock = self.lock().map_err(AppendError::Log)?;
+        self.rebase_checked(|events, floor| decide(events, floor).map(|plan| (plan, || Ok(()))))
+    }
+
+    /// The final approval runs after writing and syncing the candidate,
+    /// under the same writer lock and immediately before publication.
+    pub(super) fn rebase_checked<E, F: FnOnce() -> Result<(), E>>(
+        &self,
+        decide: impl FnOnce(&[Event], &Floor) -> Result<(Rebase, F), E>,
+    ) -> Result<Option<Floor>, AppendError<E>> {
+        let _lock = self.lock().map_err(AppendError::Log)?;
         let mut events = Vec::new();
         let mut mark = Mark::default();
         self.read_on(&mut events, &mut mark)
             .map_err(AppendError::Log)?;
         let mut floor = mark.floor.clone();
-        let plan = decide(&events, &floor).map_err(AppendError::Refused)?;
-        let done = self
-            .rebase_to(&events, &mark, &mut floor, plan)
+        let (plan, confirm) = decide(&events, &floor).map_err(AppendError::Refused)?;
+        let staged = self
+            .stage_base(&events, &mark, &mut floor, plan)
             .map_err(AppendError::Log)?;
-        drop(lock);
-        Ok(done.then_some(floor))
+        confirm().map_err(AppendError::Refused)?;
+        let changed = staged.is_some();
+        if let Some(StagedBase { file, index }) = staged {
+            file.persist(self.dir.join(BASE_FILE))
+                .map_err(|e| AppendError::Log(e.error.into()))?;
+            sync_dir(&self.dir).map_err(|e| AppendError::Log(e.into()))?;
+            if let Some(Err(e)) = index.map(|i| i.publish(&self.dir)) {
+                eprintln!(
+                    "log compact: 已持久化基线，索引写入失败，查询将回放原文: {}",
+                    e.1
+                );
+            }
+        }
+        self.retire(floor.segment).map_err(AppendError::Log)?;
+        Ok(changed.then_some(floor))
     }
 
-    fn rebase_to(
+    fn stage_base(
         &self,
         events: &[Event],
         mark: &Mark,
         floor: &mut Floor,
         plan: Rebase,
-    ) -> Result<bool, LogError> {
+    ) -> Result<Option<StagedBase>, LogError> {
         let refuse = |why: &str| LogError::Io(std::io::Error::other(why.to_string()));
         // What is kept is some of what is there, as it is and in order.
         let mut rest = events.iter();
@@ -700,13 +1020,64 @@ impl Log {
             return Err(refuse("要保留的事件不是日志里的事件"));
         }
         let dropped = events.len() - plan.keep.len();
+        // Validate the boundary of each archived segment before advancing
+        // the base. A retry must finish a previously committed retirement
+        // even if this pass has nothing else to drop.
+        if floor.upto > 0 {
+            let history = self.page_once(mark.head, 1, &|_| false)?;
+            if history.head_seq != mark.head {
+                return Err(refuse("归档与当前日志的末尾序号不一致"));
+            }
+        }
         if dropped == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         // The archive holds whole lines only.
         let (last, _) = self.open_segment(mark.first_segment)?;
+        // Never overwrite an unexpected file in the archive. The lock
+        // allows the same check to cover the subsequent segment moves.
+        let archive = self.dir.join(ARCHIVE_DIR);
+        for n in self.segments()? {
+            if archive.join(segment_name(n)).try_exists()? {
+                return Err(refuse("归档和活跃目录有同名分段，请先核对"));
+            }
+        }
+        // Index only keys, never large bodies. Upgrade a legacy base from
+        // the original segments once, while no writer can move them.
+        let kept: std::collections::BTreeSet<_> = plan.keep.iter().map(|e| e.seq).collect();
+        let mut index = match floor.archived_keys.take() {
+            Some(index) => index,
+            None if floor.upto > 0 => {
+                let mut index = std::collections::BTreeMap::new();
+                for event in self
+                    .page(0, usize::MAX, |e| {
+                        e.seq <= floor.upto && e.key.is_some() && !kept.contains(&e.seq)
+                    })?
+                    .events
+                {
+                    if let Some(key) = event.key {
+                        index.entry(key).or_insert(event.seq);
+                    }
+                }
+                index
+            }
+            None => std::collections::BTreeMap::new(),
+        };
+        for event in events {
+            if let Some(key) = &event.key {
+                if !kept.contains(&event.seq) {
+                    index.entry(key.clone()).or_insert(event.seq);
+                }
+            }
+        }
+        floor.archived_keys = Some(index);
+        let index = index::Staged::build(self, floor, events, mark.head)?;
+        if mark.head > floor.upto {
+            floor.segment = last
+                .checked_add(1)
+                .ok_or_else(|| refuse("分段编号已用尽"))?;
+        }
         floor.upto = mark.head;
-        floor.segment = last + 1;
         floor.made = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
         floor.dropped += dropped as u64;
         floor.max_card = events
@@ -727,22 +1098,38 @@ impl Log {
             buffer.push(b'\n');
             Ok(())
         };
-        line(&BaseLine::Floor(floor.clone()))?;
         for gone in floor.gone.values() {
             line(&BaseLine::Gone(gone.clone()))?;
         }
         for event in plan.keep {
             line(&BaseLine::Event(event))?;
         }
-        let fresh = self.dir.join(format!("{BASE_FILE}.new"));
-        let mut file = File::create(&fresh)?;
+        let mut digest = base_digest(floor);
+        digest.update(&buffer);
+        let header = BaseLine::Floor {
+            data: floor.clone(),
+            integrity_sha256: Some(format!("{:x}", digest.finalize())),
+        };
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".olp-base-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // New files follow the process umask. On replacement keep
+            // the site's existing access mode.
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let mut file = builder.tempfile_in(&self.dir)?;
+        if mark.base.is_some() {
+            file.as_file()
+                .set_permissions(std::fs::metadata(self.dir.join(BASE_FILE))?.permissions())?;
+        }
+        let mut first = serde_json::to_vec(&header).map_err(std::io::Error::other)?;
+        first.push(b'\n');
+        file.write_all(&first)?;
         file.write_all(&buffer)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&fresh, self.dir.join(BASE_FILE))?;
-        sync_dir(&self.dir);
-        self.retire(floor.segment)?;
-        Ok(true)
+        file.as_file().sync_all()?;
+        Ok(Some(StagedBase { file, index }))
     }
 
     /// Move the segments below `first` to the archive.
@@ -761,47 +1148,95 @@ impl Log {
             let name = segment_name(index);
             std::fs::rename(self.dir.join(&name), archive.join(&name))?;
         }
-        sync_dir(&archive);
-        sync_dir(&self.dir);
+        sync_dir(&archive)?;
+        sync_dir(&self.dir)?;
         Ok(())
     }
 
-    /// Bytes in use: the base, and the segments that are not archived.
-    pub fn bytes(&self) -> Result<(u64, u64), LogError> {
-        let size = |path: PathBuf| std::fs::metadata(path).map_or(0, |meta| meta.len());
-        let first = self.floor()?.segment;
-        let segments = self
-            .segments()?
-            .into_iter()
-            .filter(|index| *index >= first)
-            .map(|index| size(self.dir.join(segment_name(index))))
-            .sum();
-        Ok((size(self.dir.join(BASE_FILE)), segments))
+    fn sizes(&self, floor: &Floor) -> Result<(u64, u64), LogError> {
+        let base = if floor.segment == 0 {
+            0
+        } else {
+            self.dir.join(BASE_FILE).metadata()?.len()
+        };
+        let mut segments = 0u64;
+        for index in self.segments()?.into_iter().filter(|&i| i >= floor.segment) {
+            let bytes = self.dir.join(segment_name(index)).metadata()?.len();
+            segments = segments
+                .checked_add(bytes)
+                .ok_or_else(|| std::io::Error::other("日志大小超出范围"))?;
+        }
+        Ok((base, segments))
     }
 
-    /// Every event ever written, oldest first, numbered without a gap:
-    /// the archive, then the segments in use. For looking back; nothing
-    /// that decides reads this.
+    /// A concurrent compaction may have moved a file. Retry a changed
+    /// generation, but propagate any error in a stable one.
+    fn stable_sizes(&self, floor: &Floor) -> Result<Option<(u64, u64)>, LogError> {
+        let sizes = self.sizes(floor);
+        if self.base_id()? != (floor.segment != 0).then(|| floor.id()) {
+            return Ok(None);
+        }
+        sizes.map(Some)
+    }
+
+    /// The automatic size check must not replay all events or inspect
+    /// other watchers on each tick.
+    pub fn bytes(&self) -> Result<(u64, u64), LogError> {
+        self.bytes_and_upto()
+            .map(|(base, segments, _)| (base, segments))
+    }
+
+    pub(super) fn bytes_and_upto(&self) -> Result<(u64, u64, u64), LogError> {
+        for _ in 0..3 {
+            let floor = self.floor()?;
+            if let Some((base, segments)) = self.stable_sizes(&floor)? {
+                return Ok((base, segments, floor.upto));
+            }
+        }
+        Err(LogError::Busy)
+    }
+
+    /// The dashboard needs full history, log status only the active view.
+    pub(super) fn monitored(&self, history: bool) -> Result<(Vec<Event>, Storage), LogError> {
+        for _ in 0..3 {
+            let (events, floor, head_seq) = if history {
+                let floor = self.floor()?;
+                let events = self.history_readonly()?;
+                let head = events.last().map_or(0, |e| e.seq);
+                (events, floor, head)
+            } else {
+                self.snapshot()?
+            };
+            let Some((base_bytes, segment_bytes)) = self.stable_sizes(&floor)? else {
+                continue;
+            };
+            let storage = Storage {
+                head_seq,
+                active_events: head_seq.saturating_sub(floor.dropped),
+                active_bytes: base_bytes.saturating_add(segment_bytes),
+                base_bytes,
+                segment_bytes,
+                archive_upto: floor.upto,
+                active_generation: floor.active_generation(),
+                archived_cards: floor.gone.len(),
+                last_compaction_at: (!floor.made.is_empty()).then_some(floor.made),
+                local_watchers: super::watcher::count_for(&self.dir).ok(),
+                subscriptions: super::subscriptions::metrics(&self.dir).ok(),
+                readers: super::reader::health(&self.dir).unwrap_or_else(
+                    |_| serde_json::json!({"valid":false,"error":"reader_verification_failed"}),
+                ),
+                outstanding: super::health::outstanding(&events),
+                compactions: super::health::compactions(&self.dir).ok(),
+            };
+            return Ok((events, storage));
+        }
+        Err(LogError::Busy)
+    }
+
+    /// Full contiguous history under the writer lock.
     pub fn history(&self) -> Result<Vec<Event>, LogError> {
-        // Under the lock, so that no segment moves while it is read.
-        let lock = self.lock()?;
-        let archive = self.dir.join(ARCHIVE_DIR);
-        let mut paths: std::collections::BTreeMap<u32, PathBuf> = segments_in(&archive)?
-            .into_iter()
-            .map(|index| (index, archive.join(segment_name(index))))
-            .collect();
-        for index in self.segments()? {
-            paths.insert(index, self.dir.join(segment_name(index)));
-        }
-        let mut events = Vec::new();
-        let mut head = 0u64;
-        let count = paths.len();
-        for (position, path) in paths.values().enumerate() {
-            let active = position + 1 == count;
-            read_segment(path, 0, 0, active, &mut head, |event| events.push(event))?;
-        }
-        drop(lock);
-        Ok(events)
+        let _lock = self.lock()?;
+        self.history_readonly()
     }
 
     /// Lockless read-only full history: archive segments then active segments.
@@ -809,38 +1244,249 @@ impl Log {
     /// read-only `--log` directory. Retries briefly if a concurrent compaction
     /// retires a segment between directory listing and open.
     pub fn history_readonly(&self) -> Result<Vec<Event>, LogError> {
+        Ok(self.page(0, usize::MAX, |_| true)?.events)
+    }
+
+    /// Bound output memory, skip segments already acknowledged by this
+    /// consumer and check the anchor even if no new event was written.
+    pub(super) fn page(
+        &self,
+        after: u64,
+        limit: usize,
+        matches: impl Fn(&Event) -> bool,
+    ) -> Result<HistoryPage, LogError> {
+        self.query_page(after, limit, matches, None)
+    }
+
+    pub(super) fn query_page(
+        &self,
+        after: u64,
+        limit: usize,
+        matches: impl Fn(&Event) -> bool,
+        lookup: Option<Lookup<'_>>,
+    ) -> Result<HistoryPage, LogError> {
+        // A writer publishes the new base *before* retiring its segments.
+        // A stable base id therefore does not imply stable directory listings.
         for attempt in 0..3 {
-            let archive = self.dir.join(ARCHIVE_DIR);
-            let mut paths: std::collections::BTreeMap<u32, PathBuf> = segments_in(&archive)?
-                .into_iter()
-                .map(|index| (index, archive.join(segment_name(index))))
-                .collect();
-            for index in self.segments()? {
-                paths.insert(index, self.dir.join(segment_name(index)));
+            let result = self.query_once(after, limit, &matches, lookup);
+            let transient = match &result {
+                Err(LogError::Io(e)) => e.kind() == std::io::ErrorKind::NotFound,
+                Err(LogError::Busy | LogError::Corrupt { .. }) => true,
+                _ => false,
+            };
+            if !transient || attempt == 2 {
+                return result;
             }
-            let mut events = Vec::new();
-            let mut head = 0u64;
-            let count = paths.len();
-            let mut retry = false;
-            for (position, path) in paths.values().enumerate() {
-                let active = position + 1 == count;
-                match read_segment(path, 0, 0, active, &mut head, |event| events.push(event)) {
-                    Ok(_) => {}
-                    Err(LogError::Io(e))
-                        if e.kind() == std::io::ErrorKind::NotFound && attempt < 2 =>
-                    {
-                        retry = true;
-                        break;
-                    }
-                    Err(e) => return Err(e),
+            std::thread::sleep(Duration::from_millis(2 << attempt));
+        }
+        unreachable!()
+    }
+
+    /// Take the live listing first. A rename between scans can then only
+    /// produce an overlap. Prefer the archive if the live name has gone,
+    /// but never accept two actual copies of the same segment.
+    fn history_paths(
+        &self,
+        live: Vec<u32>,
+    ) -> Result<std::collections::BTreeMap<u32, PathBuf>, LogError> {
+        let archive = self.dir.join(ARCHIVE_DIR);
+        let mut paths: std::collections::BTreeMap<_, _> = live
+            .into_iter()
+            .map(|index| (index, self.dir.join(segment_name(index))))
+            .collect();
+        for index in segments_in(&archive)? {
+            if let Some(path) = paths.insert(index, archive.join(segment_name(index))) {
+                if path.try_exists()? {
+                    return Err(LogError::Corrupt {
+                        file: path,
+                        line: 0,
+                        why: "归档和活跃目录有同名分段".into(),
+                    });
                 }
             }
-            if !retry {
-                return Ok(events);
+        }
+        Ok(paths)
+    }
+
+    fn page_once(
+        &self,
+        after: u64,
+        limit: usize,
+        matches: &impl Fn(&Event) -> bool,
+    ) -> Result<HistoryPage, LogError> {
+        self.query_once(after, limit, matches, None)
+    }
+
+    fn query_once(
+        &self,
+        after: u64,
+        limit: usize,
+        matches: &impl Fn(&Event) -> bool,
+        lookup: Option<Lookup<'_>>,
+    ) -> Result<HistoryPage, LogError> {
+        // Verify the entire floor before trusting lookup postings.
+        let floor = if lookup.is_some() {
+            self.base(Some(&mut Vec::new()))?.unwrap_or_default()
+        } else {
+            self.floor()?
+        };
+        let mut cache = index::Cache::default();
+        let paths = self.history_paths(self.segments()?)?;
+        if floor.upto == 0
+            && paths
+                .values()
+                .any(|path| path.starts_with(self.dir.join(ARCHIVE_DIR)))
+        {
+            return Err(if self.base_id()?.is_some() {
+                LogError::Busy
+            } else {
+                self.missing_base()
+            });
+        }
+        let mut trailing = None;
+        let mut page = HistoryPage {
+            archive_upto: floor.upto,
+            active_generation: floor.active_generation(),
+            next_seq: after,
+            ..HistoryPage::default()
+        };
+        let mut head = 0u64;
+        let count = paths.len();
+        for (position, (index, path)) in paths.iter().enumerate() {
+            let active = *index >= floor.segment && position + 1 == count;
+            // Retirement is a one-way atomic rename. Follow it at open time
+            // instead of restarting the entire scan for every moving segment.
+            // Pin this handle for both the edge check and the body read.
+            let mut file = match File::open(path) {
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::NotFound
+                        && path.parent() == Some(self.dir.as_path()) =>
+                {
+                    File::open(self.dir.join(ARCHIVE_DIR).join(segment_name(*index)))?
+                }
+                other => other?,
+            };
+            if after > 0 {
+                if let Some((first, last)) = segment_edges(path, &mut file, active)? {
+                    if head.checked_add(1) != Some(first.seq) || last.seq < first.seq {
+                        return Err(LogError::Corrupt {
+                            file: path.clone(),
+                            line: 1,
+                            why: format!(
+                                "分段序号不连续，期望 {}，实际 {}..{}",
+                                head.saturating_add(1),
+                                first.seq,
+                                last.seq
+                            ),
+                        });
+                    }
+                    if first.seq == 1 {
+                        page.log_id = Some(fingerprint(&first, ""));
+                    }
+                    if last.seq <= after {
+                        head = last.seq;
+                        if head == after {
+                            page.anchor =
+                                Some(fingerprint(&last, page.log_id.as_deref().unwrap_or("")));
+                        }
+                        continue;
+                    }
+                }
+            }
+            let mut take = |event: Event| {
+                if event.seq == 1 && limit != usize::MAX {
+                    page.log_id = Some(fingerprint(&event, ""));
+                }
+                if event.seq == after {
+                    page.anchor = Some(fingerprint(&event, page.log_id.as_deref().unwrap_or("")));
+                }
+                if event.seq <= after || page.has_more {
+                    return;
+                }
+                if matches(&event) && lookup.is_none_or(|q| q.matches(&floor, &event)) {
+                    trailing = None;
+                    if page.events.len() < limit {
+                        page.next_seq = event.seq;
+                        page.events.push(event);
+                    } else {
+                        page.has_more = true;
+                    }
+                } else if limit != usize::MAX {
+                    // Only the last scanned event is needed to anchor
+                    // a filtered page which reaches EOF.
+                    trailing = Some(event);
+                }
+            };
+            if let Some(query) = lookup {
+                if let Some(segment) = cache.get(self, &floor, head, *index) {
+                    head = segment.visit(file, path, query, after, &mut take)?;
+                    page.indexed_segments += 1;
+                    continue;
+                }
+            }
+            read_segment(path, file, 0, 0, active, &mut head, take)?;
+        }
+        if self.base_id()? != (floor.upto != 0).then(|| floor.id()) {
+            return Err(LogError::Busy);
+        }
+        if head < floor.upto {
+            return Err(LogError::Corrupt {
+                file: self.dir.join(ARCHIVE_DIR),
+                line: 0,
+                why: format!("归档历史缺失，最后序号 {head}，基线要求至少 {}", floor.upto),
+            });
+        }
+        if after > head {
+            return Err(LogError::Corrupt {
+                file: self.dir.clone(),
+                line: 0,
+                why: format!("游标 {after} 超过日志末尾 {head}"),
+            });
+        }
+        page.head_seq = head;
+        if limit != usize::MAX {
+            let end = trailing.as_ref().or_else(|| page.events.last());
+            if let Some(event) = end {
+                page.next_seq = event.seq;
+                page.next_cursor = Some(fingerprint(event, page.log_id.as_deref().unwrap_or("")));
+            } else {
+                page.next_cursor.clone_from(&page.anchor);
             }
         }
-        Ok(Vec::new())
+        Ok(page)
     }
+}
+
+/// A closed segment below the cursor only needs a boundary check.
+fn segment_edges(
+    path: &Path,
+    file: &mut File,
+    active: bool,
+) -> Result<Option<(Event, Event)>, LogError> {
+    let len = file.metadata()?.len();
+    let end = whole_lines(file, len)?;
+    if !active && end != len {
+        return Err(LogError::Corrupt {
+            file: path.to_owned(),
+            line: 0,
+            why: "封存的分段以不完整的行结尾".into(),
+        });
+    }
+    if end == 0 {
+        return Ok(None);
+    }
+    let last = whole_lines(file, end - 1)?;
+    let mut at = |offset| -> Result<Event, LogError> {
+        file.seek(SeekFrom::Start(offset))?;
+        let mut line = Vec::new();
+        BufReader::new(&*file).read_until(b'\n', &mut line)?;
+        serde_json::from_slice(&line).map_err(|e| LogError::Corrupt {
+            file: path.to_owned(),
+            line: 0,
+            why: e.to_string(),
+        })
+    };
+    Ok(Some((at(0)?, at(last)?)))
 }
 
 /// How many of the file's `len` bytes are whole lines: the end of its last
@@ -862,14 +1508,20 @@ fn whole_lines(file: &mut File, len: u64) -> std::io::Result<u64> {
     Ok(0)
 }
 
-/// Make a new segment's directory entry durable. Best effort off Unix.
-fn sync_dir(dir: &Path) {
+/// A successful rename is not durable until the directory is synced.
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    if let Ok(handle) = File::open(dir) {
-        let _ = handle.sync_all();
+    {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        File::open(dir)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = dir;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1136,6 +1788,59 @@ mod tests {
 
     fn seqs(events: &[Event]) -> Vec<u64> {
         events.iter().map(|e| e.seq).collect()
+    }
+
+    #[test]
+    fn readonly_snapshot_follows_a_retirement_between_directory_scans() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = Log::at(tmp.path()).with_segment_bytes(1);
+        for _ in 0..4 {
+            log.append(draft("message", None)).unwrap();
+        }
+        let expected = log.history().unwrap();
+        let floor = rebase_keeping(&log, &[]).unwrap();
+        let archive = tmp.path().join(ARCHIVE_DIR);
+        // Recreate the interval after base publication, before retire().
+        for n in segments_in(&archive).unwrap() {
+            let name = segment_name(n);
+            std::fs::rename(archive.join(&name), tmp.path().join(&name)).unwrap();
+        }
+        let before = log.segments().unwrap();
+        assert!(before.len() > 1);
+        log.retire(floor.segment).unwrap();
+        let paths = log.history_paths(before.clone()).unwrap();
+        assert_eq!(paths.len(), before.len());
+        assert!(
+            paths
+                .values()
+                .all(|p| p.starts_with(&archive) && p.exists())
+        );
+        assert_eq!(log.history_readonly().unwrap(), expected);
+        // A real duplicate is never an overlap to be silently resolved.
+        let first = segment_name(before[0]);
+        std::fs::copy(archive.join(&first), tmp.path().join(&first)).unwrap();
+        assert!(matches!(
+            log.history_readonly(),
+            Err(LogError::Corrupt { .. })
+        ));
+        std::fs::remove_file(tmp.path().join(&first)).unwrap();
+        // Retire after the listings, while opening the next live segment.
+        for n in before {
+            let name = segment_name(n);
+            std::fs::rename(archive.join(&name), tmp.path().join(&name)).unwrap();
+        }
+        let moved = std::cell::Cell::new(false);
+        let page = log
+            .page_once(1, 100, &|_| {
+                if !moved.replace(true) {
+                    log.retire(floor.segment).unwrap();
+                }
+                true
+            })
+            .unwrap();
+        assert!(moved.get());
+        assert_eq!(page.events, expected[1..]);
+        assert_eq!(page.next_seq, floor.upto);
     }
 
     /// Compact, keeping the events with these numbers.
@@ -1503,6 +2208,137 @@ mod tests {
             .unwrap();
         assert_eq!(written.len(), 1);
         assert_eq!(written[0].seq, 3);
+    }
+
+    #[test]
+    fn missing_or_short_base_never_authorizes_a_new_sequence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = Log::at(tmp.path());
+        log.append(draft("a", Some("k1"))).unwrap();
+        log.append(draft("b", Some("k2"))).unwrap();
+        rebase_keeping(&log, &[2]).unwrap();
+        let base = tmp.path().join(BASE_FILE);
+        let original = std::fs::read_to_string(&base).unwrap();
+        let first = original.lines().next().unwrap();
+        // The truncated prefix still consists of perfectly valid JSON.
+        for broken in [
+            format!("{first}\n"),
+            original.replace("k1", "k3"),
+            original.trim_end().to_owned(),
+        ] {
+            std::fs::write(&base, &broken).unwrap();
+            assert!(matches!(
+                log.append(draft("blocked", None)),
+                Err(LogError::Corrupt { .. })
+            ));
+            assert_eq!(std::fs::read_to_string(&base).unwrap(), broken);
+            assert!(log.segments().unwrap().is_empty());
+        }
+        std::fs::remove_file(&base).unwrap();
+        assert!(matches!(
+            log.append(draft("blocked", None)),
+            Err(LogError::Corrupt { .. })
+        ));
+        assert!(log.segments().unwrap().is_empty());
+        assert!(matches!(
+            log.history_readonly(),
+            Err(LogError::Corrupt { .. })
+        ));
+        // Old bases lack the optional digest. Their own count still applies.
+        let mut header: serde_json::Value = serde_json::from_str(first).unwrap();
+        header["floor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("integrity_sha256")
+            .unwrap();
+        std::fs::write(&base, format!("{header}\n")).unwrap();
+        assert!(matches!(log.read(), Err(LogError::Corrupt { .. })));
+        std::fs::write(&base, original.replacen(first, &header.to_string(), 1)).unwrap();
+        assert_eq!(log.append(draft("next", None)).unwrap().0.seq, 3);
+    }
+
+    #[test]
+    fn six_digit_segment_width_is_a_minimum_and_overflow_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = Log::at(tmp.path()).with_segment_bytes(1);
+        log.append(draft("one", None)).unwrap();
+        let path = |index| tmp.path().join(segment_name(index));
+        std::fs::rename(path(1), path(999_999)).unwrap();
+        rebase_keeping(&log, &[]).unwrap();
+        for seq in [2, 3] {
+            assert_eq!(log.append(draft("next", None)).unwrap().0.seq, seq);
+        }
+        assert_eq!(log.segments().unwrap(), [1_000_000, 1_000_001]);
+        assert_eq!(seqs(&log.history_readonly().unwrap()), [1, 2, 3]);
+        std::fs::rename(path(1_000_001), path(u32::MAX)).unwrap();
+        assert!(log.append(draft("overflow", None)).is_err());
+        assert_eq!(seqs(&log.history_readonly().unwrap()), [1, 2, 3]);
+    }
+
+    #[test]
+    fn compaction_retry_finishes_retirement_without_another_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = Log::at(tmp.path());
+        log.append(draft("message", None)).unwrap();
+        rebase_keeping(&log, &[]).unwrap();
+        let name = segment_name(1);
+        let old = tmp.path().join(ARCHIVE_DIR).join(&name);
+        let active = tmp.path().join(name);
+        std::fs::copy(&old, &active).unwrap();
+        let retry = || {
+            log.rebase(|_, _| {
+                Ok::<_, ()>(Rebase {
+                    keep: vec![],
+                    gone: vec![],
+                })
+            })
+        };
+        assert!(matches!(
+            retry(),
+            Err(AppendError::Log(LogError::Corrupt { .. }))
+        ));
+        std::fs::remove_file(&old).unwrap();
+        assert!(retry().unwrap().is_none());
+        assert!(old.exists() && !active.exists());
+        assert_eq!(seqs(&log.history_readonly().unwrap()), [1]);
+        log.append(draft("message", None)).unwrap();
+        let base = tmp.path().join(BASE_FILE);
+        let before = std::fs::read(&base).unwrap();
+        std::fs::remove_file(old).unwrap();
+        assert!(matches!(
+            retry(),
+            Err(AppendError::Log(LogError::Corrupt { .. }))
+        ));
+        assert_eq!(std::fs::read(&base).unwrap(), before);
+    }
+
+    #[test]
+    fn publication_rechecks_the_guard_after_syncing_the_candidate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = Log::at(tmp.path());
+        log.append(draft("message", None)).unwrap();
+        let staged = || {
+            std::fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .any(|f| f.file_name().to_string_lossy().starts_with(".olp-base-"))
+        };
+        let result = log.rebase_checked(|_, _| {
+            Ok((
+                Rebase {
+                    keep: vec![],
+                    gone: vec![],
+                },
+                || {
+                    assert!(staged());
+                    assert!(!tmp.path().join(BASE_FILE).exists());
+                    Err("lease changed")
+                },
+            ))
+        });
+        assert!(matches!(result, Err(AppendError::Refused("lease changed"))));
+        assert!(!staged() && !tmp.path().join(BASE_FILE).exists());
+        assert_eq!(seqs(&log.read().unwrap()), [1]);
     }
 
     #[test]

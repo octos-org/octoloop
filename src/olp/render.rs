@@ -74,6 +74,11 @@ fn signed_line(event: &Event) -> Option<String> {
         ),
         // Left by a job that is no card's party, e.g. the outer's supervisor.
         ("note", _) => format!("> {}{}", event.actor, colon(say)),
+        // Quote every line, including headings and apparent signed records.
+        ("message", None) => match event.linked_card() {
+            Some(n) => format!("> 消息关联 #{n}\n{}", super::board::literal(say)),
+            None => super::board::literal(say),
+        },
         // What a unit's runtime guard saw (`olp guard forward`).
         ("alert", _) => format!("> {}{}", event.actor, colon(say)),
         _ => return None,
@@ -83,14 +88,19 @@ fn signed_line(event: &Event) -> Option<String> {
 /// The Markdown view of `events`.
 pub fn render(events: &[Event]) -> String {
     let mut out = String::from(
-        "# OctoLoop 黑板\n\n> 本文件由事件日志生成,只读。写入用 `octoscode olp card …`;手工改动不会生效。\n\n## Active\n\n",
+        "# OctoLoop 黑板\n\n> 本文件由事件日志生成,只读。写入用 `octoloop card …`;手工改动不会生效。\n\n## Active\n\n",
     );
     // Source-line ranges covered by imported card texts: a line inside one
     // is already in that card's text and is not repeated.
     let spans: Vec<(usize, usize)> = events
         .iter()
         .filter(|e| e.kind == "dispatched" && e.actor == IMPORT_ACTOR)
-        .map(|e| (number(e, "line"), number(e, "line") + number(e, "span")))
+        .map(|e| {
+            (
+                number(e, "line"),
+                number(e, "line").saturating_add(number(e, "span")),
+            )
+        })
         .collect();
     let covered = |line: usize| {
         spans
@@ -128,6 +138,12 @@ pub fn render(events: &[Event]) -> String {
                 if let Some(original) = event.data.get("verify_of").and_then(|v| v.as_u64()) {
                     out.push_str(&format!("verify-of: #{original}\n"));
                 }
+                if let Ok(binding) = serde_json::from_value::<super::protect::Binding>(
+                    event.data["resource"].clone(),
+                ) {
+                    out.push_str(&binding.marker());
+                    out.push('\n');
+                }
                 for avoid in event
                     .data
                     .get("avoid")
@@ -140,9 +156,27 @@ pub fn render(events: &[Event]) -> String {
                 }
                 out.push('\n');
             }
-            out.push_str(text(event, "body"));
+            if imported {
+                out.push_str(text(event, "body"));
+            } else {
+                super::board::push_body(&mut out, text(event, "body"));
+            }
             if !out.ends_with('\n') {
                 out.push('\n');
+            }
+            continue;
+        }
+        if imported && event.kind == "message" && !text(event, "note_header").is_empty() {
+            out.push_str(text(event, "note_header"));
+            out.push('\n');
+            if let Some(file) = event.data["note_archive"].as_str() {
+                out.push_str(&format!("<!-- olp-note-archive: {file} -->\n"));
+            } else {
+                out.push_str(&super::board::literal(text(event, "text")));
+                out.push('\n');
+            }
+            if let Some(key) = &event.key {
+                out.push_str(&format!("<!-- olp-key: {key} -->\n"));
             }
             continue;
         }
@@ -150,7 +184,11 @@ pub fn render(events: &[Event]) -> String {
             if covered(number(event, "line")) || text(event, "text").is_empty() {
                 continue;
             }
-            text(event, "text").to_string()
+            let original = text(event, "text");
+            match text(event, "key_marker") {
+                "" => original.to_string(),
+                mark => format!("{original}\n{mark}"),
+            }
         } else {
             match signed_line(event) {
                 Some(line) => line,

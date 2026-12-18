@@ -162,9 +162,7 @@ impl Verdicts {
 }
 
 fn at(event: &Event) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(&event.ts)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+    event.occurred_at()
 }
 
 fn word<'a>(event: &'a Event, field: &str) -> &'a str {

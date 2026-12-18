@@ -559,7 +559,7 @@ fn the_relay_watcher_tells_the_host_once() {
     watch();
     watch();
     assert_eq!(notes().matches("ready 2").count(), 1, "{}", notes());
-    assert!(notes().contains("octoscode olp relay deliver 2 --ack"));
+    assert!(notes().contains("octoloop relay deliver 2 --ack"));
     let parent = site.status()["parents"][0].clone();
     assert_eq!(parent["ready"], true);
 

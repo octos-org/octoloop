@@ -909,14 +909,17 @@ pub fn run(args: OlpRuntimeWatchArgs) -> Result<i32> {
         seq += 1;
         let agent = probe_pid(s.agent_pid);
         let mut backend = backend_pid.map(probe_pid);
-        let mut rebound = None;
-        if s.follow_backend
+        let rebound = if s.follow_backend
             && matches!(agent, ProbeState::Alive(_))
             && matches!(backend, Some(ProbeState::Missing | ProbeState::Zombie))
-            && let (Some(old), Some(new)) = (backend_pid, find_backend_child(s.agent_pid))
-            && new != old
         {
-            rebound = Some((old, new));
+            backend_pid
+                .zip(find_backend_child(s.agent_pid))
+                .filter(|(old, new)| old != new)
+        } else {
+            None
+        };
+        if let Some((_, new)) = rebound {
             backend_pid = Some(new);
             backend = Some(probe_pid(new));
         }

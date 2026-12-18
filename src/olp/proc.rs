@@ -9,6 +9,9 @@
 //!   that inherited stdout or stderr keeps them open; what was printed up
 //!   to a short grace after the exit is what the run printed.
 
+#[cfg(unix)]
+pub(crate) mod guard;
+
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -136,11 +139,7 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::
     }
     tmp.as_file().sync_all()?;
     tmp.persist(path).map_err(|e| e.error)?;
-    #[cfg(unix)]
-    if let Ok(parent) = std::fs::File::open(dir) {
-        let _ = parent.sync_all();
-    }
-    Ok(())
+    super::log::sync_dir(dir)
 }
 
 struct Pipe {
@@ -267,13 +266,32 @@ pub fn run_with(
 
 /// Like [`run_with`], also returning any captured `stderr` bytes on timeout.
 pub(super) fn run_with_detailed(
-    mut cmd: Command,
+    cmd: Command,
     stdin: Option<&[u8]>,
     limit: Duration,
     opts: Options,
 ) -> Result<Ran, DetailedRunError> {
+    run_with_group(
+        cmd,
+        stdin,
+        limit,
+        opts,
+        #[cfg(unix)]
+        None,
+    )
+}
+
+pub(super) fn run_with_group(
+    mut cmd: Command,
+    stdin: Option<&[u8]>,
+    limit: Duration,
+    opts: Options,
+    #[cfg(unix)] mut group: Option<guard::Group>,
+) -> Result<Ran, DetailedRunError> {
     #[cfg(unix)]
-    if opts.isolate_group {
+    if let Some(g) = &mut group {
+        g.attach(&mut cmd).map_err(DetailedRunError::Spawn)?;
+    } else if opts.isolate_group {
         use std::os::unix::process::CommandExt;
         // Own process group so a timeout kills grandchildren as well.
         cmd.process_group(0);
@@ -298,13 +316,23 @@ pub(super) fn run_with_detailed(
     let out = drain(child.stdout.take(), opts.max_output);
     let err = drain(child.stderr.take(), opts.max_output);
     let deadline = Instant::now() + limit;
-    let status = loop {
+    let code = loop {
+        #[cfg(unix)]
+        if group.as_mut().is_some_and(|g| !g.alive()) {
+            // Loss of the leader is a crash even if the program is about to exit.
+            drop(group.take());
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break status.code(),
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
             _ => {
+                #[cfg(unix)]
+                drop(group.take());
                 kill_tree(&mut child, opts.isolate_group);
                 let _ = child.wait();
                 let (stderr, _) = err.take(Instant::now() + Duration::from_millis(200));
@@ -312,11 +340,13 @@ pub(super) fn run_with_detailed(
             }
         }
     };
+    #[cfg(unix)]
+    drop(group);
     let grace = Instant::now() + PIPE_GRACE;
     let (stdout, out_cut) = out.take(grace);
     let (stderr, err_cut) = err.take(grace);
     Ok(Ran {
-        code: status.code(),
+        code,
         stdout,
         stderr,
         truncated: out_cut || err_cut,

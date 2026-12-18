@@ -35,11 +35,12 @@ use serde_json::json;
 use super::cards;
 use super::inbox::items;
 use super::log::{AppendError, Event, Gone, Log, Rebase};
+use super::protect::Protection;
 
-const USAGE: &str = "用法: octoscode olp log compact <日志目录> [--keep-days 14] [--keep 10] [--if-over MiB] [--dry-run] [--json]
+const USAGE: &str = "用法: octoscode olp log compact <日志目录> [--keep-days 14 | --keep-hours N] [--keep 10] [--protect-manifest FILE] [--if-over MiB] [--dry-run] [--json]
       octoscode olp log history <日志目录> [--card N] [--json]
 
-compact:把已了结的卡移出日常要读的日志。已了结、最后一条事件早于 --keep-days 天、
+compact:把已了结的卡移出日常要读的日志。已了结、所有事件都有可核实的时间且早于保留窗口、
 不在最近了结的 --keep 张之内、单元已领取、也不是某张未归档卡的回测对象的卡,全部事件移入归档;
 与卡无关的事件过了 --keep-days 天也移入(还没回答的提问除外)。卡号、立卡用的键保留:
 卡号不会再发出去,同一个键仍指那张卡,之后再写这张卡会被拒收。
@@ -57,24 +58,76 @@ pub struct Plan {
 }
 
 fn at(event: &Event) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(&event.ts)
-        .ok()
-        .map(|at| at.with_timezone(&Utc))
+    event.occurred_at()
 }
 
 /// Decide what stays. `keep_days`: how long a settled card stays after
 /// its last event; `keep_recent`: how many of the last settled cards stay
 /// whatever their age.
 pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: usize) -> Plan {
+    protected_plan(
+        events,
+        now,
+        chrono::Duration::days(keep_days),
+        keep_recent,
+        &Protection::default(),
+    )
+    .0
+}
+
+/// Counts overlap when a card has multiple reasons to remain live.
+/// No protected key or message text is exported.
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Retention {
+    pub within_window: usize,
+    pub unknown_time: usize,
+    pub keep_recent: usize,
+    pub manifest_cards: usize,
+    pub manifest_keys: usize,
+    pub pending_delivery: usize,
+    pub pending_relay: usize,
+    pub verify_of: usize,
+    pub pending_questions: usize,
+    pub messages_rolled: usize,
+}
+
+fn associated_card(e: &Event) -> Option<u64> {
+    e.card
+        .or_else(|| e.data.get("source_card").and_then(|n| n.as_u64()))
+}
+
+fn protected_plan(
+    events: &[Event],
+    now: DateTime<Utc>,
+    window: chrono::Duration,
+    keep_recent: usize,
+    protect: &Protection,
+) -> (Plan, Retention) {
     let today = now.with_timezone(&chrono::Local).date_naive();
-    let cutoff = now - chrono::Duration::days(keep_days);
+    let cutoff = now - window;
+    let protected = protected_cards(events, protect);
     // An event without a readable time is never old.
     let old = |event: &Event| at(event).is_some_and(|at| at <= cutoff);
     let settled = cards::settled(events, today);
     // Per card: its opening event and its last one.
     let mut first: BTreeMap<u64, &Event> = BTreeMap::new();
     let mut last: BTreeMap<u64, &Event> = BTreeMap::new();
+    // Sequence order is authoritative for lifecycle decisions, not wall
+    // time. An earlier record can be newer than the final verdict.
+    let mut recent_time = BTreeSet::new();
+    let mut unknown_time = BTreeSet::new();
     for event in events {
+        if let Some(card) = associated_card(event) {
+            match at(event) {
+                None => {
+                    unknown_time.insert(card);
+                }
+                Some(time) if time > cutoff => {
+                    recent_time.insert(card);
+                }
+                _ => (),
+            }
+        }
         let Some(card) = event.card else { continue };
         if event.kind == "dispatched" {
             first.entry(card).or_insert(event);
@@ -97,12 +150,14 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
         .iter()
         .copied()
         .filter(|card| !recent.contains(card) && first.contains_key(card))
+        .filter(|card| !protected.contains(card))
         .filter(|card| !undelivered.contains(card))
         // A local card of an upper card not delivered since: the delivery
         // still has to read it (`olp relay`).
         .filter(|card| !relaying.contains(card))
-        .filter(|card| last.get(card).is_some_and(|e| old(e)))
+        .filter(|card| !recent_time.contains(card) && !unknown_time.contains(card))
         .collect();
+    let eligible_before_dependencies = going.len();
     // A card that stays keeps the card it is a re-test of.
     loop {
         let needed: Vec<u64> = first
@@ -118,10 +173,39 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
             going.remove(&original);
         }
     }
-    let open_questions: BTreeSet<String> = cards::pending_questions(events)
+    let mut keep_questions: BTreeSet<_> = cards::pending_questions(events)
         .into_iter()
-        .map(|question| question.id)
+        .map(|q| (q.unit, q.id))
         .collect();
+    let mut retention = Retention {
+        messages_rolled: 0,
+        within_window: recent_time.intersection(&settled).count(),
+        unknown_time: unknown_time.intersection(&settled).count(),
+        keep_recent: recent.len(),
+        manifest_cards: protected.len(),
+        manifest_keys: events
+            .iter()
+            .filter(|e| e.key.as_ref().is_some_and(|k| protect.keys.contains(k)))
+            .count(),
+        pending_delivery: undelivered.intersection(&settled).count(),
+        pending_relay: relaying.intersection(&settled).count(),
+        verify_of: eligible_before_dependencies - going.len(),
+        pending_questions: keep_questions.len(),
+    };
+    // Keep the complete exchange if a recent or protected event needs it.
+    let question = |e: &Event| {
+        if !matches!(e.kind.as_str(), "asked" | "answered" | "timed_out") {
+            return None;
+        }
+        Some((e.unit.clone(), e.data["id"].as_str()?.to_owned()))
+    };
+    for e in events {
+        if let Some(id) = question(e) {
+            if !old(e) || e.key.as_ref().is_some_and(|key| protect.keys.contains(key)) {
+                keep_questions.insert(id);
+            }
+        }
+    }
     // Bounded compaction for non-card state events: when an event is old,
     // keep only the latest event per key (latest `unit_state` per unit,
     // latest `relayed` per parent card, latest `tuned` per `(name, unit)`).
@@ -161,18 +245,21 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
             _ => {}
         }
     }
-    let stays = |event: &Event| match event.card {
+    let stays = |event: &Event| match associated_card(event) {
         Some(card) => !going.contains(&card),
         None => {
-            if !old(event) {
+            if !old(event)
+                || event
+                    .linked_card()
+                    .is_some_and(|card| protected.contains(&card) || protect.cards.contains(&card))
+                || event
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| protect.keys.contains(key))
+            {
                 return true;
             }
-            let asks_open = event.kind == "asked"
-                && event
-                    .data
-                    .get("id")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| open_questions.contains(id));
+            let keep_exchange = question(event).is_some_and(|id| keep_questions.contains(&id));
             // A knob's value is its last change, however old; so is a
             // unit's state, and that an upper card was delivered. Earlier
             // superseded ones move to the archive once old.
@@ -198,9 +285,13 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
                 }
                 _ => false,
             };
-            asks_open || latest_state
+            keep_exchange || latest_state
         }
     };
+    retention.messages_rolled = events
+        .iter()
+        .filter(|e| e.kind == "message" && !stays(e))
+        .count();
     let gone = going
         .iter()
         .filter_map(|card| {
@@ -221,10 +312,13 @@ pub fn plan(events: &[Event], now: DateTime<Utc>, keep_days: i64, keep_recent: u
             })
         })
         .collect();
-    Plan {
-        keep: events.iter().filter(|e| stays(e)).cloned().collect(),
-        gone,
-    }
+    (
+        Plan {
+            keep: events.iter().filter(|e| stays(e)).cloned().collect(),
+            gone,
+        },
+        retention,
+    )
 }
 
 /// Do the kept events read as the whole log does, the archived cards
@@ -355,6 +449,8 @@ pub struct Outcome {
     pub events_before: usize,
     pub events_after: usize,
     pub cards_archived: Vec<u64>,
+    pub cards_protected: Vec<u64>,
+    pub retained_by: Retention,
     pub bytes_before: u64,
     pub bytes_after: u64,
     /// Every event up to this number is in the archive.
@@ -378,9 +474,58 @@ pub fn compact(
     if_over: Option<u64>,
     dry_run: bool,
 ) -> Result<Outcome, Failed> {
+    compact_with(
+        dir,
+        chrono::Duration::days(keep_days),
+        keep_recent,
+        if_over,
+        dry_run,
+        None,
+        "manual",
+    )
+}
+
+fn protected_cards(events: &[Event], protect: &Protection) -> BTreeSet<u64> {
+    events
+        .iter()
+        .filter(|e| {
+            e.linked_card().is_some_and(|n| protect.cards.contains(&n))
+                || e.key.as_ref().is_some_and(|key| protect.keys.contains(key))
+        })
+        .filter_map(Event::linked_card)
+        .collect()
+}
+
+fn compact_with(
+    dir: &Path,
+    window: chrono::Duration,
+    keep_recent: usize,
+    if_over: Option<u64>,
+    dry_run: bool,
+    manifest: Option<&Path>,
+    trigger: &str,
+) -> Result<Outcome, Failed> {
+    let result = compact_inner(dir, window, keep_recent, if_over, dry_run, manifest);
+    if !dry_run && dir.is_dir() {
+        if let Err(e) = super::health::record(dir, trigger, &result) {
+            eprintln!("log compact: 无法保存本机统计: {}", e.1);
+        }
+    }
+    result
+}
+
+fn compact_inner(
+    dir: &Path,
+    window: chrono::Duration,
+    keep_recent: usize,
+    if_over: Option<u64>,
+    dry_run: bool,
+    manifest: Option<&Path>,
+) -> Result<Outcome, Failed> {
     let log = Log::at(dir);
     let io = |e: super::log::LogError| Failed::Log(e.to_string());
-    let (base, segments) = log.bytes().map_err(io)?;
+    let (base, segments, upto) = log.bytes_and_upto().map_err(io)?;
+    let bytes = base.saturating_add(segments);
     let mut outcome = Outcome {
         compacted: false,
         dry_run,
@@ -388,36 +533,54 @@ pub fn compact(
         events_before: 0,
         events_after: 0,
         cards_archived: Vec::new(),
-        bytes_before: base + segments,
-        bytes_after: base + segments,
-        upto: 0,
+        cards_protected: Vec::new(),
+        retained_by: Retention::default(),
+        bytes_before: bytes,
+        bytes_after: bytes,
+        upto,
     };
     if let Some(least) = if_over {
-        if base + segments < least || base + segments < base.saturating_mul(2) {
+        if bytes < least || bytes < base.saturating_mul(2) {
             outcome.skipped = Some("在用的日志还不够大".to_string());
             return Ok(outcome);
         }
     }
-    let now = Utc::now();
     let mut seen = (0usize, 0usize, Vec::new());
-    let mut decide = |events: &[Event]| -> Result<Rebase, String> {
-        let plan = plan(events, now, keep_days, keep_recent);
+    let mut decide = |events: &[Event]| -> Result<(Rebase, Protection), String> {
+        let now = Utc::now();
+        let protect = Protection::for_retention(manifest)?;
+        let (plan, retained_by) = protected_plan(events, now, window, keep_recent, &protect);
+        outcome.retained_by = retained_by;
+        outcome.cards_protected = protected_cards(events, &protect).into_iter().collect();
         same_reading(events, &plan, now)?;
+        protect.recheck(manifest)?;
         seen = (
             events.len(),
             plan.keep.len(),
             plan.gone.iter().map(|g| g.card).collect(),
         );
-        Ok(Rebase {
-            keep: plan.keep,
-            gone: plan.gone,
-        })
+        Ok((
+            Rebase {
+                keep: plan.keep,
+                gone: plan.gone,
+            },
+            protect,
+        ))
     };
     if dry_run {
-        let events = log.read().map_err(io)?;
+        let (events, floor, head) = log.snapshot().map_err(io)?;
+        // Validate archived boundaries just like the writer, but do not
+        // take a lock, trim a torn tail or stage any temporary files.
+        if floor.upto > 0 {
+            log.page(head, 1, |_| false).map_err(io)?;
+        }
+        outcome.upto = floor.upto;
         decide(&events).map_err(Failed::Differs)?;
     } else {
-        match log.rebase(|events, _| decide(events)) {
+        match log.rebase_checked(|events, _| {
+            let (plan, protect) = decide(events)?;
+            Ok((plan, move || protect.recheck(manifest)))
+        }) {
             Ok(Some(floor)) => {
                 outcome.compacted = true;
                 outcome.upto = floor.upto;
@@ -435,8 +598,11 @@ pub fn compact(
     if outcome.events_before == outcome.events_after {
         outcome.skipped = Some("没有可以归档的".to_string());
     }
-    let (base, segments) = log.bytes().map_err(io)?;
-    outcome.bytes_after = base + segments;
+    let (base, segments, upto) = log.bytes_and_upto().map_err(io)?;
+    outcome.bytes_after = base.saturating_add(segments);
+    if !dry_run && !outcome.compacted {
+        outcome.upto = upto;
+    }
     Ok(outcome)
 }
 
@@ -447,7 +613,7 @@ pub fn auto_threshold() -> Option<u64> {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(32);
-    (mib > 0).then_some(mib * 1024 * 1024)
+    (mib > 0).then_some(mib.saturating_mul(1024 * 1024))
 }
 
 /// What the watcher's compaction keeps: cards quiet for fewer than
@@ -456,7 +622,9 @@ pub fn auto_threshold() -> Option<u64> {
 pub fn auto_keep() -> (i64, usize) {
     let read = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse().ok());
     (
-        read("OLP_LOG_COMPACT_KEEP_DAYS").unwrap_or(14),
+        read("OLP_LOG_COMPACT_KEEP_DAYS")
+            .filter(|n| (0..=36_500).contains(n))
+            .unwrap_or(14),
         std::env::var("OLP_LOG_COMPACT_KEEP")
             .ok()
             .and_then(|v| v.trim().parse().ok())
@@ -464,10 +632,107 @@ pub fn auto_keep() -> (i64, usize) {
     )
 }
 
+/// A time or event threshold is opt-in and independent of byte growth.
+/// An invalid setting must not silently shorten the retention period.
+pub(super) struct Automatic {
+    bytes: u64,
+    events: Option<u64>,
+    interval: Option<u64>,
+    window: chrono::Duration,
+    keep: usize,
+}
+
+impl Automatic {
+    pub(super) fn load() -> Result<Option<Self>, String> {
+        let get = |name: &str, max: u64| -> Result<Option<u64>, String> {
+            match std::env::var(name) {
+                Err(std::env::VarError::NotPresent) => Ok(None),
+                Ok(s) if s.trim().is_empty() => Ok(None),
+                Ok(s) => s
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|v| *v <= max)
+                    .map(Some)
+                    .ok_or_else(|| format!("{name} 必须是 0 到 {max} 的整数")),
+                Err(_) => Err(format!("{name} 必须是 UTF-8 文本")),
+            }
+        };
+        let mib = get("OLP_LOG_COMPACT_MIB", u64::MAX / (1024 * 1024))?.unwrap_or(32);
+        if mib == 0 {
+            return Ok(None);
+        }
+        let days = get("OLP_LOG_COMPACT_KEEP_DAYS", 36_500)?;
+        let hours = get("OLP_LOG_COMPACT_KEEP_HOURS", 36_500 * 24)?;
+        if days.is_some() && hours.is_some() {
+            return Err(
+                "OLP_LOG_COMPACT_KEEP_HOURS 和 OLP_LOG_COMPACT_KEEP_DAYS 只能指定一项".into(),
+            );
+        }
+        Ok(Some(Self {
+            bytes: mib * 1024 * 1024,
+            events: get("OLP_LOG_COMPACT_MAX_EVENTS", u64::MAX)?.filter(|&n| n > 0),
+            interval: get("OLP_LOG_COMPACT_INTERVAL_SECS", u64::MAX)?.filter(|&n| n > 0),
+            window: chrono::Duration::hours(hours.unwrap_or(days.unwrap_or(14) * 24) as i64),
+            keep: get("OLP_LOG_COMPACT_KEEP", usize::MAX as u64)?.unwrap_or(10) as usize,
+        }))
+    }
+
+    pub(super) fn check(
+        &self,
+        dir: &Path,
+        events: u64,
+        now: u64,
+        last: &AutoCheck,
+    ) -> Result<Option<Outcome>, Failed> {
+        let (base, segments) = Log::at(dir)
+            .bytes()
+            .map_err(|e| Failed::Log(e.to_string()))?;
+        let bytes = base.saturating_add(segments);
+        // Successful size/count checks back off until 25% growth. An
+        // explicit periodic check can reclaim records which have aged out.
+        let grew = |value: u64, previous: u64| {
+            previous == 0 || value >= previous.saturating_add(previous.div_ceil(4))
+        };
+        let by_size = bytes >= self.bytes
+            && bytes >= base.saturating_mul(2)
+            && grew(bytes, last.compacted_at);
+        let by_count = self
+            .events
+            .is_some_and(|n| events >= n && grew(events, last.compacted_events));
+        let by_time = self.interval.is_some_and(|seconds| {
+            last.checked_at == 0 || now.saturating_sub(last.checked_at) >= seconds
+        });
+        if !by_size && !by_count && !by_time {
+            return Ok(None);
+        }
+        let triggers = [
+            (by_size, "bytes"),
+            (by_count, "events"),
+            (by_time, "interval"),
+        ]
+        .into_iter()
+        .filter_map(|(yes, name)| yes.then_some(name))
+        .collect::<Vec<_>>()
+        .join("+");
+        compact_with(dir, self.window, self.keep, None, false, None, &triggers).map(Some)
+    }
+}
+
+/// Kept in the watcher's durable cursor. Only successful checks count.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct AutoCheck {
+    pub compacted_at: u64,
+    pub compacted_events: u64,
+    pub checked_at: u64,
+}
+
 /// `argv` is what follows `olp log compact`.
 pub fn run(argv: &[String]) -> i32 {
     let prog = "olp log compact";
-    let (mut keep_days, mut keep_recent, mut if_over) = (14i64, 10usize, None);
+    let (mut window, mut keep_recent, mut if_over) = (None, 10usize, None);
+    let mut manifest = None;
     let (mut dry_run, mut as_json, mut rest) = (false, false, Vec::new());
     let mut words = argv.iter();
     while let Some(word) = words.next() {
@@ -485,7 +750,16 @@ pub fn run(argv: &[String]) -> i32 {
                 as_json = true;
                 true
             }
-            "--keep-days" => number().map(|n| keep_days = n.min(36_500) as i64).is_some(),
+            "--keep-days" if window.is_none() => number()
+                .map(|n| window = Some(chrono::Duration::days(n.min(36_500) as i64)))
+                .is_some(),
+            "--keep-hours" if window.is_none() => number()
+                .map(|n| window = Some(chrono::Duration::hours(n.min(36_500 * 24) as i64)))
+                .is_some(),
+            "--protect-manifest" if manifest.is_none() => {
+                manifest = words.next().map(Path::new);
+                manifest.is_some()
+            }
             "--keep" => number().map(|n| keep_recent = n as usize).is_some(),
             "--if-over" => number()
                 .map(|n| if_over = Some(n.saturating_mul(1024 * 1024)))
@@ -509,7 +783,15 @@ pub fn run(argv: &[String]) -> i32 {
         eprintln!("{prog}: 日志目录不存在: {dir}");
         return 2;
     }
-    let outcome = match compact(Path::new(dir), keep_days, keep_recent, if_over, dry_run) {
+    let outcome = match compact_with(
+        Path::new(dir),
+        window.unwrap_or_else(|| chrono::Duration::days(14)),
+        keep_recent,
+        if_over,
+        dry_run,
+        manifest,
+        "manual",
+    ) {
         Ok(outcome) => outcome,
         Err(Failed::Log(why)) => {
             eprintln!("{prog}: {why}");
@@ -587,7 +869,10 @@ pub fn history(argv: &[String]) -> i32 {
             return 4;
         }
     };
-    for event in events.iter().filter(|e| card.is_none() || e.card == card) {
+    for event in events
+        .iter()
+        .filter(|e| card.is_none() || e.linked_card() == card)
+    {
         if as_json {
             println!("{}", json!(event));
             continue;
@@ -604,12 +889,191 @@ pub fn history(argv: &[String]) -> i32 {
             event.seq,
             event.ts,
             event.kind,
-            event.card.map(|c| format!(" #{c}")).unwrap_or_default(),
+            event
+                .linked_card()
+                .map(|c| format!(" #{c}"))
+                .unwrap_or_default(),
             event.actor,
             said.chars().take(120).collect::<String>(),
         );
     }
     0
+}
+
+/// Read-only operational counters without replaying archived segments.
+pub fn status(argv: &[String]) -> i32 {
+    const HELP: &str = "用法: octoloop log status <日志目录> [--json]";
+    let mut dir = None;
+    let mut json = false;
+    for word in argv {
+        match word.as_str() {
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return 0;
+            }
+            "--json" => json = true,
+            s if !s.starts_with('-') && dir.is_none() => dir = Some(Path::new(s)),
+            _ => {
+                eprintln!("{HELP}");
+                return 2;
+            }
+        }
+    }
+    let Some(dir) = dir.filter(|p| p.is_dir()) else {
+        eprintln!("{HELP}\n需要已存在的日志目录");
+        return 2;
+    };
+    match Log::at(dir).monitored(false) {
+        Ok((_, s)) => {
+            if json {
+                println!("{}", json!(s));
+            } else {
+                println!(
+                    "当前序号 {}，在用事件 {}，在用字节 {}（基线 {}，分段 {}）",
+                    s.head_seq, s.active_events, s.active_bytes, s.base_bytes, s.segment_bytes
+                );
+                println!(
+                    "已归档至 {}，归档卡 {}，上次压缩 {}，本机监听 {}",
+                    s.archive_upto,
+                    s.archived_cards,
+                    s.last_compaction_at.as_deref().unwrap_or("无"),
+                    s.local_watchers
+                        .map_or_else(|| "未知".to_string(), |n| n.to_string())
+                );
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("octoloop log status: {e}");
+            if matches!(e, super::log::LogError::Busy) {
+                75
+            } else {
+                4
+            }
+        }
+    }
+}
+
+/// Page the complete history without acquiring a writer lock. A reader
+/// checkpoints next_seq + next_cursor only after processing the entire page.
+pub fn query(argv: &[String], lookup: bool) -> i32 {
+    const HELP: &str = "用法: octoloop log tail <目录> [--after-seq N] [--cursor 摘要] [--limit 100] [--json]\n      octoloop log lookup <目录> [--key K | --card N] [--generation N] [--after-seq N] [--limit 100] [--json]";
+    let mut generation = None;
+    let (mut dir, mut after, mut cursor, mut key, mut card, mut limit, mut json_output) =
+        (None, 0u64, None, None, None, 100usize, false);
+    let mut args = argv.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let ok = match arg {
+            "--help" | "-h" => {
+                println!("{HELP}");
+                return 0;
+            }
+            "--json" => {
+                json_output = true;
+                true
+            }
+            "--after-seq" => args
+                .next()
+                .and_then(|s| s.parse().ok())
+                .map(|n| after = n)
+                .is_some(),
+            "--cursor" => {
+                cursor = args.next();
+                cursor.is_some_and(|c| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+            }
+            "--limit" => args
+                .next()
+                .and_then(|s| s.parse().ok())
+                .filter(|n| (1..=10_000).contains(n))
+                .map(|n| limit = n)
+                .is_some(),
+            "--generation" if lookup && generation.is_none() => {
+                generation = args
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|n| *n > 0);
+                generation.is_some()
+            }
+            "--key" if lookup && key.is_none() => {
+                key = args.next();
+                key.is_some_and(|s| !s.is_empty())
+            }
+            "--card" if lookup && card.is_none() => {
+                card = args.next().and_then(|s| s.parse::<u64>().ok());
+                card.is_some()
+            }
+            path if !path.starts_with('-') && dir.is_none() => {
+                dir = Some(path);
+                true
+            }
+            _ => false,
+        };
+        if !ok {
+            eprintln!("{HELP}");
+            return 2;
+        }
+    }
+    let Some(dir) = dir.filter(|p| Path::new(p).is_dir()) else {
+        eprintln!("{HELP}");
+        return 2;
+    };
+    if (lookup && generation.is_none() && key.is_none() && card.is_none())
+        || (key.is_some() && card.is_some())
+        || (cursor.is_some() && after == 0)
+    {
+        eprintln!("{HELP}");
+        return 2;
+    }
+    let log = Log::at(dir);
+    let page = log.query_page(
+        after,
+        limit,
+        |_| true,
+        lookup.then_some(super::log::Lookup {
+            key,
+            card,
+            generation,
+        }),
+    );
+    if matches!(page, Err(super::log::LogError::Busy)) {
+        if json_output {
+            println!(
+                "{}",
+                json!({"error":"日志正在变更，请从原游标重试","after_seq":after,"retryable":true,"gap":false})
+            );
+        }
+        eprintln!("olp log: 日志正在变更，请从原游标重试");
+        return 75;
+    }
+    let result = page.map_err(|e| e.to_string()).and_then(|p| {
+        if cursor.is_some() && p.anchor.as_deref() != cursor {
+            Err(format!("序号 {after} 的游标摘要不符，日志可能已替换"))
+        } else {
+            Ok(p)
+        }
+    });
+    match result {
+        Ok(page) => {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string(&page).expect("serialize history page")
+                );
+            } else {
+                for event in page.events {
+                    println!("{}", json!(event));
+                }
+            }
+            0
+        }
+        Err(why) => {
+            if json_output {
+                println!("{}", json!({"error":why, "after_seq":after, "gap":true}));
+            }
+            eprintln!("olp log: {why}，不要推进游标");
+            4
+        }
+    }
 }
 
 #[cfg(test)]

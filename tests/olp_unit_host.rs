@@ -31,11 +31,19 @@ case "$1 $2" in
   "pane list")
     echo '{"result":{"panes":[{"pane_id":"w7:p1","workspace_id":"w7"}]}}' ;;
   "pane process-info")
+    if [ -e "$here/incomplete" ]; then cat "$here/incomplete"; exit 0; fi
     procs='{"name":"zsh","pid":1}'
     for name in $(cat "$here/busy" 2>/dev/null); do procs="$procs,{\"name\":\"$name\",\"pid\":2}"; done
     echo "{\"result\":{\"process_info\":{\"foreground_processes\":[$procs]}}}" ;;
   "pane run")
     echo "$3 | $4" >> "$here/run.log"
+    if [ -e "$here/hold_reply" ]; then
+      cat "$OLP_UNIT_HOST_STATE"/*.json > "$here/on_run"
+      : > "$here/entered"
+      while [ -e "$here/hold_reply" ]; do sleep 0.05; done
+      echo '{"error":{"message":"lost receipt"}}'
+      exit 1
+    fi
     [ -e "$here/dies" ] || echo claude > "$here/busy"
     echo '{"result":{}}' ;;
   "pane get")
@@ -137,7 +145,7 @@ fn a_host_whose_program_is_gone_is_started_again_and_told_to_take_over() {
     let prompts = unit.lines("prompts.log");
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     assert!(
-        prompts[0].contains("octoscode olp remote inbox w3:p2"),
+        prompts[0].contains("octoloop remote inbox w3:p2"),
         "{prompts:?}"
     );
 
@@ -196,7 +204,7 @@ fn a_host_herdr_cannot_follow_gets_the_prompt_typed_in() {
     let typed = unit.lines("typed.log");
     assert_eq!(typed.len(), 1, "{typed:?}");
     assert!(
-        typed[0].contains("octoscode olp remote inbox w3:p2"),
+        typed[0].contains("octoloop remote inbox w3:p2"),
         "{typed:?}"
     );
     assert_eq!(unit.lines("keys.log"), ["w3:p2 | Enter"]);
@@ -259,6 +267,67 @@ fn restarts_pause_when_the_host_keeps_dying() {
     assert_eq!(unit.lines("run.log").len(), 3);
 }
 
+#[test]
+fn host_serializes_checks_and_charges_a_lost_launch_reply() {
+    let unit = Unit::new();
+    let args = ["--pane", "w3:p2", "--max-restarts", "1", "--", "claude"];
+    std::fs::write(unit.p("hold_reply"), "").unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| unit.host(&args));
+        let start = std::time::Instant::now();
+        while !unit.p("entered").exists() && start.elapsed().as_secs() < 8 && !first.is_finished() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut reset = vec!["--reset"];
+        reset.extend(args);
+        let competing = unit.host(&reset);
+        std::fs::remove_file(unit.p("hold_reply")).unwrap();
+        let out = first.join().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+        assert!(said(&out).contains("lost receipt"), "{}", said(&out));
+        assert_eq!(competing.status.code(), Some(75), "{}", said(&competing));
+    });
+    let seen: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(unit.p("on_run")).unwrap()).unwrap();
+    assert_eq!(seen["restarts"].as_array().unwrap().len(), 1);
+    assert_eq!(seen["last_pane"], "w3:p2");
+    assert_eq!(unit.host(&args).status.code(), Some(4));
+    assert_eq!(unit.lines("run.log").len(), 1);
+    assert!(unit.lines("prompts.log").is_empty());
+}
+
+#[test]
+fn host_never_treats_incomplete_process_info_or_new_busy_panes_as_idle() {
+    let unit = Unit::new();
+    let args = ["--pane", "w3:p2", "--ready", "0", "--", "claude"];
+    for response in [
+        "invalid",
+        r#"{"result":{}}"#,
+        r#"{"result":{"process_info":{"foreground_processes":[{"pid":2}]}}}"#,
+    ] {
+        std::fs::write(unit.p("incomplete"), response).unwrap();
+        let out = unit.host(&args);
+        assert_eq!(out.status.code(), Some(1), "{}", said(&out));
+        assert!(said(&out).contains("前台进程"), "{}", said(&out));
+    }
+    std::fs::remove_file(unit.p("incomplete")).unwrap();
+    std::fs::write(unit.p("busy"), "kimi\n").unwrap();
+    let out = unit.host(&["--label", "unit-host", "--", "claude"]);
+    assert_eq!(out.status.code(), Some(0), "{}", said(&out));
+    assert!(said(&out).contains("kimi"), "{}", said(&out));
+    let out = unit.host(&[
+        "--pane",
+        "w3:p2",
+        "--ready",
+        "18446744073709551615",
+        "--",
+        "claude",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+    assert!(unit.lines("run.log").is_empty());
+    assert!(unit.lines("prompts.log").is_empty());
+}
+
 /// Scenario: 参数不全时退出码 2,不碰 herdr
 #[test]
 fn a_host_without_a_pane_or_a_command_is_a_usage_error() {
@@ -277,4 +346,35 @@ fn a_host_without_a_pane_or_a_command_is_a_usage_error() {
     let out = unit.host(&["--pane", "w3:p2", "--no-prompt", "--", "claude", "-h"]);
     assert_eq!(out.status.code(), Some(0), "{}", said(&out));
     assert_eq!(unit.lines("run.log"), ["w3:p2 | claude -h"]);
+}
+
+#[test]
+fn a_disabled_host_is_neither_restarted_nor_sent_a_takeover_prompt() {
+    let u = Unit::new();
+    let run = |program: &str| {
+        Command::new(env!("CARGO_BIN_EXE_octoloop"))
+            .args([
+                "unit", "host", "--pane", "w3:p2", "--ready", "0", "--", program,
+            ])
+            .env("HOME", u.dir.path())
+            .env("OLP_HERDR", u.p("herdr"))
+            .env("OLP_UNIT_HOST_STATE", u.p("state"))
+            .env("OLP_UNIT_HOST_ENTER_MS", "1")
+            .env("OLP_DENY_AGENTS", "agy,claude")
+            .output()
+            .unwrap()
+    };
+    for program in ["/opt/bin/antigravity-cli", "agy"] {
+        let out = run(program);
+        assert_eq!(out.status.code(), Some(2), "{}", said(&out));
+        assert!(said(&out).contains("OLP_DENY_AGENTS"));
+    }
+    assert!(u.lines("run.log").is_empty());
+    // The fake host command runs an excluded agent in the actual pane.
+    std::fs::write(u.p("seen"), "").unwrap();
+    let out = run("host-wrapper");
+    assert!(said(&out).contains("OLP_DENY_AGENTS"), "{}", said(&out));
+    assert!(u.lines("prompts.log").is_empty());
+    assert!(u.lines("typed.log").is_empty());
+    assert!(u.lines("keys.log").is_empty());
 }

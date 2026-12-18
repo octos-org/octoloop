@@ -60,15 +60,12 @@ fn native_init_lays_the_scaffold_once() {
         &["init", "proj"],
         &[("OLP_INIT_LANG", "zh")],
     );
-    assert!(
-        matches!(out.status.code(), Some(0) | Some(2)),
-        "0, or 2 when octoscode is not on PATH: {}{}",
-        stdout(&out),
-        stderr(&out)
-    );
+    assert!(out.status.success(), "{}{}", stdout(&out), stderr(&out));
+    assert!(!stdout(&out).contains("npm install"));
+    assert!(stdout(&out).contains("octoloop board inbox"));
     let read = |rel: &str| std::fs::read_to_string(project.join(rel)).unwrap();
     assert!(read(".octos/loop.md").contains("维护循环"));
-    assert!(read(".octos/OUTER_LOOP_REVIEW.md").ends_with("\nACK:\n"));
+    assert!(read(".octos/OUTER_LOOP_REVIEW.md").contains("\nACK(done): octoloop init"));
     assert_eq!(
         read("AGENTS.md"),
         std::fs::read_to_string(repo_root().join("docs/OCTOLOOP_AGENTS.zh-CN.md")).unwrap()
@@ -115,14 +112,16 @@ fn native_init_lays_the_scaffold_once() {
     assert_eq!(out.status.code(), Some(2));
 }
 
-/// Scenario: Rust 版 skill install 的薄卡与脚本生成的一字不差
+/// Scenario: 安装卡只依赖 Rust 二进制和规程目录
 #[test]
-fn native_skill_card_is_the_scripts_card() {
+fn native_skill_card_uses_the_bundled_protocol() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let native = olp(&home, dir.path(), &["skill", "install", "--print"], &[]);
     assert!(native.status.success(), "{}", stderr(&native));
+    assert!(!stdout(&native).contains("scripts/olp-"));
+    assert!(stdout(&native).contains("octoloop skill install --home-only"));
     assert!(
         stdout(&native).contains("name: octoloop"),
         "{}",
@@ -160,4 +159,30 @@ fn native_skill_card_is_the_scripts_card() {
         "别人写的文件\n"
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), stdout(&native));
+}
+
+#[test]
+fn doctor_identifies_installed_script_remnants_without_running_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let skill = home.join(".claude/skills/octoloop/SKILL.md");
+    let helper = home.join(".octos/outer/watch-board.sh");
+    for p in [&skill, &helper] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            p,
+            "touch unexpectedly-ran\nexec scripts/olp-watch-board.sh\n",
+        )
+        .unwrap();
+    }
+    let out = olp(&home, dir.path(), &["doctor", "--json"], &[]);
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let legacy: Vec<_> = result["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"] == "legacy" && c["status"] == "warn")
+        .collect();
+    assert_eq!(legacy.len(), 2, "{result}");
+    assert!(!dir.path().join("unexpectedly-ran").exists());
 }

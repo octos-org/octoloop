@@ -24,12 +24,13 @@ use super::card::is_pane;
 use super::inbox::{Partition, items};
 use super::log::{AppendError, Draft, Event, Floor, Log};
 use super::policy;
+use super::protect::{Binding, Protection};
 use super::unit;
 
 const USAGE: &str = "用法: octoscode olp card dispatch <单元号|auto> --log <日志目录> --title <标题> [选项]  (正文从 stdin)
       octoscode olp card dispatch --replay <样本文件> [--policy 命令 | --policy-crate 目录] [--json]
 
-  --impl AGENT        单元里由哪种内环实现
+  --resource ID --generation N  绑定已确认释放的资源及其代次\n  --protect-manifest FILE  在项目清单基础上增加资源限制\n  --impl AGENT        单元里由哪种内环实现
   --review A[,B…]     单元里由哪些内环对抗复验
   --avoid 文本        这张卡不许碰的东西(文件、目录、接口);可重复
   --verify-of M       这是 #M 的回测卡:不能派给做 #M 的那台单元
@@ -293,7 +294,10 @@ fn gather_facts(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false))
             && !same_author
-            && !cluster_role_conflict;
+            && !cluster_role_conflict
+            && args
+                .resource_check(name, args.key.as_deref().unwrap_or_default(), None)
+                .is_ok();
         let kinds: Vec<String> = record
             .get("agents")
             .and_then(|v| v.as_array())
@@ -312,8 +316,18 @@ fn gather_facts(
             .to_string();
         let reviewers: Vec<String> = unit::reviewers_of(&record)
             .into_iter()
-            .filter(|(_, installed, logged_in)| *installed && *logged_in != Some(false))
-            .map(|(kind, _, _)| kind)
+            .filter(|(kind, installed, logged_in)| {
+                let agent = unit::canonical_agent(kind);
+                !unit::is_disallowed_inner_agent(kind)
+                    && reviewer_issue(
+                        agent,
+                        *installed,
+                        *logged_in,
+                        kinds.iter().any(|k| unit::canonical_agent(k) == agent),
+                    )
+                    .is_none()
+            })
+            .map(|(kind, _, _)| unit::canonical_agent(&kind).to_owned())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
@@ -382,6 +396,9 @@ fn no_eligible_summary(facts: &Facts, reason: Option<&str>) -> String {
 
 #[derive(Default)]
 struct Args {
+    resource: Option<Binding>,
+    manifest: Option<PathBuf>,
+    protection: Protection,
     unit: String,
     log: String,
     title: String,
@@ -425,6 +442,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             .map(PathBuf::from),
         ..Args::default()
     };
+    let (mut resource, mut generation) = (None, None);
     let mut rest = Vec::new();
     let mut words = argv.iter();
     while let Some(word) = words.next() {
@@ -477,6 +495,11 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
                         .ok_or("--parent 要一个上级卡号")?,
                 );
             }
+            "--resource" if resource.is_none() => resource = Some(value()?),
+            "--generation" if generation.is_none() => generation = Some(value()?),
+            "--protect-manifest" if args.manifest.is_none() => {
+                args.manifest = Some(PathBuf::from(value()?))
+            }
             "--stale-after" => {
                 args.stale_after = value()?
                     .parse::<u64>()
@@ -501,6 +524,13 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             other if other.starts_with("--") => return Err(format!("不认识的参数: {other}")),
             other => rest.push(other.to_string()),
         }
+    }
+    match (resource, generation) {
+        (None, None) => {}
+        (Some(id), Some(n)) => {
+            args.resource = Some(Binding::parse(&format!("{id}@{n}")).ok_or("资源名或代次无效")?);
+        }
+        _ => return Err("--resource 与 --generation 必须一起给出".into()),
     }
     if args.replay.is_some() {
         if !rest.is_empty() || !args.log.is_empty() || args.board.is_some() {
@@ -528,17 +558,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
     if !single(&args.title) {
         return Err("--title 必须是非空的单行".to_string());
     }
-    if args
-        .implementer
-        .as_deref()
-        .is_some_and(unit::is_disallowed_inner_agent)
-        || args
-            .review
-            .iter()
-            .any(|r| unit::is_disallowed_inner_agent(r))
-    {
-        return Err("禁止将 agy 作为内环或复验方使用(违反 Antigravity 消费级服务条款)".to_string());
-    }
+    unit::check_roles(args.implementer.as_deref(), &args.review)?;
     for name in std::iter::once(&args.unit)
         .chain(&args.implementer)
         .chain(&args.review)
@@ -549,7 +569,11 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
             ));
         }
     }
-    let mut unique = args.review.clone();
+    let mut unique: Vec<_> = args
+        .review
+        .iter()
+        .map(|name| super::unit::canonical_agent(name))
+        .collect();
     unique.sort();
     unique.dedup();
     if unique.len() != args.review.len() {
@@ -569,12 +593,7 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
         ));
     }
     if let Some(key) = &args.key {
-        let ok = !key.is_empty()
-            && key.len() <= 200
-            && key
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || "._:/@+=-".contains(c));
-        if !ok {
+        if !super::append::valid_key(key) {
             return Err("--key 只允许 [A-Za-z0-9._:/@+=-],最长 200".to_string());
         }
     }
@@ -598,6 +617,23 @@ fn parse(argv: &[String]) -> Result<Option<Args>, String> {
     Ok(Some(args))
 }
 
+/// Keep auto-selection facts and explicit dispatch checks in agreement.
+/// A living pane may use an executable outside the keepalive job's PATH.
+fn reviewer_issue(
+    kind: &str,
+    installed: bool,
+    login: Option<bool>,
+    in_pane: bool,
+) -> Option<&'static str> {
+    match (installed, login) {
+        (false, None) if kind == "agy" && in_pane => None,
+        (false, _) => Some("未安装"),
+        (true, Some(false)) => Some("未登录"),
+        (true, None) if kind == "agy" && !in_pane => Some("登录状态未知"),
+        _ => None,
+    }
+}
+
 /// Why this unit cannot run a reviewer the card names, from its last
 /// heartbeat: the reviewer CLIs it reported, and the inner loops herdr had.
 fn missing_reviewers(beat: &serde_json::Value, review: &[String]) -> Vec<String> {
@@ -614,12 +650,15 @@ fn missing_reviewers(beat: &serde_json::Value, review: &[String]) -> Vec<String>
     review
         .iter()
         .filter_map(|name| {
-            match reported.iter().find(|(kind, _, _)| kind == name) {
-                Some((_, false, _)) => Some(format!("{name} 未安装")),
-                Some((_, true, Some(false))) => Some(format!("{name} 未登录")),
-                Some(_) => None,
-                // Not a CLI the heartbeat probes: fine when one is running.
-                None if running.contains(&name.as_str()) => None,
+            let kind = unit::canonical_agent(name);
+            let in_pane = running.iter().any(|k| unit::canonical_agent(k) == kind);
+            match reported
+                .iter()
+                .find(|(id, _, _)| unit::canonical_agent(id) == kind)
+            {
+                Some((_, installed, login)) => reviewer_issue(kind, *installed, *login, in_pane)
+                    .map(|why| format!("{name} {why}")),
+                None if in_pane => None,
                 None => Some(format!("{name} 不在心跳里")),
             }
         })
@@ -632,12 +671,12 @@ fn wake(args: &Args, pane: &str, number: u64) -> Result<(), String> {
     // The unit reads a mirror that was last synced before this card was
     // written, so the wake names the sync as the first step, as a command
     // that runs from any directory.
-    let sync = "octoscode olp remote mirror(不可用时:python3 \"$(cat ~/.octos/outer/octoscode-home)/scripts/olp-board-remote.py\" mirror)";
+    let sync = "octoloop remote mirror";
     let message = if args.implementer.is_some() || !args.review.is_empty() {
         // The pane woken for a card with roles is the unit host, who
         // organises the work rather than doing it.
         format!(
-            "黑板新条目 #{number} 派给本单元,指定实现方 {}、复验方 {}。你是单元主持,不要自己实现:按 $(cat ~/.octos/outer/octoscode-home)/skills/octoloop/AGENTS.md 的「模式 unit」组织实现与对抗复验,全部复验通过才推送并向 hub 回执。第一步同步镜像:{sync}",
+            "黑板新条目 #{number} 派给本单元,指定实现方 {}、复验方 {}。你是单元主持,不要自己实现:按 OctoLoop 上岗卡（项目 AGENTS.md 或已安装的 OctoLoop 规程）的「模式 unit」组织实现与对抗复验,全部复验通过才推送并向 hub 回执。第一步同步镜像:{sync}",
             args.implementer.as_deref().unwrap_or("(由你定)"),
             if args.review.is_empty() {
                 "(由你定)".to_string()
@@ -655,8 +694,15 @@ fn wake(args: &Args, pane: &str, number: u64) -> Result<(), String> {
     let mut cmd = std::process::Command::new(herdr);
     // A unit registered with this machine's hostname has its panes in the
     // local herdr, not on a saved herdr machine.
-    if unit::is_local(&args.unit) != Some(true) {
-        cmd.args(["--machine", &args.unit]);
+    let machine = (unit::is_local(&args.unit) != Some(true)).then_some(args.unit.as_str());
+    if let Some(kind) = unit::denied_pane(machine, pane) {
+        return Err(format!(
+            "拒绝向窗格 {pane} ({kind}) 投递 — {}",
+            unit::DENIED_AGENT
+        ));
+    }
+    if let Some(host) = machine {
+        cmd.args(["--machine", host]);
     }
     cmd.args(["agent", "prompt", pane, &message]);
     let limit = super::proc::cmd_limit(std::time::Duration::from_secs(15));
@@ -673,6 +719,128 @@ fn wake(args: &Args, pane: &str, number: u64) -> Result<(), String> {
         Err(super::proc::RunError::Timeout) => Err("herdr 超时".to_string()),
         Err(super::proc::RunError::Spawn(e)) => Err(e.to_string()),
     }
+}
+
+fn board_entry(args: &Args, normalized: &str, date: &str, signature: &str) -> String {
+    let target = &args.unit;
+    let mut entry = format!(
+        "### {{N}}. {}({date},{})\nunit: {target}\n",
+        args.title, signature
+    );
+    if let Some(original) = args.verify_of {
+        entry.push_str(&format!("verify-of: #{original}\n"));
+    }
+    if let Some(implementer) = &args.implementer {
+        entry.push_str(&format!("impl: {implementer}\n"));
+    }
+    if !args.review.is_empty() {
+        entry.push_str(&format!("review: {}\n", args.review.join(", ")));
+    }
+    if let Some(resource) = &args.resource {
+        entry.push_str(&resource.marker());
+        entry.push('\n');
+    }
+    for avoid in &args.avoid {
+        entry.push_str(&format!("avoid: {avoid}\n"));
+    }
+    entry.push('\n');
+    super::board::push_body(&mut entry, normalized);
+    entry
+}
+
+/// Markdown keeps the original date, signature and all later responses.
+/// Reconstruct just the original request, even when retrying on another day
+/// or comparing the Markdown stored in an imported event.
+fn same_board_request(
+    args: &Args,
+    normalized: &str,
+    key: &str,
+    number: u64,
+    title: &str,
+    body: &str,
+    archived: bool,
+) -> bool {
+    let n = number.to_string();
+    let original = format!("{}(", args.title.replace("{N}", &n));
+    let Some((date, signature)) = title
+        .strip_prefix(&original)
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.split_once(','))
+    else {
+        return false;
+    };
+    if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+        return false;
+    }
+    let template = board_entry(args, normalized, date, signature);
+    let mark = format!("<!-- olp-key: {key} n={number} -->");
+    let expanded = template.replace("{N}", &n);
+    let Some((_, expected)) = expanded.split_once('\n') else {
+        return false;
+    };
+    let mut previous = "";
+    let mut fence = super::board::Fence::default();
+    for (index, line) in body.lines().enumerate() {
+        if fence.visible(line) && line == mark {
+            let bound = super::archive::dispatch_mark(previous).is_some();
+            let matches_body = body
+                .lines()
+                .take(index - usize::from(bound))
+                .eq(expected.lines());
+            // Archive stubs deliberately retain only the binding and the
+            // key. Never treat a modified live body as an unchanged retry.
+            if !(matches_body || (bound && archived && args.pane.is_none())) {
+                return false;
+            }
+            if bound {
+                let hash = Sha256::digest(template.as_bytes());
+                let Some(pane) = previous
+                    .strip_prefix(&format!(
+                        "<!-- olp-dispatch: n={number} sha256={hash:x} pane="
+                    ))
+                    .and_then(|s| s.strip_suffix(" -->"))
+                else {
+                    return false;
+                };
+                return args
+                    .pane
+                    .as_deref()
+                    .is_none_or(|requested| requested == pane);
+            }
+            // Older cards without a pane have no dispatch marker.
+            return args.pane.is_none() && matches_body;
+        }
+        previous = line;
+    }
+    false
+}
+
+fn same_log_request(first: &Event, args: &Args, key: &str, data: &serde_json::Value) -> bool {
+    if first.actor == super::render::IMPORT_ACTOR {
+        return args.parent.is_none()
+            && same_board_request(
+                args,
+                data["body"].as_str().unwrap_or(""),
+                key,
+                first.card.unwrap_or(0),
+                first.data["title"].as_str().unwrap_or(""),
+                first.data["body"].as_str().unwrap_or(""),
+                false,
+            );
+    }
+    [
+        "title",
+        "body",
+        "impl",
+        "review",
+        "avoid",
+        "verify_of",
+        "parent",
+        "resource",
+    ]
+    .iter()
+    .all(|&field| first.data[field] == data[field])
+        && (args.pane.is_none() || first.data["pane"] == data["pane"])
 }
 
 /// Dispatch on a Markdown board: the same checks, the card appended under
@@ -699,24 +867,89 @@ fn on_board(args: &Args, raw_body: &str) -> i32 {
         },
         None => chrono::Local::now().date_naive(),
     };
-    let key = args.key.clone().unwrap_or_else(|| {
-        let roles = if args.implementer.is_some() || !args.review.is_empty() {
-            format!(
-                "\nimpl={}\nreview={}",
-                args.implementer.as_deref().unwrap_or(""),
-                args.review.join(",")
-            )
-        } else {
-            String::new()
-        };
-        let said = format!("{target}\n{}\n{raw_body}{roles}", args.title);
-        let digest = Sha256::digest(said.as_bytes());
-        let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
-        format!("dispatch:{target}:{hex}")
-    });
-    let existing = super::append::number_for_key(board, &key);
+    // Use the same canonical input on both sides of a board import.
+    let normalized = format!("{}\n", raw_body.trim_end_matches(['\n', '\r']));
+    let mut key = args
+        .key
+        .clone()
+        .unwrap_or_else(|| default_dispatch_key(target, args, &normalized));
+    let tx = match super::append::BoardWrite::begin(board) {
+        Ok(tx) => tx,
+        Err((_, why)) => return fail(4, why),
+    };
+    // Pre-migration boards hashed raw stdin and omitted avoid. A retry
+    // of an existing card must keep that key, even without a final newline.
+    if args.key.is_none()
+        && tx.number_for_key(&key).is_none()
+        && (raw_body != normalized || !args.avoid.is_empty())
+    {
+        let previous = dispatch_key(target, args, raw_body, &[]);
+        if tx.number_for_key(&previous).is_some() {
+            key = previous;
+        }
+    }
+    let existing = tx.number_for_key(&key);
+    let text = match std::str::from_utf8(&tx.bytes) {
+        Ok(text) => text,
+        Err(e) => return fail(2, format!("黑板不是 UTF-8: {e}")),
+    };
+    if let Err(why) = args.resource_check(target, &key, existing.or_else(|| tx.next_card())) {
+        return fail(1, why);
+    }
+    if let Some(resource) = args.resource.as_ref().filter(|_| existing.is_none()) {
+        if super::board::markdown_lines(super::board::lines(text))
+            .iter()
+            .filter_map(|(_, line)| line.strip_prefix("resource:").and_then(Binding::parse))
+            .any(|prior| prior.id == resource.id && prior.generation >= resource.generation)
+        {
+            return fail(1, "同一资源代次已有派单，拒绝重复分配".into());
+        }
+    }
+    let mut scan = super::board::scan(text);
     let number = match existing {
-        Some(number) => number,
+        Some(number) => {
+            if scan.events.get(&number).is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|e| e.kind == super::board::EventKind::Voided)
+            }) {
+                return fail(1, format!("#{number} 已作废，不能重新派发"));
+            }
+            let Some(entry) = scan
+                .entries
+                .get(&number)
+                .filter(|e| e.unit.as_ref() == Some(target))
+            else {
+                return fail(1, format!("键 {key} 不属于单元 {target}"));
+            };
+            let body = text
+                .splitn(entry.line + 1, '\n')
+                .nth(entry.line)
+                .unwrap_or("");
+            if !same_board_request(
+                args,
+                &normalized,
+                &key,
+                number,
+                &entry.title,
+                body,
+                entry.archive_line.is_some(),
+            ) {
+                return fail(
+                    1,
+                    format!("键 {key} 已绑定 #{number}，与本次派卡内容或窗格不符"),
+                );
+            }
+            if args.pane.is_some() {
+                let events = scan.events.get(&number).map_or(&[][..], Vec::as_slice);
+                let state = super::inbox::classify(number, entry, events, date, &mut scan.warnings);
+                if entry.archive_line.is_some() || state.partition != Partition::Working {
+                    return fail(1, format!("#{number} 已不在进行中，不能重新唤醒"));
+                }
+            }
+            drop(tx);
+            number
+        }
         None => {
             if !args.skip_health {
                 let why = match unit::health(target, args.stale_after) {
@@ -732,11 +965,6 @@ fn on_board(args: &Args, raw_body: &str) -> i32 {
                     return fail(1, format!("单元 {target} 现在不能接卡:{why}"));
                 }
             }
-            let text = match std::fs::read(board) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(e) => return fail(2, format!("读不了黑板: {e}")),
-            };
-            let mut scan = super::board::scan(&text);
             if let Some(original) = args.verify_of {
                 match scan.entries.get(&original) {
                     None => {
@@ -768,25 +996,23 @@ fn on_board(args: &Args, raw_body: &str) -> i32 {
                     );
                 }
             }
-            let mut entry = format!(
-                "### {{N}}. {}({date},{})\nunit: {target}\n",
-                args.title,
-                args.by.as_deref().unwrap_or("外环(hub)")
+            let mut entry = board_entry(
+                args,
+                &normalized,
+                &date.to_string(),
+                args.by.as_deref().unwrap_or("外环(hub)"),
             );
-            if let Some(original) = args.verify_of {
-                entry.push_str(&format!("verify-of: #{original}\n"));
+            // Hash the template before expanding {N}. Keep the binding on
+            // cards without a pane too, so it survives a later archive.
+            let hash = Sha256::digest(entry.as_bytes());
+            let pane = args.pane.as_deref().unwrap_or("-");
+            entry.push_str(&format!(
+                "<!-- olp-dispatch: n={{N}} sha256={hash:x} pane={pane} -->\n"
+            ));
+            if let Err(why) = args.protection.recheck(args.manifest.as_deref()) {
+                return fail(1, why);
             }
-            if let Some(implementer) = &args.implementer {
-                entry.push_str(&format!("impl: {implementer}\n"));
-            }
-            if !args.review.is_empty() {
-                entry.push_str(&format!("review: {}\n", args.review.join(", ")));
-            }
-            for avoid in &args.avoid {
-                entry.push_str(&format!("avoid: {avoid}\n"));
-            }
-            entry.push_str(&format!("\n{}\n", raw_body.trim_end_matches('\n')));
-            match super::append::append_entry(board, Some(&key), entry.into_bytes()) {
+            match tx.append(Some(&key), entry.into_bytes()) {
                 Ok(super::append::Written::Numbered(n))
                 | Ok(super::append::Written::Already(Some(n))) => n,
                 Ok(_) => return fail(4, "写板失败: 没有得到编号".to_string()),
@@ -796,7 +1022,16 @@ fn on_board(args: &Args, raw_body: &str) -> i32 {
         }
     };
     let created = existing.is_none();
-    let woken = args.pane.as_deref().map(|pane| wake(args, pane, number));
+    if args.pane.is_some() {
+        if let Err(code) = super::duty::gate(prog) {
+            return code;
+        }
+    }
+    let woken = args.pane.as_deref().map(|pane| {
+        args.protection.recheck(args.manifest.as_deref())?;
+        args.resource_check(target, &key, Some(number))?;
+        wake(args, pane, number)
+    });
     if args.json {
         println!(
             "{}",
@@ -831,6 +1066,10 @@ fn on_board(args: &Args, raw_body: &str) -> i32 {
 }
 
 fn default_dispatch_key(scope: &str, args: &Args, body: &str) -> String {
+    dispatch_key(scope, args, body, &args.avoid)
+}
+
+fn dispatch_key(scope: &str, args: &Args, body: &str, avoid: &[String]) -> String {
     // What is dispatched: the unit (or "auto"), the card, and who does what.
     // The same card with other reviewers is a different dispatch.
     let mut said = format!("{scope}\n{}\n{body}", args.title);
@@ -841,22 +1080,33 @@ fn default_dispatch_key(scope: &str, args: &Args, body: &str) -> String {
             args.review.join(",")
         ));
     }
-    for avoid in &args.avoid {
+    for avoid in avoid {
         said.push_str(&format!("\navoid={avoid}"));
     }
     // The same text under another upper card is another card.
     if let Some(parent) = args.parent {
         said.push_str(&format!("\nparent={parent}"));
     }
+    if let Some(b) = &args.resource {
+        said.push_str(&format!("\n{}", b.marker()));
+    }
     let digest = Sha256::digest(said.as_bytes());
     let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
     format!("dispatch:{scope}:{hex}")
 }
 
+impl Args {
+    fn resource_check(&self, target: &str, key: &str, number: Option<u64>) -> Result<(), String> {
+        let cards: Vec<_> = number.into_iter().chain(self.verify_of).collect();
+        self.protection
+            .dispatch(self.resource.as_ref(), target, key, &cards)
+    }
+}
+
 /// `argv` is what follows `olp card dispatch`.
 pub fn run(argv: &[String]) -> i32 {
     let prog = "olp card dispatch";
-    let args = match parse(argv) {
+    let mut args = match parse(argv) {
         Ok(Some(args)) => args,
         Ok(None) => {
             println!("{USAGE}");
@@ -870,6 +1120,13 @@ pub fn run(argv: &[String]) -> i32 {
     if let Some(file) = &args.replay {
         return replay(prog, file, args.policy.as_ref(), args.json);
     }
+    args.protection = match Protection::load(args.manifest.as_deref()) {
+        Ok(p) => p,
+        Err(why) => {
+            eprintln!("{prog}: {why}");
+            return 4;
+        }
+    };
     let mut body = String::new();
     if std::io::stdin().read_to_string(&mut body).is_err() || body.trim().is_empty() {
         eprintln!("{prog}: 正文为空(从 stdin 喂)");
@@ -893,15 +1150,8 @@ pub fn run(argv: &[String]) -> i32 {
             .key
             .clone()
             .unwrap_or_else(|| default_dispatch_key("auto", &args, &body));
-        let events = match log.read() {
-            Ok(events) => events,
-            Err(e) => {
-                eprintln!("{prog}: {e}");
-                return 4;
-            }
-        };
-        let floor = match log.floor() {
-            Ok(floor) => floor,
+        let (events, floor, _) = match log.snapshot() {
+            Ok(snapshot) => snapshot,
             Err(e) => {
                 eprintln!("{prog}: {e}");
                 return 4;
@@ -983,6 +1233,9 @@ pub fn run(argv: &[String]) -> i32 {
         "review": args.review,
         "pane": args.pane,
     });
+    if let Some(b) = &args.resource {
+        data["resource"] = json!(b);
+    }
     if !args.avoid.is_empty() {
         data["avoid"] = json!(args.avoid);
     }
@@ -994,31 +1247,28 @@ pub fn run(argv: &[String]) -> i32 {
     }
     let mut reused: Option<u64> = None;
     let result = log.append_with_floor(|events, floor| {
-        if let Some(first) = events.iter().find(|e| e.key.as_ref() == Some(&key)) {
-            // The same key is the same card, or it is a mistake.
-            if first.kind != "dispatched" || first.unit.as_ref() != Some(target) {
+        args.protection.recheck(args.manifest.as_deref())?;
+        args.resource_check(target,&key,None)?;
+        if let Some(first) = log.event_for_key(events, floor, &key).map_err(|e| e.to_string())? {
+            let Some(number) = first.card.filter(|_| {
+                first.kind == "dispatched" && first.unit.as_ref() == Some(target)
+            }) else {
+                return Err(format!("键 {key} 已用于其他卡或事件，与本次派卡不符"));
+            };
+            let voided = |e: &Event| e.kind == "voided" && e.card == Some(number);
+            if events.iter().any(voided)
+                || (floor.gone.contains_key(&number)
+                    && !log.page(first.seq, 1, voided).map_err(|e| e.to_string())?.events.is_empty())
+            {
                 return Err(format!(
-                    "键 {key} 已绑定 #{},与本次派卡不符",
-                    first.card.unwrap_or(0)
+                    "键 {key} 的 #{number} 已作废,不会重新生效;要重派请改标题或正文,或给一个新的 --key"
                 ));
             }
-            // A voided card does not come back: saying "already there"
-            // would leave the outer loop waiting on a card nobody will do.
-            let voided = events
-                .iter()
-                .any(|e| e.kind == "voided" && e.card == first.card);
-            if voided {
-                return Err(format!(
-                    "键 {key} 的 #{} 已作废,不会重新生效;要重派请改标题或正文,或给一个新的 --key",
-                    first.card.unwrap_or(0)
-                ));
+            if !same_log_request(&first, &args, &key, &data) {
+                return Err(format!("键 {key} 已绑定 #{number}，与本次派卡内容或窗格不符"));
             }
-            reused = first.card;
-            return Ok(Vec::new());
-        }
-        // A card that is only in the archive keeps its number and its key.
-        if let Some(archived) = floor.card_of_key(&key) {
-            reused = Some(archived);
+            args.resource_check(target,&key,Some(number))?;
+            reused = Some(number);
             return Ok(Vec::new());
         }
         if !args.skip_health {
@@ -1106,7 +1356,20 @@ pub fn run(argv: &[String]) -> i32 {
             .max()
             .unwrap_or(0)
             .max(floor.max_card)
-            + 1;
+            .checked_add(1)
+            .ok_or_else(|| "卡号已用尽".to_string())?;
+        args.resource_check(target,&key,Some(next))?;
+        if let Some(binding) = &args.resource {
+            let used = log.page(0, 1, |e| {
+                let prior = &e.data["resource"];
+                e.kind == "dispatched" && prior["id"] == binding.id
+                    && prior["generation"].as_u64().is_none_or(|n| n >= binding.generation)
+            }).map_err(|e| e.to_string())?;
+            if !used.events.is_empty() {
+                return Err("同一资源代次已有派单，拒绝重复分配或倒退".into());
+            }
+        }
+        args.protection.recheck(args.manifest.as_deref())?;
         Ok(vec![Draft {
             kind: "dispatched".to_string(),
             card: Some(next),
@@ -1165,6 +1428,26 @@ pub fn run(argv: &[String]) -> i32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unknown_agy_login_needs_a_live_pane_and_logout_wins() {
+        let mut beat = serde_json::json!({"reviewers":[{"kind":"agy","installed":true,"logged_in":null}], "agents":[]});
+        let review = vec!["antigravity-cli".to_string()];
+        assert_eq!(
+            missing_reviewers(&beat, &review),
+            ["antigravity-cli 登录状态未知"]
+        );
+        beat["agents"] = serde_json::json!([{"kind":"antigravity"}]);
+        assert!(missing_reviewers(&beat, &review).is_empty());
+        beat["reviewers"][0]["installed"] = serde_json::json!(false);
+        assert!(missing_reviewers(&beat, &review).is_empty());
+        beat["reviewers"][0]["installed"] = serde_json::json!(true);
+        beat["reviewers"][0]["logged_in"] = serde_json::json!(false);
+        assert_eq!(
+            missing_reviewers(&beat, &review),
+            ["antigravity-cli 未登录"]
+        );
+    }
+
     fn candidate(unit: &str, eligible: bool) -> Candidate {
         Candidate {
             unit: unit.to_string(),
@@ -1208,28 +1491,12 @@ mod tests {
             assert!(err.contains("--pane") || err.contains("--wake"), "{err}");
         }
 
-        for bad in ["agy", "AGY", "antigravity", "antigravity-cli"] {
-            let impl_argv = [
-                "m07", "--log", "/tmp/log", "--title", "t", "--impl", bad, "--review", "codex",
+        for agent in ["agy", "antigravity", "antigravity-cli"] {
+            let cli = [
+                "m07", "--log", "/tmp/log", "--title", "t", "--impl", agent, "--review", "codex",
             ]
             .map(str::to_string);
-            let err = parse(&impl_argv)
-                .err()
-                .expect("disallowed --impl must fail");
-            assert!(
-                err.contains("禁止将 agy 作为内环或复验方使用"),
-                "{bad}: {err}"
-            );
-
-            let rev_argv =
-                ["m07", "--log", "/tmp/log", "--title", "t", "--review", bad].map(str::to_string);
-            let err = parse(&rev_argv)
-                .err()
-                .expect("disallowed --review must fail");
-            assert!(
-                err.contains("禁止将 agy 作为内环或复验方使用"),
-                "{bad}: {err}"
-            );
+            assert!(parse(&cli).unwrap().is_some());
         }
     }
 

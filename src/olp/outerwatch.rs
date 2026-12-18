@@ -34,12 +34,12 @@ use sha2::{Digest, Sha256};
 
 use super::log::{Event, Log};
 
-const USAGE: &str = "用法: octoscode olp outer watch <日志目录> --pane <外环的窗格> | --label <外环工作区的标签> [--once] [--interval 30] [--quiet 600] [--idle-wait 5] [--session herdr 会话]
+const USAGE: &str = "用法: octoloop outer watch <日志目录> --pane <外环的窗格> | --label <外环工作区的标签> [--once] [--interval 30] [--quiet 600] [--idle-wait 5] [--session herdr 会话]
 
 外环值守:日志里有等外环处理的新事件(单元的回执、推送登记、提问、送达失败、未了结卡上的守护告警),或集群整体静默时,
 在外环的 agent 空闲时往它的窗格发一句固定短句。不带任何内容。
 --label:每轮按标签找外环的窗格(olp outer install 注册的值守任务这样用);没有这个工作区时这一轮不提醒。
-退出码:0;2 用法;4 日志读不了";
+退出码:0 成功，2 用法，4 日志或游标异常，75 已有进程在使用同一游标";
 
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -50,7 +50,10 @@ struct Cursor {
     stalls: BTreeMap<String, Pointed>,
     /// The log's size in use when it was last compacted, or was found to
     /// have nothing to archive.
-    compacted_at: u64,
+    #[serde(flatten)]
+    maintenance: super::compact::AutoCheck,
+    /// Same identity proof as a log tail reader. Legacy cursors have only seen.
+    anchor: Option<String>,
     /// The day (UTC) symptoms were last looked for.
     evolved_on: String,
 }
@@ -71,8 +74,9 @@ const STALL_REMINDERS: u32 = 3;
 
 /// The one sentence the outer loop's pane is woken with.
 pub fn sentence(log: &str) -> String {
+    let log = super::outer::quote(log);
     format!(
-        "有等外环处理的新事件,请执行:octoscode olp inbox {log};整体静默时另见 octoscode olp board stall {log}"
+        "有等外环处理的新事件，请执行 octoloop board inbox {log}。整体静默时另见 octoloop board stall {log}"
     )
 }
 
@@ -276,69 +280,65 @@ pub fn run(argv: &[String]) -> i32 {
                 .join(format!(".octos/outer/watch/outer-{name}.json"))
         });
     let session = session.as_deref();
-    let read_cursor = || -> Cursor {
-        std::fs::read_to_string(&state_path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+    let (_lock, state_path, mut cursor) = match super::watcher::claim::<Cursor>(&state_path) {
+        Ok(v) => v,
+        Err(e) => return super::watcher::report_error(e),
     };
-    let write_cursor = |cursor: &Cursor| {
-        let text = serde_json::to_string(cursor).unwrap_or_default();
-        if let Err(e) = super::proc::write_atomic(&state_path, text.as_bytes()) {
-            eprintln!("{prog}: 记不下读到哪条 {}: {e}", state_path.display());
+    let store = Log::at(log);
+    let lease = match super::watcher::Lease::start(
+        "outer",
+        &super::watcher::target(Path::new(log)),
+        session,
+        &super::watcher::target(&state_path),
+        once,
+    ) {
+        Ok(v) => v,
+        Err(e) => return super::watcher::report_error(e),
+    };
+    let maintenance = match super::compact::Automatic::load() {
+        Ok(policy) => policy,
+        Err(why) => {
+            eprintln!("{prog}: 自动压缩配置无效，已停用自动压缩: {why}");
+            None
         }
     };
     loop {
-        // Every command replays the log: keep what is over out of its way.
-        // Tried when the log in use has grown large, and not again until
-        // it has grown by a quarter more.
-        if let (Some(least), Ok((base, segments))) =
-            (super::compact::auto_threshold(), Log::at(log).bytes())
-        {
-            let size = base + segments;
-            let mut cursor = read_cursor();
-            if size >= least.max(cursor.compacted_at / 4 * 5) {
-                let (days, recent) = super::compact::auto_keep();
-                match super::compact::compact(Path::new(log), days, recent, Some(least), false) {
-                    Ok(done) => {
-                        if done.compacted {
-                            println!(
-                                "已压缩日志:归档 {} 张卡,在用 {} → {} 字节",
-                                done.cards_archived.len(),
-                                done.bytes_before,
-                                done.bytes_after
-                            );
-                        }
-                        cursor.compacted_at = done.bytes_after;
-                    }
-                    Err(super::compact::Failed::Log(why))
-                    | Err(super::compact::Failed::Differs(why)) => {
-                        eprintln!("{prog}: 日志没有压缩: {why}");
-                        cursor.compacted_at = size;
-                    }
-                }
-                write_cursor(&cursor);
-            }
-        }
-        // Once a day: where delivery got worse goes into the log, and
-        // with `OLP_TUNE_AUTO=1` one threshold may be tried or judged.
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-        let mut cursor = read_cursor();
-        if cursor.evolved_on != today {
-            cursor.evolved_on = today;
-            write_cursor(&cursor);
-            evolve(prog, log);
-        }
-        let events = match Log::at(log).read() {
-            Ok(events) => events,
+        let (mut events, _, mut head) = match store.snapshot() {
+            Ok(snapshot) => snapshot,
             Err(e) => {
                 eprintln!("{prog}: {e}");
                 return 4;
             }
         };
+        let anchor = match store.cursor(&events, cursor.seen) {
+            Ok(anchor) => anchor,
+            Err(e) => {
+                eprintln!("{prog}: 游标无法核对，保留原进度: {e}");
+                return 4;
+            }
+        };
+        if cursor.seen > head || (cursor.anchor.is_some() && cursor.anchor != anchor) {
+            eprintln!("{prog}: 游标与本日志不一致，保留原进度，请核对日志和状态文件");
+            return 4;
+        }
+        let mut changed = cursor.anchor != anchor;
+        cursor.anchor = anchor;
+        // Once a day: where delivery got worse goes into the log, and
+        // with `OLP_TUNE_AUTO=1` one threshold may be tried or judged.
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        if cursor.evolved_on != today {
+            evolve(prog, log);
+            cursor.evolved_on = today;
+            changed = true;
+            (events, _, head) = match store.snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(e) => {
+                    eprintln!("{prog}: {e}");
+                    return 4;
+                }
+            };
+        }
         note_unit_states(prog, log, &events);
-        let mut cursor = read_cursor();
-        let head = events.last().map(|e| e.seq).unwrap_or(0);
         // What is already over does not wait for anyone: a watcher that
         // starts on an old log says nothing about its history.
         let settled = super::cards::settled(&events, chrono::Local::now().date_naive());
@@ -346,7 +346,9 @@ pub fn run(argv: &[String]) -> i32 {
         let still_open = |e: &Event| match e.kind.as_str() {
             "asked" => {
                 let id = e.data.get("id").and_then(|v| v.as_str());
-                open_questions.iter().any(|q| Some(q.id.as_str()) == id)
+                open_questions
+                    .iter()
+                    .any(|q| q.unit == e.unit && Some(q.id.as_str()) == id)
             }
             _ => e.card.is_none_or(|n| !settled.contains(&n)),
         };
@@ -363,7 +365,7 @@ pub fn run(argv: &[String]) -> i32 {
             .into_iter()
             .filter(|(card, seq)| match cursor.stalls.get(&card.to_string()) {
                 Some(said) if said.seq == *seq => {
-                    said.times < STALL_REMINDERS && now >= said.at + quiet.max(60)
+                    said.times < STALL_REMINDERS && now >= said.at.saturating_add(quiet.max(60))
                 }
                 _ => true,
             })
@@ -375,7 +377,7 @@ pub fn run(argv: &[String]) -> i32 {
             (None, None) => None,
         };
         if let (Some(pane), true) = (pane, waiting > 0 || stalled > 0) {
-            let timeout = (idle_wait * 1000).to_string();
+            let timeout = idle_wait.saturating_mul(1000).to_string();
             let idle = herdr(
                 &[
                     "agent",
@@ -390,6 +392,17 @@ pub fn run(argv: &[String]) -> i32 {
                 ],
                 session,
             );
+            let next_anchor = if idle {
+                match store.cursor(&events, head) {
+                    Ok(hash) => hash,
+                    Err(e) => {
+                        eprintln!("{prog}: 无法核对本轮的事件序号: {e}");
+                        return 4;
+                    }
+                }
+            } else {
+                None
+            };
             let taken = idle
                 && herdr(
                     &[
@@ -410,6 +423,7 @@ pub fn run(argv: &[String]) -> i32 {
             if taken {
                 // Everything up to the log's head has been pointed to.
                 cursor.seen = head;
+                cursor.anchor = next_anchor;
                 for (card, seq) in &stalls {
                     let said = cursor.stalls.entry(card.to_string()).or_default();
                     if said.seq != *seq {
@@ -427,14 +441,51 @@ pub fn run(argv: &[String]) -> i32 {
                         String::new()
                     }
                 );
-                write_cursor(&cursor);
+                changed = true;
             } else {
                 println!("外环窗格 {pane} 现在不空闲或没有接住提醒,下一轮再试");
             }
         }
-        if once {
+        if changed {
+            if let Err(e) = super::watcher::checkpoint(&state_path, &cursor) {
+                return super::watcher::report_error(e);
+            }
+        }
+        // Persist notifications first. Failed maintenance must not suppress
+        // the next attempt when an expired protection file is renewed.
+        if let Some(policy) = &maintenance {
+            match policy.check(
+                Path::new(log),
+                events.len() as u64,
+                now,
+                &cursor.maintenance,
+            ) {
+                Ok(Some(done)) => {
+                    if done.compacted {
+                        println!(
+                            "已压缩日志:归档 {} 张卡,在用 {} → {} 字节",
+                            done.cards_archived.len(),
+                            done.bytes_before,
+                            done.bytes_after
+                        );
+                    }
+                    cursor.maintenance = super::compact::AutoCheck {
+                        compacted_at: done.bytes_after,
+                        compacted_events: done.events_after as u64,
+                        checked_at: now,
+                    };
+                    if let Err(e) = super::watcher::checkpoint(&state_path, &cursor) {
+                        return super::watcher::report_error(e);
+                    }
+                }
+                Ok(None) => (),
+                Err(super::compact::Failed::Log(why) | super::compact::Failed::Differs(why)) => {
+                    eprintln!("{prog}: 日志没有压缩: {why}")
+                }
+            }
+        }
+        if once || lease.wait(std::time::Duration::from_secs(interval.max(1))) {
             return 0;
         }
-        std::thread::sleep(std::time::Duration::from_secs(interval.max(1)));
     }
 }

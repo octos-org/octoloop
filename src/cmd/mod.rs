@@ -28,6 +28,11 @@ where
     S: Into<String>,
 {
     let argv: Vec<String> = args.into_iter().map(Into::into).collect();
+    #[cfg(unix)]
+    if argv.len() == 1 && argv[0] == crate::olp::proc::guard::NAME {
+        crate::olp::proc::guard::watch()?;
+        return Ok(Some(0));
+    }
     if argv.len() <= 1 {
         return Ok(None);
     }

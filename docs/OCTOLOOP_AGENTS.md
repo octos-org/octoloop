@@ -52,9 +52,7 @@ rules:
 3. **Commit, never push.** Push authority is the outer loop's. (One
    exception, for a unit in a multi-machine deployment: once every reviewer
    has passed the work, the unit host pushes `task/<N>` to the hub's local
-   repository with `octoscode olp repo push` (fallback:
-   `scripts/olp-task-push.sh`). That hands the commit over; it
-   does not publish it. Pushing to GitHub stays with the outer loop.)
+   repository with `octoloop repo push`. Publication to GitHub remains with the outer loop.)
 4. **ACK** under that entry, as a single line in the v1 formula:
 
 ```
@@ -62,16 +60,11 @@ ACK(done|wontdo|blocked): <explanation>
 ```
 
    (On a unit in a multi-machine deployment the board is a read-only mirror:
-   **run `octoscode olp remote mirror` before every read**, or the card you
+   **run `octoloop remote mirror` before every read**, or the card you
    were just sent may not be in it yet. That command works from any
-   directory. If it is unavailable (an octoscode too old to have `olp`), use
-   the fallback: the script in the octoscode checkout on this machine, whose
-   location is recorded in `~/.octos/outer/octoscode-home` —
-   `python3 "$(cat ~/.octos/outer/octoscode-home)/scripts/olp-board-remote.py" mirror`. The mirror cannot be edited
-   in place: use
-   `octoscode olp remote ack <N> done|wontdo|blocked <explanation>`
-   (fallback: `scripts/olp-board-remote.py ack …`),
-   which appends the same line to the authoritative board on the hub. Since
+   directory. Send the receipt with
+   `octoloop remote ack <N> done|wontdo|blocked <explanation>`
+   to append it to the authoritative board on the hub. Since
    olp/v3 the unit splits the work: the card's `impl:` line names the
    implementer and its `review:` line the reviewers. **The implementer does not
    ACK done to the hub**; it writes `> 实现(<kind>)·提交(#N-rK): <commit>` on the
@@ -133,7 +126,7 @@ grinding. If the MCP fifth channel is mounted, call
 ### 3.0 Claim authority first
 
 ```bash
-octoscode outer-duty hold --project <project> --signature <sig> \
+octoloop outer-duty hold --project <project> --signature <sig> \
   --duties <duties> -- <your agent start command>
 ```
 
@@ -175,17 +168,13 @@ project of your start cwd.
 
 ### 3.2 Dispatch — append, never rewrite
 
-Write through the atomic helper (flock-mutexed; body from stdin). It is at
-`scripts/olp-board-append.sh` inside the octoscode repo, and `olp-init.sh`
-installs a copy at `~/.octos/outer/board-append.sh` for every other project.
-**The helper allocates the number under the lock**: write `{N}` in the
-heading; the helper fills in the board's highest number + 1 and prints it on
-stdout, so concurrent writers never collide:
+Run `octoloop board append` with the entry on stdin. The writer allocates the
+next card number under the board lock, substitutes it for `{N}` and prints the number.
 
 ```bash
-~/.octos/outer/board-append.sh <board> <<'EOF'
+octoloop board append "$board" <<'EOF'
 ### {N}. <title> (<date>, <signature>)
-... body (use {N} to refer to the entry's own number, e.g. branch task/{N}) ...
+... body (use {N} to refer to this card, e.g. branch task/{N}) ...
 EOF
 ```
 
@@ -194,16 +183,8 @@ For writes that may be resent (network retry, offline-queue replay) add
 appended and the original number is returned. Keys may only contain
 `[A-Za-z0-9._:/@+=-]`.
 
-The old style with a hand-written number (`### 12. …`) is still accepted, but
-nothing locks between reading the maximum and writing, so concurrent writers
-collide — do not use it for new entries. Update an older installed helper
-(one that does not know `{N}`) with
-`cp scripts/olp-board-append.sh ~/.octos/outer/board-append.sh`.
-
-The helper needs `flock(1)`: util-linux on Linux; `brew install flock` on
-macOS (a non-interactive ssh PATH has no Homebrew directories, so the helper
-also looks in `/opt/homebrew/bin` and `/usr/local/bin`). Without it the
-helper exits 2 and writes nothing.
+Use `{N}` for new entries. Hand-written numbers can collide across writers.
+The native binary acquires the file lock directly.
 
 An entry must be **self-contained**: background, exact files and line numbers,
 direction of the fix, acceptance criteria, branch name (based on main), budget
@@ -223,7 +204,7 @@ translate**:
 ```
 
 Three more line-initial formulas are read by the inbox
-(`scripts/olp-inbox.py`). They attach to an entry by `#N`, so they count
+(`octoloop board inbox`). They attach to an entry by `#N`, so they count
 wherever they are written on the board; **copy them verbatim** too:
 
 ```
@@ -232,7 +213,7 @@ wherever they are written on the board; **copy them verbatim** too:
 > 外环(<sig>)·搁置(#N) 至 YYYY-MM-DD:<what it waits for>   (snoozed until)
 ```
 
-`olp-inbox.py <board>` derives from these lines and the ACK lines who each
+`octoloop board inbox <board>` derives from these lines and the ACK lines who each
 card is waiting on: **inbox** (the inner loop ACKed or a unit pushed; the
 outer loop must decide), **working** (waiting for the inner loop's ACK),
 **snoozed** (hidden until the date), **settled** (accepted, returned, voided
@@ -353,7 +334,7 @@ editing config without a new session is paper insurance).
 | `permission profile is not allowed outside local solo mode` | serve is missing `--solo` |
 | `octos: 'serve' is not a subcommand` | source build missed a feature: `cargo build --release --features api` |
 | herdr injection silently lost | double gate: named-agent list **and** pane foreground process-name match — miss either and it is dropped. Fall back to tmux `send-keys` |
-| board never read by the inner loop | board got tracked, or cross-branch split brain — confirm `.octos/OUTER_LOOP_REVIEW.md` is gitignored; re-run `olp-init.sh` (idempotent) |
+| board never read by the inner loop | board got tracked, or cross-branch split brain — confirm `.octos/OUTER_LOOP_REVIEW.md` is gitignored; re-run `octoloop init` (idempotent) |
 | MCP tools (`ask_outer`) missing | profile JSON malformed (timestamps must be RFC3339 **with Z**), or the session predates the config — fix, then start a **new** session |
 | stalls / errors across the board | `llm.fallbacks` unset and the primary lane refused on quota/auth |
 | linker SIGBUS / EDQUOT on Linux builds | `/tmp` is tmpfs with a quota: `export TMPDIR=$HOME/.local/tmp` |

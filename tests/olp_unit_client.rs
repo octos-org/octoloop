@@ -653,12 +653,22 @@ fn hanging_herdr_does_not_hang_remote_watch() {
     std::fs::write(
         &stuck,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 30\n",
+            "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\necho \"$*\" >> '{}'\nexec sleep 30\n",
             called.display()
         ),
     )
     .unwrap();
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // First execution of a new script on macOS can take longer than the
+    // 200ms being tested. Probe its launcher, without recording a call.
+    assert!(
+        Command::new(&stuck)
+            .arg("--probe")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!called.exists());
     let started = std::time::Instant::now();
     let out = site.unit_env(
         &["watch", "w1:p1", "--once", "--idle-wait", "1"],
@@ -750,9 +760,9 @@ fn remote_ack_fail_on_blocked_exits_ten_after_recording() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
 }
 
-/// Scenario: `remote watch` 拒绝监控或在投递前拒绝向运行 agy 的窗格打字
+/// Scenario: 默认允许 agy，项目禁用时启动与每次投递前均检查当前窗格
 #[test]
-fn remote_watch_refuses_disallowed_agy_pane_at_startup_and_mid_run() {
+fn remote_watch_honors_agent_policy_at_startup_and_mid_run() {
     let site = Site::new(LOCAL);
     let out = site.hub(
         &[
@@ -777,7 +787,7 @@ fn remote_watch_refuses_disallowed_agy_pane_at_startup_and_mid_run() {
     std::fs::write(
         &herdr_agy,
         format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1 $2\" = 'agent list' ]; then\n  echo '{{\"result\":{{\"agents\":[{{\"name\":\"ag\",\"agent\":\"agy\",\"agent_status\":\"idle\",\"pane_id\":\"w1:p9\"}}]}}}}'\n  exit 0\nfi\nexit 0\n",
+            "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1 $2\" = 'agent list' ]; then\n  echo '{{\"result\":{{\"agents\":[{{\"name\":\"ag\",\"agent\":\"agy\",\"agent_status\":\"idle\",\"pane_id\":\"w1:p9\"}}]}}}}'\n  exit 0\nfi\nif [ \"$1 $2\" = 'agent get' ]; then\n echo '{{\"result\":{{\"agent\":{{\"agent_status\":\"idle\"}}}}}}'\nfi\nexit 0\n",
             log_startup.display()
         ),
     )
@@ -788,6 +798,7 @@ fn remote_watch_refuses_disallowed_agy_pane_at_startup_and_mid_run() {
         &["watch", "w1:p9", "--once"],
         &[
             ("OLP_HERDR", herdr_agy.to_str().unwrap()),
+            ("OLP_DENY_AGENTS", "antigravity"),
             (
                 "OLP_WATCH_STATE",
                 site.dir.path().join("watch-startup.json").to_str().unwrap(),
@@ -795,14 +806,24 @@ fn remote_watch_refuses_disallowed_agy_pane_at_startup_and_mid_run() {
         ],
     );
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
-    assert!(
-        stderr(&out).contains("禁止将 agy 作为内环使用"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("OLP_DENY_AGENTS"), "{}", stderr(&out));
     let startup_calls = std::fs::read_to_string(&log_startup).unwrap_or_default();
     assert!(!startup_calls.contains("agent prompt"), "{startup_calls}");
     assert!(!startup_calls.contains("pane send-text"), "{startup_calls}");
+
+    let allowed = site.unit_env(
+        &["watch", "w1:p9", "--once", "--idle-wait", "1"],
+        &[
+            ("OLP_HERDR", herdr_agy.to_str().unwrap()),
+            (
+                "OLP_WATCH_STATE",
+                site.dir.path().join("watch-allowed.json").to_str().unwrap(),
+            ),
+        ],
+    );
+    assert!(allowed.status.success(), "{}", stderr(&allowed));
+    let calls = std::fs::read_to_string(&log_startup).unwrap();
+    assert!(calls.contains("agent prompt w1:p9"), "{calls}");
 
     // 2. Mid-run switch: pane starts as `codex` (passes startup) then becomes `agy` before `say()`.
     // Must refuse to type into it in both normal and `--typed` modes.
@@ -827,6 +848,7 @@ fn remote_watch_refuses_disallowed_agy_pane_at_startup_and_mid_run() {
             &args,
             &[
                 ("OLP_HERDR", herdr_switch.to_str().unwrap()),
+                ("OLP_DENY_AGENTS", "agy"),
                 (
                     "OLP_WATCH_STATE",
                     site.dir
@@ -840,7 +862,7 @@ fn remote_watch_refuses_disallowed_agy_pane_at_startup_and_mid_run() {
         assert_eq!(out.status.code(), Some(0), "{label}: {}", stderr(&out));
         assert!(
             stderr(&out).contains("拒绝向窗格 w1:p9 (agy) 投递")
-                && stderr(&out).contains("禁止将 agy 作为内环使用"),
+                && stderr(&out).contains("OLP_DENY_AGENTS"),
             "{label}: {}",
             stderr(&out)
         );

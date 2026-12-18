@@ -739,8 +739,8 @@ fn deliver(args: &Args) -> i32 {
         println!("已向上级回执 #{card} done");
     } else {
         println!(
-            "回执由主持发:octoscode olp remote ack {card} done \"{}\"",
-            line.replace('"', "'")
+            "回执由主持发:octoloop remote ack {card} done {}",
+            super::proc::quote(&line)
         );
     }
     let draft = Draft {
@@ -807,10 +807,21 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
             args.log.trim_end_matches(['/', '\\'])
         )
     }));
-    let mut said: BTreeSet<String> = std::fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let (_lock, state_path, mut said) = match super::watcher::claim::<BTreeSet<String>>(&state_path)
+    {
+        Ok(v) => v,
+        Err(e) => return super::watcher::report_error(e),
+    };
+    let lease = match super::watcher::Lease::start(
+        "relay",
+        &super::watcher::target(Path::new(&args.log)),
+        None,
+        &super::watcher::target(&state_path),
+        args.once,
+    ) {
+        Ok(v) => v,
+        Err(e) => return super::watcher::report_error(e),
+    };
     // What `deliver` takes, as it was given here.
     let mut passed = Vec::new();
     let mut words = argv.iter();
@@ -847,8 +858,10 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
                     continue;
                 }
                 let sentence = format!(
-                    "上级卡 #{} 的本地卡 #{held} 回执了 blocked 或 wontdo:执行 octoscode olp relay status {} --log {} 查看,由你判断是打回、改派,还是向上级回执办不了",
-                    parent.card, parent.card, args.log
+                    "上级卡 #{} 的本地卡 #{held} 回执了 blocked 或 wontdo:执行 octoloop relay status {} --log {} 查看,由你判断是打回、改派,还是向上级回执办不了",
+                    parent.card,
+                    parent.card,
+                    super::proc::quote(&args.log)
                 );
                 match &args.notify {
                     Some(command) if !notify(command, "held", parent.card, &sentence) => {}
@@ -892,8 +905,10 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
                     ),
                     Err((_, why)) => {
                         let sentence = format!(
-                            "上级卡 #{} 自动交付没有成功,需要你处理:执行 octoscode olp relay deliver {} --ack --log {} 看原因",
-                            parent.card, parent.card, args.log
+                            "上级卡 #{} 自动交付没有成功,需要你处理:执行 octoloop relay deliver {} --ack --log {} 看原因",
+                            parent.card,
+                            parent.card,
+                            super::proc::quote(&args.log)
                         );
                         eprintln!("{prog}: 上级 #{} 自动交付失败:{why}", parent.card);
                         let told = match &args.notify {
@@ -908,8 +923,10 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
                 continue;
             }
             let sentence = format!(
-                "上级卡 #{} 的本地卡都已采认,可以交付:执行 octoscode olp relay deliver {} --ack --log {}",
-                parent.card, parent.card, args.log
+                "上级卡 #{} 的本地卡都已采认,可以交付:执行 octoloop relay deliver {} --ack --log {}",
+                parent.card,
+                parent.card,
+                super::proc::quote(&args.log)
             );
             if let Some(command) = &args.notify {
                 if notify(command, "ready", parent.card, &sentence) {
@@ -921,15 +938,15 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
         // What is no longer due is forgotten, so it can be said again
         // when it comes back.
         said.retain(|key| due.contains(key));
-        if let Ok(text) = serde_json::to_string(&said) {
-            if let Err(e) = super::proc::write_atomic(&state_path, text.as_bytes()) {
-                eprintln!("{prog}: 记不下已通知的卡 {}: {e}", state_path.display());
-            }
+        if let Err(e) = super::watcher::checkpoint(&state_path, &said) {
+            return super::watcher::report_error(e);
         }
         if args.once {
             return 0;
         }
-        std::thread::sleep(Duration::from_secs(args.interval));
+        if lease.wait(Duration::from_secs(args.interval.max(1))) {
+            return 0;
+        }
     }
 }
 

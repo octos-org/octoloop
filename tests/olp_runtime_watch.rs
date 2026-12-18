@@ -628,10 +628,10 @@ fn herdr_stub_real_envelope_surfaces_agent_status_only() {
     );
     // Whitelist: cwd / terminal_title from the envelope must NOT leak.
     assert!(
-        text.find("cwd-leak-token-zqx").is_none(),
+        !text.contains("cwd-leak-token-zqx"),
         "cwd must not leak into NDJSON"
     );
-    assert!(text.find("terminal_title").is_none());
+    assert!(!text.contains("terminal_title"));
     assert_eq!(last["task_accepted"], serde_json::json!(false));
 }
 
@@ -751,7 +751,7 @@ fn herdr_whitelist_done_idle_unknown_and_mismatch_fixtures() {
         );
         if *leak_check {
             assert!(
-                text.find("pwned-fancy-state").is_none(),
+                !text.contains("pwned-fancy-state"),
                 "{label}: unknown status string leaked"
             );
         }

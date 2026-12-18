@@ -1,18 +1,6 @@
-//! `octoscode olp` — the one entry point for the OctoLoop tools
-//! (docs/OLP_CLI.md, specs/task-olp-cli.spec.md).
-//!
-//! Phase one: every command runs the existing script, bundled into the
-//! binary, with its arguments, output and exit code unchanged. The scripts
-//! are written once per binary version to `~/.octos/outer/olp-bundle/<hash>/`
-//! with the repository layout they expect (`scripts/`, `docs/`, `skills/`),
-//! so siblings they load (the board-append helper, the hub guard, the
-//! onboarding cards) are where they look for them. Later phases replace the
-//! scripts with Rust one group at a time; the command surface stays.
-//!
-//! Scripts get `OCTOSCODE_BIN` (this binary), so that what they write into
-//! hooks, git settings and keepalive jobs calls `<octoscode> olp …` rather
-//! than a script inside one version's directory; `olp-bundle/current` links
-//! to the directory of the binary that ran last (the skill reads it).
+//! Native command registry for the standalone OctoLoop binary.
+//! Catalog routes retain the legacy `octoscode olp` prefix for existing
+//! consumers. See `docs/OLP_CLI.md` for the standalone spelling.
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +25,10 @@ const BUNDLE: &[(&str, &[u8])] = &[
         include_bytes!("../../docs/OCTOLOOP_GUIDE.md"),
     ),
     ("docs/OLP_CLI.md", include_bytes!("../../docs/OLP_CLI.md")),
+    (
+        "docs/OLP_RELIABILITY.md",
+        include_bytes!("../../docs/OLP_RELIABILITY.md"),
+    ),
     (
         "docs/OLP_CLUSTER.md",
         include_bytes!("../../docs/OLP_CLUSTER.md"),
@@ -156,13 +148,61 @@ const COMMANDS: &[Entry] = &[
         group: "board",
         action: Some("import"),
         target: Target::Rust(crate::olp::import::run),
-        help: "把 Markdown 黑板一次性导入成事件日志(JSON Lines):olp board import <板> --to <目录>",
+        help: "将 Markdown 黑板导入空日志，支持 --verify-parity 和 --lossless --archive FILE",
     },
     Entry {
         group: "board",
         action: Some("archive"),
         target: Target::Rust(crate::olp::archive::run),
-        help: "归档已了结的卡,留编号桩",
+        help: "归档已结案卡和有明确边界的独立消息，支持 --keep-hours",
+    },
+    Entry {
+        group: "watch",
+        action: Some("list"),
+        target: Target::Rust(crate::olp::watcher::list),
+        help: "列出本机的监听实例，可按 --session 过滤",
+    },
+    Entry {
+        group: "watch",
+        action: Some("status"),
+        target: Target::Rust(crate::olp::watcher::status),
+        help: "按实例号查询监听",
+    },
+    Entry {
+        group: "watch",
+        action: Some("stop"),
+        target: Target::Rust(crate::olp::watcher::stop),
+        help: "请求指定的监听实例在本轮操作后退出",
+    },
+    Entry {
+        group: "watch",
+        action: Some("subscribe"),
+        target: Target::Rust(crate::olp::subscriptions::subscribe),
+        help: "从当前末尾注册有期限的订阅",
+    },
+    Entry {
+        group: "watch",
+        action: Some("serve"),
+        target: Target::Rust(crate::olp::subscriptions::serve),
+        help: "按项目集中监听，支持 --once、终态退出和超时",
+    },
+    Entry {
+        group: "watch",
+        action: Some("poll"),
+        target: Target::Rust(crate::olp::subscriptions::poll),
+        help: "读取待确认的订阅通知",
+    },
+    Entry {
+        group: "watch",
+        action: Some("ack"),
+        target: Target::Rust(crate::olp::subscriptions::ack),
+        help: "确认订阅通知序号",
+    },
+    Entry {
+        group: "watch",
+        action: Some("unsubscribe"),
+        target: Target::Rust(crate::olp::subscriptions::unsubscribe),
+        help: "注销已经清空的订阅",
     },
     Entry {
         group: "board",
@@ -226,9 +266,33 @@ const COMMANDS: &[Entry] = &[
     },
     Entry {
         group: "log",
+        action: Some("status"),
+        target: Target::Rust(crate::olp::compact::status),
+        help: "只读检查在用事件数、字节数、上次压缩和本机监听数",
+    },
+    Entry {
+        group: "log",
         action: Some("compact"),
         target: Target::Rust(crate::olp::compact::run),
         help: "事件日志:把已了结的卡移入归档,日常命令只读还需要的部分",
+    },
+    Entry {
+        group: "log",
+        action: Some("note"),
+        target: Target::Rust(crate::olp::append::log_note),
+        help: "按键记录独立的日报或交接，正文从 stdin 读取",
+    },
+    Entry {
+        group: "log",
+        action: Some("tail"),
+        target: Target::Rust(|argv| crate::olp::compact::query(argv, false)),
+        help: "按序号分页读取事件，自动补读归档，校验读者游标",
+    },
+    Entry {
+        group: "log",
+        action: Some("lookup"),
+        target: Target::Rust(|argv| crate::olp::compact::query(argv, true)),
+        help: "按键、卡号或代次跨归档查找事件",
     },
     Entry {
         group: "log",
@@ -265,6 +329,18 @@ const COMMANDS: &[Entry] = &[
         action: Some("render"),
         target: Target::Rust(crate::olp::render::run),
         help: "事件日志:输出成 Markdown 黑板(只读视图)",
+    },
+    Entry {
+        group: "board",
+        action: Some("note"),
+        target: Target::Rust(crate::olp::notes::run),
+        help: "以有边界的独立消息向 Markdown 追加日报或交接",
+    },
+    Entry {
+        group: "board",
+        action: Some("recover"),
+        target: Target::Rust(crate::olp::transaction::run),
+        help: "检查或恢复 Markdown 归档事务（--check 只读，--restore 回退未决交换）",
     },
     Entry {
         group: "card",
@@ -397,6 +473,12 @@ const COMMANDS: &[Entry] = &[
         help: "(由 git 调用)",
     },
     Entry {
+        group: "repo",
+        action: Some("verify-merge"),
+        target: Target::Rust(crate::olp::merge::run),
+        help: "核对 GitHub PR 的目标分支、完整提交和合并结果，只发送 GET 查询",
+    },
+    Entry {
         group: "ask",
         action: Some("mcp"),
         target: Target::Native("olp-mcp-serve", &[]),
@@ -492,6 +574,48 @@ const COMMANDS: &[Entry] = &[
         target: Target::Rust(crate::olp::reviewevidence::run_cli),
         help: "行为证据互审:init / freeze / challenge / cross / status / classify",
     },
+    Entry {
+        group: "exec",
+        action: Some("check"),
+        target: Target::Rust(crate::olp::execution::check),
+        help: "检查计划、工具、环境和资源证据，不执行",
+    },
+    Entry {
+        group: "exec",
+        action: Some("issue"),
+        target: Target::Rust(crate::olp::execution::issue),
+        help: "签发绑定执行计划的一次性授权",
+    },
+    Entry {
+        group: "exec",
+        action: Some("run"),
+        target: Target::Rust(crate::olp::execution::run),
+        help: "先持久化消费记录，再按计划运行一次",
+    },
+    Entry {
+        group: "exec",
+        action: Some("status"),
+        target: Target::Rust(crate::olp::execution::status),
+        help: "只读查询授权和执行结果",
+    },
+    Entry {
+        group: "exec",
+        action: Some("revoke"),
+        target: Target::Rust(crate::olp::execution::revoke),
+        help: "撤销尚未使用的本地授权",
+    },
+    Entry {
+        group: "resource",
+        action: Some("status"),
+        target: Target::Rust(crate::olp::protect::status),
+        help: "读取资源清单，检查托管代次和释放证据",
+    },
+    Entry {
+        group: "reader",
+        action: None,
+        target: Target::Rust(crate::olp::reader::run),
+        help: "管理多读者进度和换代回执，register / status / tail / ack / pause / resume / unregister",
+    },
 ];
 
 /// Where a command is meant to run.
@@ -528,8 +652,24 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
     use RunsOn::*;
     let (yes, no) = (Some(true), Some(false));
     Some(match (group, action) {
+        ("board", Some("note")) => meta_of(Hub, yes, yes),
+        ("repo", Some("verify-merge")) => meta_of(Hub, None, None),
+        ("exec", Some("check")) => meta_of(Any, no, no),
+        ("exec", Some("issue")) => meta_of(Any, yes, yes),
+        ("exec", Some("run")) => meta_of(Any, yes, yes),
+        ("exec", Some("status")) => meta_of(Any, no, no),
+        ("exec", Some("revoke")) => meta_of(Any, yes, yes),
+        ("watch", Some("subscribe")) => meta_of(Any, yes, no),
+        ("watch", Some("serve")) => meta_of(Any, yes, no),
+        ("watch", Some("poll")) => meta_of(Any, no, no),
+        ("watch", Some("ack")) => meta_of(Any, yes, no),
+        ("watch", Some("unsubscribe")) => meta_of(Any, yes, no),
+        ("resource", Some("status")) => meta_of(Any, no, no),
+        ("reader", None) => meta_of(Any, None, no),
+        ("board", Some("recover")) => meta_of(Hub, yes, yes),
         ("init", None) | ("skill", Some("install")) => meta_of(Any, yes, no),
-        ("doctor", None) => meta_of(Any, no, no),
+        ("doctor", None) | ("watch", Some("list" | "status")) => meta_of(Any, no, no),
+        ("watch", Some("stop")) => meta_of(Any, yes, no),
         ("board", Some("append" | "archive" | "import")) => meta_of(Hub, yes, yes),
         ("board", Some("inbox" | "watch" | "summary")) => meta_of(Hub, no, no),
         ("id", Some("alloc")) => meta_of(Hub, yes, no),
@@ -538,8 +678,9 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         }
         ("card", Some("ack")) => meta_of(Any, yes, no),
         ("board", Some("render" | "stall")) => meta_of(Hub, no, no),
+        ("log", Some("note")) => meta_of(Hub, yes, yes),
         ("log", Some("compact")) => meta_of(Hub, yes, no),
-        ("log", Some("history")) => meta_of(Hub, no, no),
+        ("log", Some("history" | "tail" | "lookup" | "status")) => meta_of(Hub, no, no),
         ("log", Some("metrics")) => meta_of(Hub, no, no),
         ("log", Some("symptoms")) => meta_of(Hub, None, no),
         ("dashboard", None) => meta_of(Hub, no, no),

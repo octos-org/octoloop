@@ -33,7 +33,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::cards;
-use super::log::{AppendError, Draft, Event, Log};
+use super::log::{AppendError, Draft, Event, Floor, Log};
 use super::unit::is_unit;
 
 /// A unit's text travels over ssh on stdin; this is plenty for one line.
@@ -144,8 +144,18 @@ fn own_card(events: &[Event], n: u64, unit: &str) -> Result<(), String> {
 
 /// `Ok(true)`: `key` already stands for this very thing (a retry).
 /// `Err`: it stands for something else, which a retry never is.
-fn said_before(events: &[Event], key: &str, kind: &str, card: Option<u64>) -> Result<bool, String> {
-    match events.iter().find(|e| e.key.as_deref() == Some(key)) {
+fn said_before(
+    log: &Log,
+    events: &[Event],
+    floor: &Floor,
+    key: &str,
+    kind: &str,
+    card: Option<u64>,
+) -> Result<bool, String> {
+    match log
+        .event_for_key(events, floor, key)
+        .map_err(|e| e.to_string())?
+    {
         None => Ok(false),
         Some(first) if first.kind == kind && first.card == card => Ok(true),
         Some(first) => Err(format!(
@@ -175,7 +185,7 @@ fn write(log: &Log, unit: &str, n: u64, mut draft: Draft, per_round: bool) -> i3
             }
         }
         if let Some(key) = &draft.key {
-            if said_before(events, key, &draft.kind, draft.card)? {
+            if said_before(log, events, floor, key, &draft.kind, draft.card)? {
                 return Ok(Vec::new());
             }
         }
@@ -389,7 +399,7 @@ pub fn run(argv: &[String]) -> i32 {
                     if !seen_in_batch.insert(key.as_str()) {
                         continue;
                     }
-                    if said_before(events, key, "usage", Some(n))? {
+                    if said_before(&log, events, floor, key, "usage", Some(n))? {
                         continue;
                     }
                     drafts.push(Draft {
@@ -439,9 +449,9 @@ pub fn run(argv: &[String]) -> i32 {
                 Err(why) => return refuse(&why),
             };
             let named = label.strip_prefix('#').and_then(card);
-            let result = log.append_with(|events| {
+            let result = log.append_with_floor(|events, floor| {
                 let card = named.filter(|n| own_card(events, *n, &unit).is_ok());
-                if said_before(events, key, "alert", card)? {
+                if said_before(&log, events, floor, key, "alert", card)? {
                     return Ok(Vec::new());
                 }
                 Ok::<_, String>(vec![Draft {
@@ -497,13 +507,13 @@ pub fn run(argv: &[String]) -> i32 {
                 key: Some(format!("{unit}:question:{id}:{kind}")),
                 data,
             };
-            let result = log.append_with(|events| {
+            let result = log.append_with_floor(|events, floor| {
                 let about = |e: &&Event| {
                     e.unit.as_deref() == Some(unit.as_str())
                         && e.data.get("id").and_then(|v| v.as_str()) == Some(*id)
                 };
                 if let Some(key) = &draft.key {
-                    if said_before(events, key, &draft.kind, None)? {
+                    if said_before(&log, events, floor, key, &draft.kind, None)? {
                         return Ok(Vec::new());
                     }
                 }

@@ -210,10 +210,11 @@ fn board_archive_rerun_is_idempotent() {
     let first_archive = read(&archive_path);
     assert_eq!(
         first_archive.matches("<!-- olp-archived-entry: 1 ").count(),
-        1,
+        2,
         "{first_archive}"
     );
     assert!(first_archive.contains("earlier copy"));
+    assert!(first_archive.contains("背景与修法。"));
     assert!(first_archive.contains("<!-- olp-archived-entry: 3 "));
 
     let out = archive(&board, &["--keep", "0"], &[]);
@@ -751,6 +752,355 @@ ACK(done): 子节也不是卡条目
         archived.contains("<!-- olp-archived-entry: 6 "),
         "{archived}"
     );
-    assert!(!archived.contains("06:14Z"), "{archived}");
-    assert!(!archived.contains("411.2"), "{archived}");
+    // The archive's own wall-clock stamp can legitimately end in 06:14Z.
+    for part in ["### 06:14Z", "### 411.2", "不是卡条目", "子节也不是卡条目"] {
+        assert!(!archived.contains(part), "{archived}");
+    }
+}
+
+/// Scenario: 归档重试发现同卡正文已变，保留两个版本
+#[test]
+fn board_archive_retries_by_content_after_concurrent_body_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let archive_path = dir.path().join("board.archive.md");
+    std::fs::write(
+        &board,
+        "## Active\n### 1. title\nbefore\nACK(done): tested\n> 外环(hub)·采认(#1): ok\n",
+    )
+    .unwrap();
+    let retry = archive(
+        &board,
+        &["--keep", "0"],
+        &[(
+            "OLP_BOARD_ARCHIVE_TEST_CONCURRENT_EDIT",
+            "new text after the verdict\n",
+        )],
+    );
+    assert_eq!(retry.status.code(), Some(4));
+    assert!(read(&board).contains("new text"));
+    for _ in 0..2 {
+        let out = archive(&board, &["--keep", "0"], &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    let text = read(&archive_path);
+    assert_eq!(text.matches("new text after the verdict").count(), 1);
+    assert_eq!(text.matches("<!-- olp-archived-entry: 1 ").count(), 2);
+    assert!(read(&board).contains("olp-archived:"));
+}
+
+#[test]
+fn markdown_archive_requires_current_protection_and_preserves_card_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let manifest = dir.path().join("retain.json");
+    let text = "## Active\n### 1. keep\nprotected body\n<!-- olp-key: k1 n=1 -->\n> 外环(hub)·采认(#1): ok\n### 2. move\nolder body\n> 外环(hub)·采认(#2): ok\n";
+    std::fs::write(&board, text).unwrap();
+    let args = [
+        "--keep",
+        "0",
+        "--protect-manifest",
+        manifest.to_str().unwrap(),
+    ];
+    assert_eq!(archive(&board, &args, &[]).status.code(), Some(4));
+    assert_eq!(read(&board), text);
+    std::fs::write(
+        &manifest,
+        r#"{"version":1,"expires_at":"2099-01-01T00:00:00Z","cards":[],"keys":["k1"]}"#,
+    )
+    .unwrap();
+    let out = archive(&board, &args, &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(read(&board).contains("protected body"));
+    assert_eq!(octoloop::olp::append::number_for_key(&board, "k1"), Some(1));
+    assert!(!read(&board).contains("older body"));
+    assert!(read(&dir.path().join("board.archive.md")).contains("older body"));
+}
+
+#[test]
+fn watchers_exit_on_timeout_and_settled_cards() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    std::fs::write(
+        &board,
+        "## Active\n### 1. test\nACK(done): verified\n> 外环(hub)·采认(#1): test\n",
+    )
+    .unwrap();
+    for (n, code) in [("1", 3), ("2", 124)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+            .args(["board", "watch"])
+            .arg(&board)
+            .args([
+                "verified",
+                "--until-settled",
+                n,
+                "--timeout",
+                "1",
+                "--interval",
+                "30",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{}", stderr(&out));
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn archive_refuses_hard_links_to_the_live_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("active.md");
+    let history = dir.path().join("copy.md");
+    std::fs::write(&board, BOARD).unwrap();
+    std::fs::hard_link(&board, &history).unwrap();
+    let out = archive(
+        &board,
+        &["--archive", history.to_str().unwrap(), "--keep", "0"],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(read(&board), BOARD);
+}
+
+#[test]
+fn archive_preserves_pending_and_cross_card_conversations() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let text = "## Active\n### 1. open question\n> 单元(a)·- MCP(ask_outer) ask: id=q111 question=still waiting\n> 外环(hub)·采认(#1): ok\n### 2. answered\n> 单元(b)·- MCP(ask_outer) ask: id=q111 question=closed\n> 外环(hub)·采认(#2): ok\n### 3. answer\n> 单元(b)·- MCP(ask_outer) answer: id=q111\n> 外环(hub)·采认(#3): ok\n### 4. other\ncan move\n> 外环(hub)·采认(#4): ok\n";
+    std::fs::write(&board, text).unwrap();
+    let out = archive(&board, &["--keep", "0"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let remaining = read(&board);
+    assert!(remaining.contains("still waiting"));
+    assert!(remaining.contains("question=closed"));
+    assert!(remaining.contains("answer: id=q111"));
+    assert!(!remaining.contains("can move"));
+    let report = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+        .args(["board", "inbox"])
+        .arg(&board)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let inbox: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    assert_eq!(inbox["questions"].as_array().unwrap().len(), 1, "{inbox}");
+    assert_eq!(inbox["questions"][0]["unit"], "a");
+}
+
+#[test]
+fn markdown_boundary_identifies_the_replacement_and_excludes_partial_lines() {
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let original = "## Active\n### 1. test\nold\n> 外环(hub)·采认(#1): ok\n### 2. active\npartial";
+    std::fs::write(&board, original).unwrap();
+    let boundary = |dry: bool| {
+        let mut flags = vec!["--keep", "0", "--json"];
+        if dry {
+            flags.push("--dry-run");
+        }
+        let out = archive(&board, &flags, &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let trial = boundary(true);
+    assert_eq!(read(&board), original);
+    assert!(trial["after"].is_null());
+    let cut = boundary(false);
+    assert_eq!(cut["before"], trial["before"]);
+    assert_eq!(cut["changed"], true);
+    assert_eq!(cut["cards"], serde_json::json!([1]));
+    assert_ne!(cut["before"]["file_id"], cut["after"]["file_id"]);
+    let current = read(&board);
+    for (name, text) in [("before", original), ("after", current.as_str())] {
+        let checkpoint = &cut[name];
+        let prefix = text.strip_suffix("partial").unwrap();
+        assert_eq!(checkpoint["bytes"], text.len());
+        assert_eq!(checkpoint["end_byte"], prefix.len());
+        assert_eq!(checkpoint["end_line"], prefix.lines().count());
+        assert_eq!(
+            checkpoint["prefix_sha256"],
+            format!("{:x}", Sha256::digest(prefix.as_bytes()))
+        );
+    }
+    let replay = boundary(false);
+    assert_eq!(replay["changed"], false);
+    assert_eq!(replay["after"], cut["after"]);
+}
+
+#[test]
+fn archive_ignores_an_empty_site_path_but_checks_the_explicit_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let text = "## Active\n### 1. task\nold body\n> 外环(hub)·采认(#1): accepted\n";
+    std::fs::write(&board, text).unwrap();
+    let env = [("OLP_PROTECT_MANIFEST", "")];
+    let absent = dir.path().join("absent");
+    let bad = archive(
+        &board,
+        &[
+            "--keep",
+            "0",
+            "--protect-manifest",
+            absent.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(bad.status.code(), Some(4));
+    assert_eq!(read(&board), text);
+    let out = archive(&board, &["--keep", "0"], &env);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!read(&board).contains("old body"));
+}
+
+#[test]
+fn board_watch_rejects_a_log_directory_without_polling() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+        .args(["board", "watch"])
+        .arg(dir.path())
+        .args(["signal", "--timeout", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr(&out).contains("octoloop log tail"));
+}
+
+#[test]
+fn archive_and_appends_through_a_symlink_keep_one_board_and_one_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let alias = dir.path().join("link.md");
+    let history = dir.path().join("board.archive.md");
+    std::fs::write(
+        &board,
+        "### 1. old\nunique original\n> 外环(hub)·采认(#1): ok\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("board.md", &alias).unwrap();
+
+    let numbers = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..12)
+            .map(|i| {
+                let target = if i % 2 == 0 { &alias } else { &board };
+                scope.spawn(move || {
+                    let mut proc = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+                        .args(["board", "append", "--key", &format!("new-{i}")])
+                        .arg(target)
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    writeln!(proc.stdin.take().unwrap(), "### {{N}}. new-{i}").unwrap();
+                    let out = proc.wait_with_output().unwrap();
+                    assert!(out.status.success(), "{}", stderr(&out));
+                    stdout(&out).trim().parse::<u64>().unwrap()
+                })
+            })
+            .collect();
+        let out = archive(&alias, &["--keep", "0"], &[]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        workers
+            .into_iter()
+            .map(|w| w.join().unwrap())
+            .collect::<std::collections::BTreeSet<_>>()
+    });
+    assert_eq!(numbers, (2..=13).collect());
+    assert!(alias.is_symlink());
+    assert!(!dir.path().join("link.md.lock").exists());
+    assert!(dir.path().join("board.md.lock").exists());
+    assert!(read(&history).contains("unique original"));
+    assert_eq!(read(&board), read(&alias));
+    assert_eq!(heading_numbers(&read(&board)), (1..=13).collect::<Vec<_>>());
+    assert!(!read(&board).contains("unique original"));
+}
+
+#[test]
+fn archive_refuses_lock_collisions_and_dangling_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = board_in(dir.path());
+    let lock = dir.path().join("OUTER_LOOP_REVIEW.md.lock");
+    let dangling = dir.path().join("archive.md");
+    std::os::unix::fs::symlink("unintended.md", &dangling).unwrap();
+    for path in [&lock, &dangling] {
+        let out = archive(
+            &board,
+            &["--keep", "0", "--archive", path.to_str().unwrap()],
+            &[],
+        );
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+        assert_eq!(read(&board), BOARD);
+    }
+    assert!(!lock.exists());
+    assert!(!dir.path().join("unintended.md").exists());
+}
+
+#[test]
+fn archive_keeps_cross_card_progress_unbounded_messages_and_partial_tails() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let body = "## Active\n### 1. open\nunit: m07\n### 2. archive\nmove this body\n> 单元(m07)·进度(#1): claimed\n> 单元(m07)·进度(#1): undelivered\n<!-- olp-key: missed -->\n> 外环(hub)·采认(#2): ok\n### 3. keep report\n> 外环(hub)·采认(#3): ok\nreport line 1\nreport line 2\n<!-- olp-key: daily -->\n### 4. partial\n> 外环(hub)·采认(#4): ok\nnew tail";
+    std::fs::write(&board, body).unwrap();
+    let out = archive(&board, &["--keep", "0", "--json"], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["cards"], serde_json::json!([2]), "{data}");
+    assert_eq!(data["retained"]["3"], "unbounded_message");
+    assert_eq!(data["retained"]["4"], "incomplete_line");
+    let after = read(&board);
+    assert!(!after.contains("move this body"));
+    for part in [
+        "进度(#1): claimed",
+        "进度(#1): undelivered\n<!-- olp-key: missed -->",
+        "report line 1\nreport line 2\n<!-- olp-key: daily -->",
+    ] {
+        assert!(after.contains(part), "{after}");
+    }
+    assert!(after.ends_with("new tail"));
+    assert_eq!(
+        data["after"]["bytes"].as_u64().unwrap() - data["after"]["end_byte"].as_u64().unwrap(),
+        8
+    );
+}
+
+#[test]
+fn either_markdown_capacity_threshold_can_trigger_a_guarded_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = board_in(dir.path());
+    let measure = |lines: usize, bytes: usize| {
+        let out = archive(
+            &board,
+            &[
+                "--keep",
+                "0",
+                "--dry-run",
+                "--json",
+                "--if-over-lines",
+                &lines.to_string(),
+                "--if-over-bytes",
+                &bytes.to_string(),
+            ],
+            &[],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    let (lines, bytes) = (BOARD.lines().count(), BOARD.len());
+    let skipped = measure(lines + 1, bytes + 1);
+    assert_eq!(skipped["threshold_met"], false);
+    assert_eq!(skipped["cards"], serde_json::json!([]));
+    for ready in [measure(lines, bytes + 1), measure(lines + 1, bytes)] {
+        assert_eq!(ready["threshold_met"], true);
+        assert_eq!(ready["cards"], serde_json::json!([1, 3, 5]));
+        assert_eq!(ready["lines"], lines);
+    }
+    for args in [
+        vec!["--if-over-lines", "0"],
+        vec!["--if-over-bytes", "-1"],
+        vec!["--if-over-lines", "1", "--if-over-lines", "2"],
+    ] {
+        assert_eq!(archive(&board, &args, &[]).status.code(), Some(2));
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    assert_eq!(read(&board), BOARD);
 }

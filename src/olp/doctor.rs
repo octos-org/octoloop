@@ -63,8 +63,9 @@ fn calls(tokens: &[String]) -> Vec<(bool, &str, usize)> {
         .iter()
         .enumerate()
         .filter_map(|(i, token)| {
-            if matches!(base(token), "octoscode" | "octoloop")
-                && tokens.get(i + 1).map(String::as_str) == Some("olp")
+            if base(token) == "octoloop"
+                || (base(token) == "octoscode"
+                    && tokens.get(i + 1).map(String::as_str) == Some("olp"))
             {
                 Some((true, token.as_str(), i))
             } else if is_script(base(token)) {
@@ -141,9 +142,10 @@ fn judge(tokens: &[String], roots: &[String]) -> Option<(&'static str, String)> 
                 "固定在某一版本的工具目录,升级 octoscode 后仍跑旧代码:{path}"
             ));
         } else if !cli {
-            notes.push(format!("调用仓库里的脚本(随 git pull 更新):{path}"));
+            status = worse(status, "warn");
+            notes.push(format!("依赖旧脚本 {path}，请迁移到 octoloop"));
         } else {
-            notes.push(format!("调用 {path} olp"));
+            notes.push(format!("调用 {path}"));
         }
     }
     Some((status, notes.join(";")))
@@ -722,6 +724,36 @@ fn check_heartbeats(report: &mut Report) {
     }
 }
 
+/// Inspect only the known, locally installed entry points. Never run a
+/// user-provided shell script or recursively scan arbitrary project files.
+fn check_installed_entries(report: &mut Report) {
+    for (rel, fix) in [
+        (
+            ".claude/skills/octoloop/SKILL.md",
+            "核对后使用 octoloop skill install 更新",
+        ),
+        (".octos/outer/board-append.sh", "改用 octoloop board append"),
+        (".octos/outer/watch-board.sh", "改用 octoloop board watch"),
+    ] {
+        let path = home().join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.contains("scripts/olp-") || text.contains("OCTOSCODE_OLP_LEGACY") {
+            report.add(
+                "legacy",
+                &path.to_string_lossy(),
+                "warn",
+                "安装入口仍引用独立版已删除的脚本或旧回退开关",
+                Some(fix.to_string()),
+            );
+        }
+    }
+}
+
 fn check_octoscode_home(report: &mut Report) {
     let path = home().join(".octos/outer/octoscode-home");
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -814,6 +846,7 @@ pub fn run(argv: &[String]) -> i32 {
     }
     check_keepalive(&mut report);
     check_octoscode_home(&mut report);
+    check_installed_entries(&mut report);
     check_heartbeats(&mut report);
     check_running_versions(&mut report);
 

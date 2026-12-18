@@ -229,10 +229,10 @@ fn a_dispatched_card_waits_in_the_units_inbox_until_claimed() {
             "review": ["codex"],
             "body": "卡的正文:机密细节不该出现在唤醒里",
             "next": {
-                "claim": "octoscode olp remote progress 1 claimed",
-                "ack": "octoscode olp remote ack 1 done|wontdo|blocked <说明>",
-                "usage": "octoscode olp remote usage 1 --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)",
-                "host": "这张卡指定了实现方 octoscode、复验方 codex:你是单元主持,不要自己实现。按 $(cat ~/.octos/outer/octoscode-home)/skills/octoloop/AGENTS.md 的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoscode olp repo push 1 --verified-by <单元号>-<复验方>+<复验方>,再回执"
+                "claim": "octoloop remote progress 1 claimed",
+                "ack": "octoloop remote ack 1 done|wontdo|blocked <说明>",
+                "usage": "octoloop remote usage 1 --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)",
+                "host": "这张卡指定了实现方 octoscode、复验方 codex:你是单元主持,不要自己实现。按 OctoLoop 上岗卡（项目 AGENTS.md 或已安装的 OctoLoop 规程）的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoloop repo push 1 --verified-by <单元号>-<复验方>+<复验方>,再回执"
             }
         })
     );
@@ -331,7 +331,7 @@ fn the_watcher_wakes_an_idle_pane_with_one_fixed_sentence() {
         delivery_calls,
         [
             "agent wait w1:p1 --until idle --until done --timeout 5000",
-            "agent prompt w1:p1 有新派卡,请执行:octoscode olp remote inbox w1:p1,再按输出里的 next 领取、办理、回执 --wait --until working --until blocked --timeout 10000",
+            "agent prompt w1:p1 有新派卡,请执行:octoloop remote inbox w1:p1,再按输出里的 next 领取、办理、回执 --wait --until working --until blocked --timeout 10000",
         ],
         "one sentence for both cards, and nothing of theirs in it"
     );
@@ -569,7 +569,7 @@ fn an_agent_herdr_cannot_follow_is_typed_to_and_checked() {
     let screen = std::fs::read_to_string(file("screen")).unwrap();
     assert!(screen.contains("* 有新派卡"), "{screen}");
     assert!(
-        !screen.contains("octoscode olp remote ack"),
+        !screen.contains("octoloop remote ack"),
         "only the fixed sentence"
     );
     // Nudged once: the next round types nothing, and the pane is not called stuck.
@@ -828,10 +828,7 @@ fn the_watcher_runs_a_command_to_notify_a_host_without_a_pane() {
         said[0].starts_with("new|1,2|m07|有新派卡 #1、#2"),
         "{said:?}"
     );
-    assert!(
-        said[0].contains("octoscode olp remote inbox 查看"),
-        "{said:?}"
-    );
+    assert!(said[0].contains("octoloop remote inbox 查看"), "{said:?}");
     assert!(!said[0].contains("机密细节"), "{said:?}");
     // No pane was given: nothing is typed anywhere.
     assert!(site.herdr_calls().is_empty(), "{:?}", site.herdr_calls());

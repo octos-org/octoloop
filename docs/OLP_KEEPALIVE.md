@@ -90,9 +90,10 @@ octoscode olp outer supervise --project <项目> --signature <署名> --duties <
   `codex resume --last --no-daemon`(hold 拒绝不带 `--no-daemon` 的 codex)。
 - 外环所在的工作区按 label 找(`--label`,默认 `olp-outer`),没有就新建。窗格里
   还有程序在跑而锁空着时不重启(退出码 3),要人看。
-- 拿到锁后要保持 2 秒(`--settle`)才算重启成功。30 分钟内重启 3 次(`--window`、
-  `--max-restarts`)就暂停,在黑板上告警一次(退出码 4);人看过后
-  `supervise --reset` 清掉记录。
+- 拿到锁后要保持 2 秒（`--settle`）才算重启成功。30 分钟内尝试 3 次（`--window`、
+  `--max-restarts`）后暂停并告警一次（退出码 4）。监督器向 herdr 发命令前先保存次数，
+  即使回执丢失也计一次。同一项目的监督任务使用同一状态目录（`OLP_OUTER_STATE`），
+  争锁返回 75，记录损坏或写入失败返回 1。核对窗格和锁后才能带 `--reset` 重新检查。
 - 给了 `--board` 时,每次自动重启在黑板上记一行。
 - 重启成功后,等 herdr 认出 agent 已就绪(最多 `--ready` 秒,默认 90),把接班提示送进去
   (`herdr agent prompt`):让它先跑 `octoscode olp outer resume`。`--prompt` 换成自己的
@@ -121,7 +122,9 @@ octoscode olp keepalive install unit-host --interval 60 \
   命令由使用者给,最好能接上次会话(`claude --continue`、`codex resume --last`)。
 - 拉起后送一句接班提示:先 `octoscode olp remote inbox <窗格>`,在手的卡接着办。
   `--prompt` 换成自己的话,`--no-prompt` 不发。
-- 30 分钟内重启 3 次(`--window`、`--max-restarts`)就暂停,退出码 4;看过后带 `--reset` 跑一次。
+- 同一主持沿用同一组 `--session`、`--pane` 或 `--label` 参数和状态目录（`OLP_UNIT_HOST_STATE`）。
+  保活任务在启动前计次，30 分钟内尝试 3 次（`--window`、`--max-restarts`）后暂停并返回 4。
+  争锁返回 75，记录损坏或写入失败返回 1。核对实际窗格后才能带 `--reset` 重新检查。
 - 内环不由它恢复:主持接班后自己重新组织。
 
 ## 5. Linux:systemd 用户单元

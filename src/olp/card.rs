@@ -275,7 +275,10 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
         &prog,
         log.append_with_floor(|events, floor| {
             if let Some(key) = &draft.key {
-                if let Some(first) = events.iter().find(|e| e.key.as_ref() == Some(key)) {
+                if let Some(first) = log
+                    .event_for_key(events, floor, key)
+                    .map_err(|e| Refusal::Rule(e.to_string()))?
+                {
                     // The same key is the same thing said again, or it is
                     // a mistake: it never silently stands for another.
                     if first.card == draft.card && first.kind == draft.kind {
@@ -329,6 +332,9 @@ fn open(prog: &str, log: &Log, args: Args) -> i32 {
     else {
         return fail("--title 必须是非空的单行");
     };
+    if let Err(why) = super::unit::check_roles(args.implementer.as_deref(), &args.review) {
+        return fail(&why);
+    }
     for name in args
         .unit
         .iter()
@@ -341,7 +347,11 @@ fn open(prog: &str, log: &Log, args: Args) -> i32 {
             ));
         }
     }
-    let mut unique = args.review.clone();
+    let mut unique: Vec<_> = args
+        .review
+        .iter()
+        .map(|name| super::unit::canonical_agent(name))
+        .collect();
     unique.sort();
     unique.dedup();
     if unique.len() != args.review.len() {
@@ -382,7 +392,10 @@ fn open(prog: &str, log: &Log, args: Args) -> i32 {
     let mut reused: Option<u64> = None;
     let result = log.append_with_floor(|events, floor| {
         if let Some(key) = &args.key {
-            if let Some(first) = events.iter().find(|e| e.key.as_ref() == Some(key)) {
+            if let Some(first) = log
+                .event_for_key(events, floor, key)
+                .map_err(|e| Refusal::Rule(e.to_string()))?
+            {
                 // The same key is the same card, or it is a mistake.
                 if first.kind != "dispatched" || first.unit != args.unit || first.data != data {
                     return Err(Refusal::Rule(format!(
@@ -390,14 +403,23 @@ fn open(prog: &str, log: &Log, args: Args) -> i32 {
                         first.card.unwrap_or(0)
                     )));
                 }
+                let voided = |e: &super::log::Event| e.card == first.card && e.kind == "voided";
+                let archived = first.card.is_some_and(|n| floor.gone.contains_key(&n));
+                if events.iter().any(voided)
+                    || (archived
+                        && !log
+                            .page(first.seq, 1, voided)
+                            .map_err(|e| Refusal::Rule(e.to_string()))?
+                            .events
+                            .is_empty())
+                {
+                    return Err(Refusal::Rule(format!(
+                        "键 {key} 对应的卡已作废，不能重新立卡"
+                    )));
+                }
                 reused = first.card;
                 return Ok(Vec::new());
             }
-        }
-        // A card that is only in the archive keeps its number and its key.
-        if let Some(archived) = args.key.as_deref().and_then(|key| floor.card_of_key(key)) {
-            reused = Some(archived);
-            return Ok(Vec::new());
         }
         let next = events
             .iter()
@@ -406,7 +428,8 @@ fn open(prog: &str, log: &Log, args: Args) -> i32 {
             .max()
             .unwrap_or(0)
             .max(floor.max_card)
-            + 1;
+            .checked_add(1)
+            .ok_or_else(|| Refusal::Rule("卡号已用尽".into()))?;
         Ok(vec![Draft {
             kind: "dispatched".to_string(),
             card: Some(next),

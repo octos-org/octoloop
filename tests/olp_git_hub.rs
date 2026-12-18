@@ -211,7 +211,7 @@ fn hub_accepts_verified_push_from_assigned_unit_and_logs_board_line() {
 
     let expected = format!(
         "{BOARD}> 单元(m07)·本地复验通过(#1): task/1 @ {} 复验 m07-ver\n",
-        &sha[..12]
+        &sha[..]
     );
     assert_eq!(c.board_text(), expected);
     assert!(stderr(&out).contains("已在黑板登记"), "{}", stderr(&out));
@@ -452,11 +452,11 @@ fn hub_allows_rework_force_push_by_owner() {
 
     let board = c.board_text();
     assert!(
-        board.contains(&format!("task/1 @ {} 复验 m07-ver\n", &first[..12])),
+        board.contains(&format!("task/1 @ {} 复验 m07-ver\n", &first[..])),
         "{board}"
     );
     assert!(
-        board.contains(&format!("task/1 @ {} 复验 m07-ver2\n", &second[..12])),
+        board.contains(&format!("task/1 @ {} 复验 m07-ver2\n", &second[..])),
         "{board}"
     );
 }
@@ -712,7 +712,7 @@ fn hub_reads_the_card_from_an_event_log_and_records_the_push_there() {
         .filter(|l| l.contains("\"pushed\""))
         .collect();
     assert_eq!(pushed.len(), 1, "{events}");
-    assert!(pushed[0].contains(&sha1[..12]) && pushed[0].contains("m07-codex+claude"));
+    assert!(pushed[0].contains(&sha1[..]) && pushed[0].contains("m07-codex+claude"));
     let rendered = Command::new(&bin)
         .args(["olp", "board", "render", log_str])
         .output()
@@ -757,7 +757,7 @@ fn hub_reads_the_card_from_an_event_log_and_records_the_push_there() {
     assert_eq!(pushed.len(), 3, "{events}");
     let said = |e: &serde_json::Value| e["data"]["text"].as_str().unwrap().to_string();
     assert!(said(&pushed[1]).contains(&sha1b[..12]), "{events}");
-    assert!(said(&pushed[2]).contains(&sha1[..12]), "{events}");
+    assert!(said(&pushed[2]).contains(&sha1[..]), "{events}");
     assert_ne!(pushed[0]["key"], pushed[2]["key"]);
 
     // The Markdown board was not written to.
@@ -781,7 +781,7 @@ fn hub_reads_the_card_from_an_event_log_and_records_the_push_there() {
         (Some(1), Some("pending"))
     );
     assert_eq!(item["unit"], "m07");
-    assert_eq!(item["registered"].as_str(), Some(&sha1[..12]));
+    assert_eq!(item["registered"].as_str(), Some(&sha1[..]));
     let out = Command::new(&bin)
         .args([
             "olp",
@@ -796,4 +796,78 @@ fn hub_reads_the_card_from_an_event_log_and_records_the_push_there() {
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(state()["state"], "accepted");
+}
+
+#[test]
+fn official_anti_gravity_aliases_share_a_reviewer_identity() {
+    let c = Cluster::new();
+    std::fs::write(
+        c.board(),
+        "## Active\n### 1. task\nunit: m07\nreview: antigravity-cli\n",
+    )
+    .unwrap();
+    let sha = c.task_branch(1);
+    let out = c.task_push("1", &["--verified-by", "m07-agy"], Some("m07"));
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(c.hub_ref("refs/heads/task/1"), Some(sha));
+}
+
+#[test]
+fn hub_rejects_a_denied_reviewer_even_when_the_host_selects_the_signers() {
+    let c = Cluster::new();
+    let head = c.task_branch(1);
+    for (review, signer) in [
+        ("", "m07-agy"),
+        ("", "m07-claude+m07-agy"),
+        ("review: claude\n", "m07-claude+Antigravity-cli"),
+    ] {
+        let text = format!("## Active\n### 1. test\nunit: m07\n{review}");
+        std::fs::write(c.board(), &text).unwrap();
+        // Use the Git transport directly. Only the hub checks the policy.
+        let out = c
+            .base("git")
+            .env("OLP_UNIT", "m07")
+            .env("OLP_DENY_AGENTS", "agy,")
+            .args([
+                "push",
+                "-o",
+                &format!("olp-verified={head}:{signer}"),
+                "hub",
+                "HEAD:refs/heads/task/1",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{}", stderr(&out));
+        assert!(stderr(&out).contains("OLP_DENY_AGENTS"), "{}", stderr(&out));
+        assert_eq!(c.hub_ref("refs/heads/task/1"), None);
+        assert_eq!(c.board_text(), text);
+    }
+    let out = c.task_push("1", &["--verified-by", "m07-claude"], Some("m07"));
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+#[test]
+fn receive_hook_rejects_duplicate_local_board_bindings() {
+    let c = Cluster::new();
+    c.task_branch(1);
+    for extra in [std::path::PathBuf::new(), c.board()] {
+        let update = |action: &str, value: &std::path::Path| {
+            let out = c
+                .base("git")
+                .arg("--git-dir")
+                .arg(c.hub())
+                .args(["config", "--local", action, "olp.board"])
+                .arg(value)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+        };
+        update("--add", &extra);
+        let out = c.task_push("1", &["--verified-by", "m07-claude"], Some("m07"));
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("olp.board"), "{}", stderr(&out));
+        assert_eq!(c.hub_ref("refs/heads/task/1"), None);
+        assert_eq!(c.board_text(), BOARD);
+        update("--replace-all", &c.board());
+    }
 }

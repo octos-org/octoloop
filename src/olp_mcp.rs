@@ -7,9 +7,8 @@
 //! Transport: newline-delimited JSON-RPC over stdio — the framing rmcp's
 //! TokioChildProcess (the `octos mcp` client) speaks.
 //!
-//! Pure stdlib-Rust (no new crates): stdin lines in, stdout lines out, file
-//! mailbox under `$OLP_MCP_OUTER_ROOT` (default `~/.octos/outer`), audit via
-//! `board_append.sh`.
+//! The native writer fills in the local audit when the optional legacy
+//! board_append.sh hook only forwards it (or is absent).
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -126,6 +125,56 @@ pub struct OlpMcpServer<'a> {
     poll_interval: f64,
 }
 
+/// Publish a complete, durable mailbox entry without replacing another
+/// writer's receipt. A failed archive must never consume either original.
+fn persist_json(path: &std::path::Path, value: &Value) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("缺少信箱目录"))?;
+    let bytes = serde_json::to_vec_pretty(value)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".pending-")
+        .tempfile_in(dir)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    crate::olp::log::sync_dir(dir)?;
+    if std::fs::read(path)? != bytes {
+        return Err(std::io::Error::other("写入后核对失败"));
+    }
+    Ok(())
+}
+
+/// A verified consumed receipt is authoritative. If cleanup fails halfway,
+/// restore the question without overwriting a new file. Pending readers also
+/// consult the receipt, including after a crash between the two removals.
+fn cleanup_pair(
+    question: &std::path::Path,
+    answer: &std::path::Path,
+    payload: &Value,
+    reply: &Value,
+    remove: impl Fn(&std::path::Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    for (path, expected) in [(question, payload), (answer, reply)] {
+        let stored: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        if &stored != expected {
+            return Err(std::io::Error::other("信箱内容已变化，保留原件"));
+        }
+    }
+    remove(question)?;
+    if let Err(err) = remove(answer) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            persist_json(question, payload).map_err(|restore| {
+                std::io::Error::other(format!(
+                    "清理回答失败 ({err})，恢复提问失败 ({restore})，请从 consumed 核对"
+                ))
+            })?;
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 impl<'a> OlpMcpServer<'a> {
     pub fn new(root: &'a std::path::Path, timeout_secs: f64, poll_interval: f64) -> Self {
         let questions_dir = root.join("mcp").join("questions");
@@ -144,34 +193,33 @@ impl<'a> OlpMcpServer<'a> {
         }
     }
 
-    fn board_append(&self, text: &str) {
-        // Audit must never crash the server: missing script / failed spawn
-        // degrade to a silent skip (the Python port logged; stderr is owned
-        // by the MCP client transport, so we stay quiet).
-        let script = self.root.join("board_append.sh");
+    fn board_append(&self, text: &str) -> Result<(), String> {
         let board = self.root.join(BOARD_RELATIVE);
-        if !script.exists() {
-            return;
+        let script = self.root.join("board_append.sh");
+        if !script
+            .try_exists()
+            .map_err(|e| format!("检查审计转发钩子失败: {e}"))?
+        {
+            crate::olp::append::append_entry(&board, None, text.as_bytes().to_vec())
+                .map_err(|(rc, why)| format!("MCP 审计写入失败 (rc={rc}): {why}"))?;
+            return Ok(());
         }
-        let _ = Command::new("bash")
-            .arg(&script)
-            .arg(&board)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write as _;
-                if let Some(stdin) = child.stdin.as_mut() {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-                child.wait()
-            });
+        let forwarded = crate::olp::append::append_with_legacy_hook(&board, text, || {
+            let mut cmd = Command::new("bash");
+            cmd.arg(&script).arg(&board);
+            let result = crate::olp::proc::run(cmd, Some(text.as_bytes()), Duration::from_secs(4));
+            matches!(result, Ok(ref ran) if ran.code == Some(0))
+        })
+        .map_err(|e| format!("MCP 审计写入失败: {e}"))?;
+        if !forwarded {
+            return Err("MCP 审计已写入本地，转发失败或超时，请核对外环收件箱".to_string());
+        }
+        Ok(())
     }
 
     /// Where the unit's hub keeps an event log, a question and how it ended
     /// are also reported there (`olp remote question`), so the outer loop is
-    /// told a question waits. Like the audit, this never fails the call.
+    /// told a question waits. A slow remote never holds up a committed reply.
     fn report(kind: &'static str, id: &str, question: &str) -> Option<std::thread::JoinHandle<()>> {
         if !crate::olp::client::log_mode() {
             return None;
@@ -191,7 +239,8 @@ impl<'a> OlpMcpServer<'a> {
         }))
     }
 
-    fn audit(&self, kind: &str, detail: &str) {
+    fn audit(&self, kind: &str, detail: &str) -> Result<(), String> {
+        let detail = detail.replace(['\r', '\n'], " ");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -212,10 +261,20 @@ impl<'a> OlpMcpServer<'a> {
             kind,
             detail
         );
-        self.board_append(&entry);
+        self.board_append(&entry)
     }
 
     pub fn ask_outer(&self, args: &Value) -> String {
+        self.try_ask_outer(args, &mut Vec::new())
+            .unwrap_or_else(|why| why)
+    }
+
+    fn try_ask_outer(&self, args: &Value, warnings: &mut Vec<String>) -> Result<String, String> {
+        let started = Instant::now();
+        let mut warn = |why: String| {
+            eprintln!("olp-mcp: {why}");
+            warnings.push(why);
+        };
         let get = |key: &str| {
             args.get(key)
                 .and_then(Value::as_str)
@@ -228,18 +287,18 @@ impl<'a> OlpMcpServer<'a> {
         let tried = get("tried");
 
         if tried.is_empty() {
-            self.audit("refusal", "ask_outer rejected: empty tried");
-            return TRIED_REFUSAL.into();
+            self.audit("refusal", "ask_outer rejected: empty tried")?;
+            return Ok(TRIED_REFUSAL.into());
         }
         if ASK_STATE.with(|state| state.get()) >= ASK_QUOTA_PER_SLICE {
             self.audit(
                 "refusal",
                 &format!("ask_outer rejected: quota {ASK_QUOTA_PER_SLICE} exhausted"),
-            );
-            return QUOTA_REFUSAL.into();
+            )?;
+            return Ok(QUOTA_REFUSAL.into());
         }
         if question.is_empty() {
-            return "拒绝:question 为空。".into();
+            return Ok("拒绝:question 为空。".into());
         }
 
         let ask_id = short_uuid();
@@ -252,24 +311,26 @@ impl<'a> OlpMcpServer<'a> {
         // Only a question that reached the mailbox counts against the quota
         // (retrospective #11): a failed delivery is reported at once instead
         // of waiting out the timeout for an answer nobody can give.
-        if let Err(err) = std::fs::write(
-            &question_path,
-            serde_json::to_string_pretty(&payload).unwrap_or_default(),
-        ) {
-            self.audit(
+        if let Err(err) = persist_json(&question_path, &payload) {
+            let mut why = format!(
+                "投递失败:提问没能写进信箱({err}),本次不计入配额。请按黑板既有指导推进,或以 report_blocked 直通落板请求外环介入。"
+            );
+            if let Err(audit) = self.audit(
                 "refusal",
                 &format!(
                     "ask_outer delivery failed: {err} ({})",
                     question_path.display()
                 ),
-            );
-            return format!(
-                "投递失败:提问没能写进信箱({err}),本次不计入配额。请按黑板既有指导推进,或以 report_blocked 直通落板请求外环介入。"
-            );
+            ) {
+                why.push_str(&format!(" 审计也失败了，{audit}"));
+            }
+            return Err(why);
         }
         ASK_STATE.with(|state| state.set(state.get() + 1));
         let detail_head: String = question.chars().take(200).collect();
-        self.audit("ask", &format!("id={ask_id} question={detail_head}"));
+        if let Err(e) = self.audit("ask", &format!("id={ask_id} question={detail_head}")) {
+            warn(format!("提问 {ask_id} 已投递，{e}"));
+        }
         let reported = Self::report("ask", &ask_id, &detail_head);
         // The question's end is reported after the question itself, and
         // on its own time: an answer that is already here is not held
@@ -292,50 +353,58 @@ impl<'a> OlpMcpServer<'a> {
         };
 
         let answer_path = self.answers_dir.join(format!("{ask_id}.json"));
-        let deadline = Instant::now() + Duration::from_secs_f64(self.timeout_secs);
+        let deadline = (Instant::now() + Duration::from_secs_f64(self.timeout_secs))
+            .min(started + Duration::from_secs_f64(ASK_TIMEOUT_CEILING_SECS));
         while Instant::now() < deadline {
             if let Ok(text) = std::fs::read_to_string(&answer_path) {
                 if let Ok(answer) = serde_json::from_str::<Value>(&text) {
-                    let reply = answer
-                        .get("answer")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    self.audit(
+                    let Some(reply) = answer.get("answer").and_then(Value::as_str) else {
+                        return Err(format!("回答 {ask_id} 格式错误，已保留问答原件"));
+                    };
+                    let reply = reply.to_string();
+                    let archive = self.consumed_dir.join(format!("{ts}-{ask_id}.json"));
+                    persist_json(&archive, &json!({"question": payload, "answer": answer}))
+                        .map_err(|e| format!("问答 {ask_id} 归档失败，已保留原件: {e}"))?;
+                    // Nothing after the receipt commit may turn this answer
+                    // into a failed call. Report it even if a hook times out.
+                    close("answer");
+                    if let Err(e) =
+                        cleanup_pair(&question_path, &answer_path, &payload, &answer, |path| {
+                            std::fs::remove_file(path)
+                        })
+                    {
+                        warn(format!("问答 {ask_id} 已归档，清理原件失败: {e}"));
+                    }
+                    if let Err(e) = self.audit(
                         "answer",
                         &format!("id={ask_id} answered ({} chars)", reply.chars().count()),
-                    );
-                    // Archive the consumed pair (S3): questions/ holds only
-                    // unanswered asks; the audit trail keeps full history.
-                    let archive = self.consumed_dir.join(format!("{ts}-{ask_id}.json"));
-                    let _ = std::fs::write(
-                        &archive,
-                        serde_json::to_string_pretty(&json!({
-                            "question": payload, "answer": answer,
-                        }))
-                        .unwrap_or_default(),
-                    );
-                    let _ = std::fs::remove_file(&question_path);
-                    let _ = std::fs::remove_file(&answer_path);
-                    close("answer");
-                    return reply;
+                    ) {
+                        warn(format!("问答 {ask_id} 已归档，{e}"));
+                    }
+                    return Ok(reply);
                 }
             }
             std::thread::sleep(Duration::from_secs_f64(self.poll_interval));
         }
 
-        self.audit(
+        close("timeout");
+        if let Err(e) = self.audit(
             "timeout",
             &format!("id={ask_id} no answer in {:.0}s", self.timeout_secs),
-        );
-        close("timeout");
-        format!(
+        ) {
+            warn(format!("提问 {ask_id} 等待超时，{e}"));
+        }
+        Ok(format!(
             "{DEGRADED_GUIDANCE}\n(已等待 {:.0}s;问询 id: {ask_id})",
             self.timeout_secs
-        )
+        ))
     }
 
     pub fn report_blocked(&self, args: &Value) -> String {
+        self.try_report_blocked(args).unwrap_or_else(|why| why)
+    }
+
+    fn try_report_blocked(&self, args: &Value) -> Result<String, String> {
         let reason = args
             .get("reason")
             .and_then(Value::as_str)
@@ -347,12 +416,12 @@ impl<'a> OlpMcpServer<'a> {
             .unwrap_or_default()
             .trim();
         if reason.is_empty() {
-            return "拒绝:reason 为空。".into();
+            return Ok("拒绝:reason 为空。".into());
         }
         let head: String = reason.chars().take(200).collect();
         let needs_head: String = needs.chars().take(200).collect();
-        self.audit("blocked", &format!("reason={head} needs={needs_head}"));
-        "已直通落板(署名 MCP(ask_outer)),外环会在黑板看到。".into()
+        self.audit("blocked", &format!("reason={head} needs={needs_head}"))?;
+        Ok("已直通落板(署名 MCP(ask_outer))，本地审计已写入 OUTER_LOOP_MCP.md。".into())
     }
 
     pub fn handle_request(&self, request: &Value, asks: &mut usize) -> Option<Value> {
@@ -374,9 +443,10 @@ impl<'a> OlpMcpServer<'a> {
                     .and_then(Value::as_str)
                     .unwrap_or_default();
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let mut warnings = Vec::new();
                 let text = match name {
-                    "ask_outer" => self.ask_outer(&args),
-                    "report_blocked" => self.report_blocked(&args),
+                    "ask_outer" => self.try_ask_outer(&args, &mut warnings),
+                    "report_blocked" => self.try_report_blocked(&args),
                     other => {
                         return Some(json!({
                             "jsonrpc": "2.0", "id": id,
@@ -385,11 +455,15 @@ impl<'a> OlpMcpServer<'a> {
                         }));
                     }
                 };
+                let is_error = text.is_err();
+                let text = text.unwrap_or_else(|why| why);
                 ASK_STATE.with(|state| *asks = state.get());
-                return Some(json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "result": {"content": [{"type": "text", "text": text}], "isError": false},
-                }));
+                let mut result =
+                    json!({"content": [{"type": "text", "text": text}], "isError": is_error});
+                if !warnings.is_empty() {
+                    result["_meta"] = json!({"octoloop/warnings": warnings});
+                }
+                return Some(json!({"jsonrpc": "2.0", "id": id, "result": result}));
             }
             "ping" => json!({}),
             _ if id.is_none() => return None,
@@ -488,4 +562,43 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_cleanup_failure_restores_the_question_without_overwriting_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let q = dir.path().join("question.json");
+        let a = dir.path().join("answer.json");
+        let payload = json!({"question":"help"});
+        let reply = json!({"answer":"ok"});
+        persist_json(&q, &payload).unwrap();
+        persist_json(&a, &reply).unwrap();
+        for replacement in [None, Some(json!({"question":"new"}))] {
+            let err = cleanup_pair(&q, &a, &payload, &reply, |path| {
+                if path == a {
+                    if let Some(new) = &replacement {
+                        persist_json(&q, new)?;
+                    }
+                    return Err(std::io::ErrorKind::PermissionDenied.into());
+                }
+                std::fs::remove_file(path)
+            })
+            .unwrap_err();
+            if replacement.is_some() {
+                assert!(err.to_string().contains("恢复提问失败"));
+            }
+            assert_eq!(
+                serde_json::from_slice::<Value>(&std::fs::read(&q).unwrap()).unwrap(),
+                replacement.as_ref().unwrap_or(&payload).clone()
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&std::fs::read(&a).unwrap()).unwrap(),
+                reply
+            );
+        }
+    }
 }

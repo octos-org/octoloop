@@ -84,18 +84,72 @@ fn heartbeat_path(unit: &str) -> PathBuf {
     units_dir().join("heartbeat").join(format!("{unit}.json"))
 }
 
-/// Reason message used across layers when `agy` (Antigravity) is rejected as an
-/// OctoLoop inner loop (Google Antigravity consumer ToS Section 6).
-pub const DISALLOWED_AGY_MSG: &str =
-    "禁止将 agy 作为内环使用(违反 Antigravity 消费级服务条款);请改用其他内环或 API Key";
+/// Agent names are distinct from unit ids. Treat the CLI's aliases as
+/// one identity for both policy and reviewer capability checks.
+pub(super) fn canonical_agent(name: &str) -> &str {
+    let name = name.trim();
+    if ["agy", "antigravity", "antigravity-cli"]
+        .iter()
+        .any(|alias| name.eq_ignore_ascii_case(alias))
+    {
+        "agy"
+    } else {
+        name
+    }
+}
 
-/// True when `kind` refers to Antigravity (`agy` / `antigravity` / `antigravity-cli`),
-/// which is prohibited from being orchestrated as an OctoLoop inner-loop agent.
+pub const DENIED_AGENT: &str = "项目策略 OLP_DENY_AGENTS 已禁用该内环";
+
+/// Compatibility for clients that display the former diagnostic.
+#[deprecated(note = "Use DENIED_AGENT after checking is_disallowed_inner_agent")]
+pub const DISALLOWED_AGY_MSG: &str = DENIED_AGENT;
+
+fn denied_names(names: &str) -> impl Iterator<Item = &str> {
+    names
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
+/// Reject invalid policy syntax before any scheduling or host action. An
+/// invalid configuration is not a ban attributed to the selected agent.
+pub fn validate_agent_policy() -> Result<(), String> {
+    let names = match std::env::var("OLP_DENY_AGENTS") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return Ok(()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("OLP_DENY_AGENTS 配置错误，需要 UTF-8 文本".into());
+        }
+    };
+    for name in denied_names(&names) {
+        if !is_unit(&name.to_ascii_lowercase()) {
+            return Err(format!(
+                "OLP_DENY_AGENTS 配置错误，非法名称 {name:?}。用逗号分隔执行器名称，每项以字母开头，只能包含英文字母、数字和连字符，最多 32 字节"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Match explicit exclusions only. Call validate_agent_policy at the
+/// command boundary so a malformed list cannot authorize an operation.
 pub fn is_disallowed_inner_agent(kind: &str) -> bool {
-    matches!(
-        kind.trim().to_ascii_lowercase().as_str(),
-        "agy" | "antigravity" | "antigravity-cli"
-    )
+    std::env::var("OLP_DENY_AGENTS").is_ok_and(|names| {
+        denied_names(&names)
+            .any(|name| canonical_agent(kind).eq_ignore_ascii_case(canonical_agent(name)))
+    })
+}
+
+pub(super) fn check_roles(implementer: Option<&str>, review: &[String]) -> Result<(), String> {
+    validate_agent_policy()?;
+    if let Some(kind) = implementer
+        .into_iter()
+        .chain(review.iter().map(String::as_str))
+        .find(|kind| is_disallowed_inner_agent(kind))
+    {
+        return Err(format!("{kind}: {DENIED_AGENT}"));
+    }
+    Ok(())
 }
 
 /// Lowercase letter first, then lowercase letters, digits, hyphens; 32 at most.
@@ -503,9 +557,10 @@ const TOOL_DIRS: [&str; 5] = [
 ];
 /// kind, env override, status command. Only the yes/no answer is kept:
 /// `claude auth status` also prints the account, which never leaves the unit.
-const REVIEWERS: [(&str, &str, [&str; 2]); 2] = [
+const REVIEWERS: [(&str, &str, [&str; 2]); 3] = [
     ("claude", "OLP_CLAUDE", ["auth", "status"]),
     ("codex", "OLP_CODEX", ["login", "status"]),
+    ("agy", "OLP_AGY", ["login", "--status"]),
 ];
 
 fn find_tool(kind: &str, override_env: &str) -> Option<PathBuf> {
@@ -538,9 +593,14 @@ fn reviewer_status() -> Vec<Value> {
             };
             let mut cmd = Command::new(exe);
             cmd.args(args);
-            let Ok(ran) = run_for(cmd, Duration::from_secs(20)) else {
+            let Ok(ran) = run_for(cmd, super::proc::cmd_limit(Duration::from_secs(20))) else {
                 return json!({"kind": kind, "installed": true, "logged_in": null});
             };
+            // agy documents 0 and 1 only. Old versions and unrelated
+            // process errors must not be misreported as a logged out user.
+            if *kind == "agy" && !matches!(ran.code, Some(0 | 1)) {
+                return json!({"kind": kind, "installed": true, "logged_in": null});
+            }
             let mut logged_in = ran.code == Some(0);
             if *kind == "claude" {
                 if let Ok(Value::Object(doc)) = serde_json::from_str::<Value>(&ran.stdout) {
@@ -598,7 +658,14 @@ struct Agent {
 
 /// The inner loops herdr knows on this machine, or why it could not say.
 fn inner_agents() -> Result<Vec<Agent>, String> {
-    let result = herdr_json(&["agent", "list"])?;
+    inner_agents_on(None)
+}
+
+fn inner_agents_on(machine: Option<&str>) -> Result<Vec<Agent>, String> {
+    let result = match machine {
+        Some(host) => herdr_json(&["--machine", host, "agent", "list"])?,
+        None => herdr_json(&["agent", "list"])?,
+    };
     let word = |a: &Value, key: &str, default: &str| {
         a.get(key)
             .and_then(Value::as_str)
@@ -622,13 +689,25 @@ fn inner_agents() -> Result<Vec<Agent>, String> {
         .unwrap_or_default())
 }
 
-/// Look up the agent kind running in `pane` via `herdr agent list`, if known.
-pub(super) fn pane_agent_kind(pane: &str) -> Option<String> {
-    inner_agents()
-        .ok()?
-        .into_iter()
-        .find(|a| a.pane == pane)
-        .map(|a| a.kind)
+pub(super) fn has_agent_exclusions() -> bool {
+    std::env::var("OLP_DENY_AGENTS").is_ok_and(|names| denied_names(&names).next().is_some())
+}
+
+/// Check the actual recipient immediately before a wake. Under an active
+/// exclusion policy, failure to identify the pane cannot authorize typing.
+pub(super) fn denied_pane(machine: Option<&str>, pane: &str) -> Option<String> {
+    if !has_agent_exclusions() {
+        return None;
+    }
+    let Ok(agents) = inner_agents_on(machine) else {
+        return Some("unknown".into());
+    };
+    let mut found = agents.iter().filter(|a| a.pane == pane);
+    let kind = found.next().map(|a| a.kind.trim()).unwrap_or("unknown");
+    if found.next().is_some() || kind.is_empty() || kind.eq_ignore_ascii_case("unknown") {
+        return Some("unknown".into());
+    }
+    is_disallowed_inner_agent(kind).then(|| kind.to_owned())
 }
 
 fn check_agent(agents: &Result<Vec<Agent>, String>) -> Check {
@@ -646,7 +725,7 @@ fn check_agent(agents: &Result<Vec<Agent>, String>) -> Check {
             }
             if usable.is_empty() {
                 if saw_disallowed {
-                    (false, DISALLOWED_AGY_MSG.to_string())
+                    (false, DENIED_AGENT.to_string())
                 } else {
                     (false, "herdr 里没有内环".to_string())
                 }
@@ -829,9 +908,50 @@ fn codex_standard(argv: &[String]) -> bool {
     seen_bypass
 }
 
-/// From the launch flags of a Claude Code, Codex or Kimi Code process; `None`
-/// when the flags say nothing or conflict (config file decides). `agy` is
-/// explicitly disallowed as an inner loop and never treated as `full`.
+/// Inspect launch flags only. A supported agent does not imply full access.
+/// For agy a prompt or a settings file could contain a flag as data. Accept
+/// only a small unambiguous launch grammar, and never infer permissions from
+/// the agent name or from the success of a login.
+fn agy_access(argv: &[String]) -> Option<bool> {
+    let (exe, args) = argv.split_first()?;
+    if canonical_agent(exe.rsplit('/').next()?) != "agy" {
+        return None;
+    }
+    let mut full = None;
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let (flag, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(k, v)| (k, Some(v)));
+        match (flag, inline) {
+            ("--sandbox", None | Some("true"))
+            | ("--dangerously-skip-permissions", Some("false")) => return Some(false),
+            ("--dangerously-skip-permissions", None | Some("true")) => full = Some(true),
+            ("--sandbox", Some("false"))
+            | ("--new-project" | "--continue" | "-c", None | Some("true" | "false")) => (),
+            (
+                "--model" | "--effort" | "--agent" | "--conversation" | "--resume" | "-r"
+                | "--project" | "--add-dir" | "--log-file" | "--mode",
+                _,
+            ) => {
+                let value = inline.or_else(|| args.next())?;
+                if value.is_empty() || value.starts_with('-') {
+                    return None;
+                }
+                if flag == "--mode" {
+                    match value {
+                        "auto" => (),
+                        "plan" | "accept-edits" => return Some(false),
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+    full
+}
+
 fn full_access_flags(kind: &str, argv: &[String], strict_codex: bool) -> Option<bool> {
     let has = |flag: &str| argv.iter().any(|a| a == flag);
     let value_of = |names: &[&str], long: &str| {
@@ -843,7 +963,8 @@ fn full_access_flags(kind: &str, argv: &[String], strict_codex: bool) -> Option<
             }
         })
     };
-    match kind {
+    match canonical_agent(kind) {
+        "agy" => agy_access(argv),
         "claude" => {
             if has("--dangerously-skip-permissions") {
                 return Some(true);
@@ -1313,7 +1434,7 @@ fn proc_base_name(p: &Value) -> Option<&str> {
 
 fn matches_proc_name(kind: &str, name: &str) -> bool {
     let base = name.rsplit('/').next().unwrap_or(name);
-    if name == kind || base == kind {
+    if name == kind || canonical_agent(base) == canonical_agent(kind) {
         return true;
     }
     match kind {
@@ -1347,7 +1468,7 @@ fn find_agent_proc<'a>(kind: &str, procs: &'a [Value]) -> Option<&'a Value> {
     None
 }
 
-/// Launch permission of each Claude Code / Codex / Kimi Code / Pi inner loop,
+/// Launch permission of each supported inner loop,
 /// read from the pane's foreground process (or launch record for Pi).
 fn agent_permissions(agents: &[Agent], strict_codex: bool) -> Vec<(String, String, Option<bool>)> {
     let ok_ext = allowlist_or_default("PI_OK_EXT", &DEFAULT_PI_OK_EXT);
@@ -1356,7 +1477,12 @@ fn agent_permissions(agents: &[Agent], strict_codex: bool) -> Vec<(String, Strin
     let agent_dir = pi_agent_dir();
     agents
         .iter()
-        .filter(|a| matches!(a.kind.as_str(), "claude" | "codex" | "kimi" | "pi"))
+        .filter(|a| {
+            matches!(
+                canonical_agent(&a.kind),
+                "claude" | "codex" | "kimi" | "pi" | "agy"
+            )
+        })
         .map(|a| {
             if a.pane.is_empty() {
                 // An inner loop herdr cannot place in a pane is not verified: fail closed.
@@ -2034,8 +2160,7 @@ fn evaluate_at(dir: &Path, row: &Row, now: f64, stale_after: u64) -> Health {
             ));
         }
     }
-    // Defense against older nodes that still report `agy` in `agents`: if
-    // every reported agent is disallowed, mark the unit degraded/not dispatchable.
+    // Older nodes might not enforce the hub’s executor exclusions.
     let reported_agents = list(&beat, "agents");
     if !reported_agents.is_empty()
         && reported_agents.iter().all(|a| {
@@ -2044,7 +2169,7 @@ fn evaluate_at(dir: &Path, row: &Row, now: f64, stale_after: u64) -> Health {
                 .is_some_and(is_disallowed_inner_agent)
         })
     {
-        reasons.push(DISALLOWED_AGY_MSG.to_string());
+        reasons.push(DENIED_AGENT.to_string());
     }
     // A unit that is a whole cluster cannot take a card with nobody to
     // give it to, or with nobody hosting.
@@ -2155,6 +2280,16 @@ pub fn report_at(dir: &Path, stale_after: u64) -> Vec<Value> {
                 "agents": of("agents"),
                 "reviewers": of("reviewers"),
             });
+            if let Some(agents) = record["agents"].as_array_mut() {
+                for agent in agents {
+                    if agent["kind"]
+                        .as_str()
+                        .is_some_and(is_disallowed_inner_agent)
+                    {
+                        agent["permission"] = json!("disallowed");
+                    }
+                }
+            }
             if let Some(cluster) = beat.and_then(|b| b.get("cluster")) {
                 record["cluster"] = cluster.clone();
             }
@@ -2462,6 +2597,15 @@ pub fn run(argv: &[String]) -> i32 {
         println!("{USAGE}");
         return 0;
     }
+    if matches!(
+        action,
+        "heartbeat" | "panes" | "receive" | "status" | "check"
+    ) {
+        if let Err(why) = validate_agent_policy() {
+            eprintln!("olp unit: {why}");
+            return USAGE_CODE;
+        }
+    }
     let result = match action {
         "register" => register(rest),
         "set-state" => set_state(rest),
@@ -2680,58 +2824,76 @@ mod tests {
     }
 
     #[test]
-    fn agy_is_disallowed_as_inner_agent_and_never_full() {
-        for kind in [
-            "agy",
-            "AGY",
-            " agy ",
-            "antigravity",
-            "Antigravity",
-            "antigravity-cli",
+    fn agy_access_requires_unambiguous_launch_flags() {
+        for flags in [
+            &[
+                "agy",
+                "--project",
+                "sample",
+                "--add-dir=docs",
+                "--log-file",
+                "/tmp/log",
+                "--mode=auto",
+                "--dangerously-skip-permissions=true",
+            ][..],
+            &[
+                "agy",
+                "--project=one",
+                "--add-dir",
+                "src",
+                "--add-dir",
+                "docs",
+                "--log-file=/tmp/log",
+                "--mode",
+                "auto",
+                "--dangerously-skip-permissions",
+            ],
         ] {
-            assert!(is_disallowed_inner_agent(kind), "should disallow {kind:?}");
+            assert_eq!(agy_access(&s(flags)), Some(true));
         }
-        for ok in ["claude", "codex", "kimi", "pi", "octoscode", ""] {
-            assert!(!is_disallowed_inner_agent(ok), "should allow {ok:?}");
+        for flag in ["--sandbox=true", "--mode=plan", "--mode=accept-edits"] {
+            assert_eq!(
+                agy_access(&s(&["agy", "--dangerously-skip-permissions", flag])),
+                Some(false)
+            );
         }
-        assert_eq!(
-            full_access_flags("agy", &s(&["agy", "--dangerously-skip-permissions"]), false),
-            None
-        );
-        assert_eq!(
-            full_access_flags(
-                "antigravity",
-                &s(&["antigravity", "--dangerously-skip-permissions"]),
-                false
-            ),
-            None
-        );
-        // check_agent rejects agy-only and excludes agy when paired with a usable inner loop.
-        let (ok, detail) = check_agent(&Ok(vec![Agent {
-            kind: "agy".into(),
-            status: "idle".into(),
-            pane: "w1:p1".into(),
-        }]));
-        assert!(!ok);
-        assert!(detail.contains("禁止将 agy 作为内环使用"), "{detail}");
-
-        let (ok, detail) = check_agent(&Ok(vec![
-            Agent {
-                kind: "agy".into(),
-                status: "idle".into(),
-                pane: "w1:p1".into(),
-            },
-            Agent {
-                kind: "codex".into(),
-                status: "working".into(),
-                pane: "w1:p2".into(),
-            },
-        ]));
-        assert!(ok, "{detail}");
-        assert!(
-            detail.contains("codex") && !detail.contains("agy"),
-            "{detail}"
-        );
+        for flag in [
+            "--project=",
+            "--mode=other",
+            "--prompt=--dangerously-skip-permissions",
+            "--log-file=--dangerously-skip-permissions",
+        ] {
+            assert_eq!(agy_access(&s(&["agy", flag])), None);
+        }
+        for kind in ["agy", "AGY", " antigravity ", "antigravity-cli"] {
+            assert_eq!(canonical_agent(kind), "agy");
+            assert_eq!(
+                full_access_flags(
+                    kind,
+                    &s(&["/bin/agy", "--dangerously-skip-permissions"]),
+                    false
+                ),
+                Some(true)
+            );
+            assert_eq!(
+                full_access_flags(
+                    kind,
+                    &s(&["agy", "--dangerously-skip-permissions", "--sandbox"]),
+                    false
+                ),
+                Some(false)
+            );
+            for args in [
+                &["agy"][..],
+                &["agy", "--mode", "auto"],
+                &["agy", "-p", "--dangerously-skip-permissions"],
+                &["agy", "--settings", "--dangerously-skip-permissions"],
+                &["agy", "--model", "--dangerously-skip-permissions"],
+            ] {
+                assert_eq!(full_access_flags(kind, &s(args), false), None);
+            }
+        }
+        assert_eq!(canonical_agent("agy-test"), "agy-test");
     }
 
     #[test]
@@ -3085,9 +3247,8 @@ mod tests {
         assert!(!rows[0].attention);
         assert_eq!(rows[1].permission, "sandboxed");
         assert!(rows[1].attention);
-        // Even while working, agy is flagged disallowed + attention=true.
-        assert_eq!(rows[2].permission, "disallowed");
-        assert!(rows[2].attention);
+        assert_eq!(rows[2].permission, "unknown");
+        assert!(!rows[2].attention);
         assert_eq!(rows[3].permission, "unknown");
         assert!(rows[3].attention);
         assert_eq!(rows[4].permission, "full");

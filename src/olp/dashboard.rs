@@ -184,6 +184,9 @@ pub struct Snapshot {
     pub cards: Vec<CardView>,
     pub events: Vec<EventEntry>,
     pub metrics: DashboardMetrics,
+    pub storage: super::log::Storage,
+    /// Last activity of the inbox card that has been quiet the longest.
+    pub oldest_inbox_activity_at: Option<String>,
 }
 
 #[derive(Clone)]
@@ -666,11 +669,12 @@ fn card_parent(card_events: &[&Event]) -> Option<u64> {
 
 /// Build the full panoramic snapshot without writing anything to disk.
 pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
-    let events = Log::at(&cfg.log_dir)
-        .history_readonly()
+    let (events, storage) = Log::at(&cfg.log_dir)
+        .monitored(true)
         .map_err(|e| format!("读取事件日志失败: {e}"))?;
 
-    let head_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    let head_seq = storage.head_seq;
+    let mut oldest_inbox_activity = None;
 
     // Group events by card number for timeline & per-card metadata.
     let mut by_card: BTreeMap<u64, Vec<&Event>> = BTreeMap::new();
@@ -767,7 +771,15 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
 
         counts.total_cards += 1;
         match state.partition {
-            Partition::Inbox => counts.inbox += 1,
+            Partition::Inbox => {
+                counts.inbox += 1;
+                if let Some(at) = last.and_then(|e| e.occurred_at()) {
+                    oldest_inbox_activity = Some(
+                        oldest_inbox_activity
+                            .map_or(at, |prior: chrono::DateTime<Utc>| prior.min(at)),
+                    );
+                }
+            }
             Partition::Working => counts.working += 1,
             Partition::Snoozed => counts.snoozed += 1,
             Partition::Settled => counts.settled += 1,
@@ -892,6 +904,9 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
         units,
         cards: cards_out,
         events: recent_events,
+        storage,
+        oldest_inbox_activity_at: oldest_inbox_activity
+            .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Millis, true)),
         metrics: DashboardMetrics {
             summary,
             by_unit,
@@ -1593,6 +1608,11 @@ pub fn run(argv: &[String]) -> i32 {
         }
     };
 
+    if let Err(why) = super::unit::validate_agent_policy() {
+        eprintln!("{PROG}: {why}");
+        return 2;
+    }
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1916,6 +1936,13 @@ mod tests {
             "build_snapshot must never create events.lock"
         );
         assert_eq!(snap.head_seq, 3);
+        assert_eq!(snap.storage.head_seq, 3);
+        assert_eq!(snap.storage.active_events, 3);
+        assert_eq!(snap.storage.active_bytes, snap.storage.segment_bytes);
+        assert!(snap.storage.active_bytes > 0);
+        assert_eq!(snap.storage.base_bytes, 0);
+        assert_eq!(snap.storage.last_compaction_at, None);
+        assert!(snap.oldest_inbox_activity_at.is_some());
         assert_eq!(snap.outer.agent, "hub");
         assert_eq!(snap.outer.source, "log");
         assert_eq!(snap.outer.pid, None);

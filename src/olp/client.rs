@@ -1,4 +1,4 @@
-//! The unit's side of the event log: `octoscode olp remote ack | progress |
+//! The unit's side of the event log: `octoloop remote ack | progress |
 //! mirror` when the unit's configuration says its hub keeps an event log
 //! (`store = log` in `unit.conf`, or `OLP_STORE=log`). Each sends one
 //! request to the hub's forced command (`remote serve-log`), which decides
@@ -268,9 +268,9 @@ pub fn unit_name(hub: Option<&String>, unit: Option<&String>) -> Result<String, 
 }
 
 const ACK_USAGE: &str =
-    "用法: octoscode olp remote ack <N> <done|wontdo|blocked> <说明…> [--fail-on-blocked]";
-const PROGRESS_USAGE: &str = "用法: octoscode olp remote progress <N> claimed | review <轮次> | rework <轮次> [说明…]\n      (另有 undelivered:值守进程报告窗格没有接住卡,一般不用手工发)";
-const MIRROR_USAGE: &str = "用法: octoscode olp remote mirror [--to <Markdown 文件>]";
+    "用法: octoloop remote ack <N> <done|wontdo|blocked> <说明…> [--fail-on-blocked]";
+const PROGRESS_USAGE: &str = "用法: octoloop remote progress <N> claimed | review <轮次> | rework <轮次> [说明…]\n      (另有 undelivered:值守进程报告窗格没有接住卡,一般不用手工发)";
+const MIRROR_USAGE: &str = "用法: octoloop remote mirror [--to <Markdown 文件>]";
 
 /// `olp remote ack` on the event-log channel.
 pub fn ack(argv: &[String]) -> i32 {
@@ -364,7 +364,7 @@ pub fn progress(argv: &[String]) -> i32 {
     deliver(prog, &link, &full, &text)
 }
 
-const USAGE_USAGE: &str = "用法: octoscode olp remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>] [--key <键>]\n      办一张卡用了多少,由办卡的一方自报;至少给一个数。同一张卡可以报多次,hub 的指标把它们加起来。知道才报,不要估。";
+const USAGE_USAGE: &str = "用法: octoloop remote usage <N> [--in <输入 token>] [--out <输出 token>] [--cost <美元>] [--seconds <秒>] [--model <模型>] [--key <键>]\n      办一张卡用了多少,由办卡的一方自报;至少给一个数。同一张卡可以报多次,hub 的指标把它们加起来。知道才报,不要估。";
 
 fn format_usage_key(unit: &str, card: &str, raw: &str) -> Result<String, String> {
     if raw.is_empty() {
@@ -587,7 +587,7 @@ pub fn usage(argv: &[String]) -> i32 {
     }
 }
 
-const QUESTION_USAGE: &str = "用法: octoscode olp remote question ask <提问id> <问题…> | answer <提问id> | timeout <提问id>\n      (内环用 ask_outer 提问时由提问服务自动上报,一般不用手工发)";
+const QUESTION_USAGE: &str = "用法: octoloop remote question ask <提问id> <问题…> | answer <提问id> | timeout <提问id>\n      (内环用 ask_outer 提问时由提问服务自动上报,一般不用手工发)";
 
 /// `olp remote question`: tell the hub's log that an inner loop asked the
 /// outer loop something, or how that question ended.
@@ -877,17 +877,13 @@ fn type_in(pane: &str, sentence: &str) -> Prompted {
     Prompted::Stalled
 }
 
-fn disallowed_pane_kind(pane: &str) -> Option<String> {
-    super::unit::pane_agent_kind(pane).filter(|kind| super::unit::is_disallowed_inner_agent(kind))
-}
-
 /// Says a sentence to the pane: by herdr when it follows the agent there;
 /// with `--typed`, typed in when herdr refuses and the pane is not blocked.
 fn say(pane: &str, sentence: &str, typed: bool, ready: bool) -> Option<Prompted> {
-    if let Some(kind) = disallowed_pane_kind(pane) {
+    if let Some(kind) = super::unit::denied_pane(None, pane) {
         eprintln!(
             "olp remote watch: 拒绝向窗格 {pane} ({kind}) 投递 — {}",
-            super::unit::DISALLOWED_AGY_MSG
+            super::unit::DENIED_AGENT
         );
         return Some(Prompted::Refused);
     }
@@ -919,8 +915,8 @@ fn agent_status(pane: &str) -> String {
         })
         .unwrap_or_else(|| "unknown".to_string())
 }
-const INBOX_USAGE: &str = "用法: octoscode olp remote inbox [<窗格>]";
-const WATCH_USAGE: &str = "用法: octoscode olp remote watch <窗格> [--once] [--interval 秒] [--renudge 秒] [--retry 秒] [--follow-up 秒] [--idle-wait 秒] [--typed] [--notify 命令]\n      octoscode olp remote watch --notify <命令> [--once] [--interval 秒] [--follow-up 秒]";
+const INBOX_USAGE: &str = "用法: octoloop remote inbox [<窗格>]";
+const WATCH_USAGE: &str = "用法: octoloop remote watch <窗格> [--once] [--interval 秒] [--renudge 秒] [--retry 秒] [--follow-up 秒] [--idle-wait 秒] [--typed] [--notify 命令]\n      octoloop remote watch --notify <命令> [--once] [--interval 秒] [--follow-up 秒]";
 
 fn needs_log(prog: &str) -> bool {
     if log_mode() {
@@ -1004,7 +1000,7 @@ fn with_next_steps(report: &mut serde_json::Value) {
             continue;
         };
         let mut next = serde_json::json!({
-            "ack": format!("octoscode olp remote ack {n} done|wontdo|blocked <说明>"),
+            "ack": format!("octoloop remote ack {n} done|wontdo|blocked <说明>"),
         });
         if card.get("returned").is_some() {
             next["rework"] = serde_json::json!(
@@ -1025,13 +1021,13 @@ fn with_next_steps(report: &mut serde_json::Value) {
             continue;
         };
         let mut next = serde_json::json!({
-            "claim": format!("octoscode olp remote progress {n} claimed"),
-            "ack": format!("octoscode olp remote ack {n} done|wontdo|blocked <说明>"),
+            "claim": format!("octoloop remote progress {n} claimed"),
+            "ack": format!("octoloop remote ack {n} done|wontdo|blocked <说明>"),
             // Optional, and only what the agent knows: never an estimate.
-            "usage": format!("octoscode olp remote usage {n} --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)"),
+            "usage": format!("octoloop remote usage {n} --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)"),
         });
         if item.get("body").is_none() {
-            next["read"] = serde_json::json!("octoscode olp remote mirror");
+            next["read"] = serde_json::json!("octoloop remote mirror");
         }
         // A card that names who implements and who reviews is not for the
         // woken agent to do itself: it hosts the unit's inner loops.
@@ -1050,7 +1046,7 @@ fn with_next_steps(report: &mut serde_json::Value) {
                 }
             };
             next["host"] = serde_json::json!(format!(
-                "这张卡指定了实现方 {}、复验方 {}:你是单元主持,不要自己实现。按 $(cat ~/.octos/outer/octoscode-home)/skills/octoloop/AGENTS.md 的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoscode olp repo push {n} --verified-by <单元号>-<复验方>+<复验方>,再回执",
+                "这张卡指定了实现方 {}、复验方 {}:你是单元主持,不要自己实现。按 OctoLoop 上岗卡（项目 AGENTS.md 或已安装的 OctoLoop 规程）的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoloop repo push {n} --verified-by <单元号>-<复验方>+<复验方>,再回执",
                 named(implementer),
                 named(&review.join("、")),
             ));
@@ -1076,14 +1072,14 @@ fn with_next_steps(report: &mut serde_json::Value) {
 /// The one sentence a pane is woken with. It carries no card content: the
 /// inbox is where the card is, this only says to look.
 pub fn wake_sentence(pane: &str) -> String {
-    format!("有新派卡,请执行:octoscode olp remote inbox {pane},再按输出里的 next 领取、办理、回执")
+    format!("有新派卡,请执行:octoloop remote inbox {pane},再按输出里的 next 领取、办理、回执")
 }
 
 /// What the watcher types into a pane that sits idle on claimed cards.
 /// Fixed but for the numbers: nothing of the cards' text.
 pub fn follow_up_sentence(pane: &str, cards: &[String]) -> String {
     format!(
-        "已领取的卡 #{} 还没有回执,而这个窗格已经空闲:请接着办理(卡的全文在 octoscode olp remote inbox {pane} 输出的 held 里);办完或办不了都要回执(octoscode olp remote ack <N> done|blocked <说明>)",
+        "已领取的卡 #{} 还没有回执,而这个窗格已经空闲:请接着办理(卡的全文在 octoloop remote inbox {pane} 输出的 held 里);办完或办不了都要回执(octoloop remote ack <N> done|blocked <说明>)",
         cards.join("、#")
     )
 }
@@ -1092,7 +1088,7 @@ pub fn follow_up_sentence(pane: &str, cards: &[String]) -> String {
 /// for the numbers: the reason is in the inbox, not here.
 pub fn returned_sentence(pane: &str, cards: &[String]) -> String {
     format!(
-        "卡 #{} 被外环打回:请执行 octoscode olp remote inbox {pane},打回的说明在输出的 held 里该卡的 returned.text;按说明返工后重新回执(octoscode olp remote ack <N> done|blocked <说明>)",
+        "卡 #{} 被外环打回:请执行 octoloop remote inbox {pane},打回的说明在输出的 held 里该卡的 returned.text;按说明返工后重新回执(octoloop remote ack <N> done|blocked <说明>)",
         cards.join("、#")
     )
 }
@@ -1101,8 +1097,8 @@ pub fn returned_sentence(pane: &str, cards: &[String]) -> String {
 fn notice(kind: &str, cards: &[String], pane: Option<&str>) -> String {
     let numbers = cards.join("、#");
     let inbox = match pane {
-        Some(pane) => format!("octoscode olp remote inbox {pane}"),
-        None => "octoscode olp remote inbox".to_string(),
+        Some(pane) => format!("octoloop remote inbox {pane}"),
+        None => "octoloop remote inbox".to_string(),
     };
     match kind {
         "new" => format!("有新派卡 #{numbers}:执行 {inbox} 查看(items),按 next 领取、办理、回执"),
@@ -1237,6 +1233,10 @@ pub fn watch(argv: &[String]) -> i32 {
             return 2;
         }
     };
+    if let Err(why) = super::unit::validate_agent_policy() {
+        eprintln!("{prog}: {why}");
+        return 2;
+    }
     if pane.is_some_and(|p| !super::card::is_pane(p)) || !needs_log(prog) {
         eprintln!("{WATCH_USAGE}");
         return 2;
@@ -1249,6 +1249,7 @@ pub fn watch(argv: &[String]) -> i32 {
         }
     };
     let state_path = std::env::var_os("OLP_WATCH_STATE")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|home| {
@@ -1264,19 +1265,29 @@ pub fn watch(argv: &[String]) -> i32 {
         return 2;
     };
     if let Some(p) = pane {
-        if let Some(kind) = disallowed_pane_kind(p) {
+        if let Some(kind) = super::unit::denied_pane(None, p) {
             eprintln!(
                 "{prog}: 窗格 {p} 运行着 {kind} — {}",
-                super::unit::DISALLOWED_AGY_MSG
+                super::unit::DENIED_AGENT
             );
             return 2;
         }
     }
+    let (_lock, state_path, mut st) = match super::watcher::claim::<WatchState>(&state_path) {
+        Ok(v) => v,
+        Err(e) => return super::watcher::report_error(e),
+    };
+    let lease = match super::watcher::Lease::start(
+        "remote",
+        &link.unit,
+        None,
+        &(pane, super::watcher::target(&state_path)),
+        once,
+    ) {
+        Ok(v) => v,
+        Err(e) => return super::watcher::report_error(e),
+    };
     loop {
-        let mut st: WatchState = std::fs::read_to_string(&state_path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
         match pending(&link, pane.map(String::as_str)) {
             Err((_, why)) => eprintln!("{prog}: {why}(下一轮再试)"),
             Ok(report) => 'round: {
@@ -1341,9 +1352,8 @@ pub fn watch(argv: &[String]) -> i32 {
                     }
                 }
                 let Some(pane) = pane else {
-                    let text = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());
-                    if let Err(e) = replace(&state_path, &text) {
-                        eprintln!("{prog}: 记不下已通知的卡 {}: {e}", state_path.display());
+                    if let Err(e) = super::watcher::checkpoint(&state_path, &st) {
+                        return super::watcher::report_error(e);
                     }
                     break 'round;
                 };
@@ -1382,13 +1392,13 @@ pub fn watch(argv: &[String]) -> i32 {
                         Some(reply) => {
                             if reply.code == 0 {
                                 println!("已向 hub 报告:#{card} 提醒了 {times} 次仍未领取");
+                                st.reported.insert(card);
                             } else {
                                 eprintln!(
                                     "{prog}: hub 没有收下 #{card} 的送达失败报告: {}",
                                     reply.stderr
                                 );
                             }
-                            st.reported.insert(card);
                         }
                         None => eprintln!("{prog}: 没有连上 hub,送达失败的报告下一轮再发"),
                     }
@@ -1404,7 +1414,7 @@ pub fn watch(argv: &[String]) -> i32 {
                         } else {
                             renudge
                         };
-                        now() >= at.unsigned_abs() + after
+                        now() >= at.unsigned_abs().saturating_add(after)
                     })
                 });
                 let timeout = (idle_wait * 1000).to_string();
@@ -1589,16 +1599,17 @@ pub fn watch(argv: &[String]) -> i32 {
                         }
                     }
                 }
-                let text = serde_json::to_string(&st).unwrap_or_else(|_| "{}".to_string());
-                if let Err(e) = replace(&state_path, &text) {
-                    eprintln!("{prog}: 记不下已提醒的卡 {}: {e}", state_path.display());
+                if let Err(e) = super::watcher::checkpoint(&state_path, &st) {
+                    return super::watcher::report_error(e);
                 }
             }
         }
         if once {
             return 0;
         }
-        std::thread::sleep(std::time::Duration::from_secs(interval.max(1)));
+        if lease.wait(std::time::Duration::from_secs(interval.max(1))) {
+            return 0;
+        }
     }
 }
 
