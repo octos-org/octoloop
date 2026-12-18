@@ -622,7 +622,7 @@ pub fn run(argv: &[String]) -> i32 {
             if pane.is_some_and(|p| !super::card::is_pane(p)) {
                 return refuse("窗格标识不合法");
             }
-            let events = match log.read() {
+            let (events, floor, _) = match log.snapshot() {
                 Ok(events) => events,
                 Err(e) => {
                     eprintln!("olp-hub: {e}");
@@ -641,10 +641,18 @@ pub fn run(argv: &[String]) -> i32 {
             let tuning = json!({
                 "follow_up_after": super::tune::value_for(&events, "follow_up_after", &unit),
             });
-            println!(
-                "{}",
-                json!({ "unit": unit, "items": items, "held": held, "tuning": tuning })
-            );
+            let mut report = json!({"unit": unit, "items": items, "held":held,"tuning":tuning});
+            if let Err(e) = super::task::notifications::hub(
+                &log,
+                std::path::Path::new(&dir),
+                &events,
+                &floor,
+                &mut report,
+            ) {
+                eprintln!("olp-hub: 无法核对已派任务 {}", e.1);
+                return LOG_FAILED;
+            }
+            println!("{report}");
             0
         }
         _ => refuse(

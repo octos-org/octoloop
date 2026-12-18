@@ -45,6 +45,7 @@ fi
 printf '%s\n' "$*" >> "$HOME/launched"
 if [ -f "$HOME/wait" ]; then
     trap 'printf int > "$HOME/agent-interrupt"' INT
+    printf ready > "$HOME/agent-ready"
     i=0; while [ "$i" -lt 250 ]; do
         i=$((i+1))
         [ -e "$HOME/wait" ] || break
@@ -688,6 +689,9 @@ exec "$TEST_OCTOLOOP" remote serve-log --unit m07 --log "$HOME/hub-storage"
         s.ok(&["exec", "issue", "exec-plan"]);
         let info = s.json(&register);
         let id = info["id"].as_str().unwrap();
+        let status = s.json(&["task", "status", "signed", "--log", "log"]);
+        assert_eq!(status["tasks"][0]["session_bindings"][0]["id"], id);
+        assert_eq!(status["unclosed_session_bindings"], 1);
         assert!(
             s.check(id, 5)["error"]
                 .as_str()

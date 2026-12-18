@@ -2,9 +2,10 @@
 //! against the signers pinned by the hub. Event attribution is not authority.
 //! Never offer signing or an approval mutation on the remote unit protocol.
 
-use super::log::{Draft, Event, Log};
+pub(super) mod evidence;
+use super::log::{Draft, Event, Floor, Log};
 use super::ops::{self, Fault, Result, fail};
-use super::task::Task;
+use super::task::{Task, graph::Graph};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ const NS: &str = "octoloop-v1";
 
 #[derive(Clone, Copy, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
-enum Require {
+pub(super) enum Require {
     Marked,
     Resources,
     All,
@@ -63,8 +64,15 @@ enum Action {
         principal: String,
         #[arg(long)]
         expires_at: DateTime<Utc>,
-        #[arg(long, requires = "repo")]
+        #[arg(long, requires = "repo", conflicts_with = "evidence")]
         promote: bool,
+        /// 签署该任务要求的具名证据，绑定当前轮回执、候选提交和制品
+        #[arg(long,requires_all=["artifact","environment"])]
+        evidence: Option<String>,
+        #[arg(long, requires = "evidence")]
+        artifact: Option<PathBuf>,
+        #[arg(long, requires = "evidence")]
+        environment: Option<String>,
         #[arg(long, requires = "promote")]
         repo: Option<PathBuf>,
         #[arg(long, default_value = "github")]
@@ -89,6 +97,12 @@ enum Action {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Purpose {
     Dispatch,
+    Evidence {
+        name: String,
+        environment: String,
+        artifact_sha256: String,
+        delivery: evidence::Delivery,
+    },
     Promote {
         card: u64,
         attempt_seq: u64,
@@ -114,6 +128,16 @@ struct Request {
     principal: String,
     expires_at: DateTime<Utc>,
     operation: Purpose,
+}
+
+impl Purpose {
+    fn event(&self) -> &'static str {
+        if matches!(self, Self::Evidence { .. }) {
+            "evidence_attested"
+        } else {
+            "approved"
+        }
+    }
 }
 
 impl Request {
@@ -142,6 +166,7 @@ impl Request {
         {
             return fail(5, "审批与项目、计划、签署人或撤销代次不符，或已过期");
         }
+        evidence::validate(events, task, &self.operation)?;
         if let Purpose::Promote {
             card,
             attempt_seq,
@@ -170,14 +195,23 @@ fn pinned(events: &[Event]) -> Result<Option<Policy>> {
 fn policy(events: &[Event]) -> Result<Policy> {
     pinned(events)?.ok_or_else(|| Fault(5, "请先在 Hub 本地初始化审批信任根".into()))
 }
-pub(super) fn required(events: &[Event], task: Option<&Task>, resource: bool) -> Result<bool> {
-    Ok(task.is_some_and(|t| t.plan.requires_human_approval)
-        || pinned(events)?.is_some_and(|p| match p.require {
-            Require::All => true,
-            Require::Resources => resource,
-            Require::Marked => false,
-        }))
+impl Require {
+    pub(super) fn needs_signature(self, task: Option<&Task>, resource: bool) -> bool {
+        task.is_some_and(|t| t.plan.requires_human_approval)
+            || match self {
+                Self::All => true,
+                Self::Resources => resource,
+                Self::Marked => false,
+            }
+    }
 }
+pub(super) fn requirement(events: &[Event]) -> Result<Require> {
+    Ok(pinned(events)?.map_or(Require::Marked, |p| p.require))
+}
+pub(super) fn required(events: &[Event], task: Option<&Task>, resource: bool) -> Result<bool> {
+    Ok(requirement(events)?.needs_signature(task, resource))
+}
+
 fn epoch(events: &[Event], task: &str) -> u64 {
     events
         .iter()
@@ -225,6 +259,9 @@ fn verify(policy: &Policy, request: &Request, sig: &str) -> Result<String> {
 fn candidate<'a>(events: &'a [Event], task: &Task) -> Result<(u64, u64, &'a str, u64)> {
     let no = || Fault(5, "需要当前轮已登记完整提交并经外环采认的任务".into());
     let assignment = task.assigned(events).ok_or_else(no)?;
+    if assignment.data["task"] != task.binding() {
+        return Err(no());
+    }
     let n = assignment.card.ok_or_else(no)?;
     let seq = super::cards::activation(events, n).ok_or_else(no)?.seq;
     let mut verdicts = events.iter().rev().filter(|e| {
@@ -249,6 +286,11 @@ fn candidate<'a>(events: &'a [Event], task: &Task) -> Result<(u64, u64, &'a str,
         .any(|e| e.card == Some(n) && e.kind == "voided")
     {
         return Err(no());
+    }
+    if accepted.seq <= epoch(events, &task.plan.id)
+        || (accepted.data.get("head").is_some() && accepted.data["head"] != sha)
+    {
+        return fail(5, "采认后已撤销或提交不符，请重新复验");
     }
     Ok((n, seq, sha, accepted.seq))
 }
@@ -291,7 +333,7 @@ fn grant<'a>(events: &'a [Event], task: &Task, op: &Purpose) -> Result<&'a Event
         .iter()
         .rev()
         .find(|e| {
-            e.kind == "approved"
+            e.kind == op.event()
                 && e.data["request"]["task"] == task.plan.id
                 && e.data["request"]["operation"] == wanted
                 && e.seq > epoch(events, &task.plan.id)
@@ -387,6 +429,9 @@ fn history(log: &Log) -> Result<Vec<Event>> {
                 e.kind.as_str(),
                 "task_created"
                     | "approved"
+                    | "evidence_attested"
+                    | "ack"
+                    | "archived"
                     | "approval_revoked"
                     | "approval_policy"
                     | "dispatched"
@@ -414,6 +459,13 @@ pub(super) fn promote(log: &Path, n: u64, head: &str, repo: &Path, remote: &str)
         .as_str()
         .map(|id| Task::get(&events, id))
         .transpose()?;
+    if let Some(t) = &task {
+        // History includes archived cards, so do not splice in the floor a second time.
+        let graph = Graph::read(&Log::at(log), &events, &Floor::default())?;
+        if !graph.completed(&t.plan.id) || candidate(&events, t)?.2 != head {
+            return fail(5, "任务、交付证据或前置任务已失效，禁止发布");
+        }
+    }
     if !required(&events, task.as_ref(), sent.data.get("resource").is_some())? {
         return Ok(());
     }
@@ -470,6 +522,9 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                 principal,
                 expires_at,
                 promote,
+                evidence,
+                artifact,
+                environment,
                 repo,
                 remote,
             } => {
@@ -479,10 +534,22 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                     return fail(5, "审批不属于当前日志目录");
                 }
                 let task = Task::get(&events, &id)?;
-                let operation = match (promote, repo) {
-                    (true, Some(ref dir)) => promotion(&events, &task, dir, &remote)?,
-                    (false, None) => Purpose::Dispatch,
-                    _ => return fail(2, "发布批准须提供 --promote 和 --repo"),
+                let operation = if let Some(name) = evidence {
+                    evidence::challenge(
+                        &events,
+                        &task,
+                        &name,
+                        environment.as_deref().unwrap_or(""),
+                        artifact
+                            .as_deref()
+                            .ok_or_else(|| Fault(2, "须给 --artifact".into()))?,
+                    )?
+                } else {
+                    match (promote, repo) {
+                        (true, Some(ref dir)) => promotion(&events, &task, dir, &remote)?,
+                        (false, None) => Purpose::Dispatch,
+                        _ => return fail(2, "发布批准须提供 --promote 和 --repo"),
+                    }
                 };
                 let request = Request {
                     namespace: NS.into(),
@@ -531,7 +598,7 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                     req.validate(live, &policy, &Task::get(live, &req.task)?)?;
                     signers(&policy)?;
                     if let Some(prior) = live.iter().find(|e| {
-                        e.kind == "approved"
+                        e.kind == req.operation.event()
                             && e.data["request"] == json!(req)
                             && e.data["signature"] == sig
                     }) {
@@ -539,15 +606,21 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                         return Ok(vec![]);
                     }
                     Ok(vec![Draft {
-                        kind: "approved".into(),
+                        kind: req.operation.event().into(),
                         actor: format!("签署人({})", req.principal),
                         data: json!({"request":req,"signature":sig,"fingerprint":fingerprint}),
                         ..Default::default()
                     }])
                 })?;
-                Ok(
-                    json!({"approved":true,"fingerprint":fingerprint,"seq":written.first().map(|e|e.seq).or(saved)}),
-                )
+                let mut result = json!({"event":req.operation.event(), "fingerprint":fingerprint,
+                    "seq":written.first().map(|e|e.seq).or(saved)});
+                let field = if matches!(req.operation, Purpose::Evidence { .. }) {
+                    "attested"
+                } else {
+                    "approved"
+                };
+                result[field] = true.into();
+                Ok(result)
             }
             Action::Revoke { id, reason } => {
                 if reason.trim().is_empty() || reason.len() > 2048 {

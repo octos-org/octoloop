@@ -39,6 +39,8 @@ octoloop session register --role inner-agent --card "$card" \
 octoloop resume "$id" --check --json
 ```
 
+`outer resume --json` 的 `task_handoff` 汇总未结任务和会话绑定，`task status` 可以按任务查看。撤销前置任务或将其打回会阻止依赖方恢复。单元端碰到不可自动唤醒的任务时可查 `remote inbox` 的 `manual_review`，详见[重启与人工核对](OLP_SCHEDULING.md#重启与人工核对)。
+
 `reconcile` 只读。`session-bind` 和 `session-close` 只能改变该单元自己的绑定，不能写人工批准。Hub 与本机均检查执行者政策。断线、撤销、返工、改派、关闭、挂起、失去持有权、原计划签名失效或资源代次与清单不符时不拉起进程。网络恢复后可再次核对。已经启动的程序仍需在每次回报或推送时通过当轮检查。
 
 `task add` 的计划可用 `"go_once":["ticket-id"]` 列出关联的本机执行账本 ID。登记还可追加多个 `--ticket ID`，不能排除计划中的条目。两者都通过执行单元的 `OLP_EXEC_LEDGER` 查验票据摘要和消费状态。待消费的票据可登记，自动启动须等到 `COMPLETED` 且退出码为零，或明确 `REVOKED`。进行中、写入中断、超时、异常退出、状态缺失或不识别均须停下人工核查。恢复流程从不调用 `exec run`，也不会把已消费记录变回待消费。未声明的外部设备动作仍由站点的托管和授权流程负责。

@@ -167,6 +167,19 @@ struct Mark {
     head: u64,
 }
 
+/// A verifiable projection of one archived task. An archived void or
+/// failed receipt must never be inferred to have satisfied a dependency.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskOutcome {
+    pub id: String,
+    pub plan_sha256: String,
+    pub attempt_seq: u64,
+    pub state: String,
+    pub decision_seq: Option<u64>,
+    pub head: Option<String>,
+    pub evidence: Vec<u64>,
+}
+
 /// A card whose events a compaction moved to the archive. What is left of
 /// it here is what a later write has to know: its number is taken, the
 /// key it was opened with stands for it, and nothing more is written
@@ -185,6 +198,8 @@ pub struct Gone {
     pub last: u64,
     /// When its last event was written.
     pub ended: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskOutcome>,
 }
 
 /// The first line of `base.jsonl`: where the archive ends.
@@ -515,6 +530,14 @@ impl Log {
                         || gone.first == 0
                         || gone.last < gone.first
                         || gone.last > known.upto
+                        || gone.task.as_ref().is_some_and(|t| {
+                            t.attempt_seq < gone.first
+                                || t.attempt_seq > gone.last
+                                || t.decision_seq
+                                    .is_some_and(|seq| seq <= t.attempt_seq || seq > gone.last)
+                                || gone.key.as_deref() != Some(&format!("task/{}", t.id))
+                                || !super::protect::valid_hash(&t.plan_sha256)
+                        })
                         || known.gone.insert(gone.card, gone).is_some()
                     {
                         return Err(corrupt("归档卡记录重复或超出基线范围".into()));
@@ -2010,6 +2033,7 @@ mod tests {
             first: card,
             last: card,
             ended: String::new(),
+            task: None,
         };
         log.rebase(|events, _| {
             Ok::<_, std::convert::Infallible>(Rebase {
@@ -2178,6 +2202,7 @@ mod tests {
                     first: 1,
                     last: 1,
                     ended: events[0].ts.clone(),
+                    task: None,
                 }],
             })
         })

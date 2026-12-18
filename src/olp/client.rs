@@ -993,7 +993,10 @@ fn pending(link: &Link, pane: Option<&str>) -> Result<serde_json::Value, (i32, S
     if reply.code != 0 {
         return Err((reply.code, reply.stderr));
     }
-    serde_json::from_slice(&reply.stdout).map_err(|e| (4, format!("hub 的回答无法解析: {e}")))
+    let mut report = serde_json::from_slice(&reply.stdout)
+        .map_err(|e| (4, format!("hub 的回答无法解析: {e}")))?;
+    super::task::notifications::local(&mut report).map_err(|e| (e.0, e.1))?;
+    Ok(report)
 }
 
 /// `olp remote inbox [<窗格>]`: the cards dispatched to this unit that it
@@ -1003,7 +1006,7 @@ pub fn inbox(argv: &[String]) -> i32 {
     let w = match words(argv) {
         Ok(w) if w.help => {
             println!(
-                "{INBOX_USAGE}\n\n列出派给本单元、还没领取的卡(JSON,items):body 是卡的全文,next 是接下来的命令(领取、回执)。\nheld 是已在手、还欠回执的卡;被外环打回的带 returned(打回的说明)。\n带窗格:只看派给这个窗格的卡。不带:本单元全部的卡,包括派卡时没有指定窗格的(主持是人时用这个)"
+                "{INBOX_USAGE}\n\n列出派给本单元、还没领取的卡(JSON,items):body 是卡的全文,next 是接下来的命令(领取、回执)。\nheld 是已在手、还欠回执的卡;被外环打回的带 returned(打回的说明)。\nmanual_review 中的卡已暂停唤醒，请先人工核对签批、依赖和本机授权。\n带窗格:只看派给这个窗格的卡。不带:本单元全部的卡,包括派卡时没有指定窗格的(主持是人时用这个)"
             );
             return 0;
         }
@@ -1170,6 +1173,9 @@ fn notice(kind: &str, cards: &[String], pane: Option<&str>) -> String {
         None => "octoloop remote inbox".to_string(),
     };
     match kind {
+        "manual_review" => {
+            format!("卡 #{numbers} 已暂停自动唤醒，请人工核对 {inbox} 中的 manual_review")
+        }
         "new" => format!("有新派卡 #{numbers}:执行 {inbox} 查看(items),按 next 领取、办理、回执"),
         "returned" => format!(
             "卡 #{numbers} 被外环打回:执行 {inbox},打回的说明在 held 里该卡的 returned.text"
@@ -1399,9 +1405,19 @@ pub fn watch(argv: &[String]) -> i32 {
                                 .push((format!("quiet:{n}:{seq}"), n.to_string()));
                         }
                     }
+                    for card in report["manual_review"].as_array().into_iter().flatten() {
+                        if let (Some(n), Some(a)) =
+                            (card["number"].as_u64(), card["attempt_seq"].as_u64())
+                        {
+                            now_due
+                                .entry("manual_review")
+                                .or_default()
+                                .push((format!("manual_review:{n}:{a}"), n.to_string()));
+                        }
+                    }
                     st.notified
                         .retain(|key| now_due.values().flatten().any(|(k, _)| k == key));
-                    for kind in ["new", "returned", "quiet"] {
+                    for kind in ["manual_review", "new", "returned", "quiet"] {
                         let fresh: Vec<&(String, String)> = now_due
                             .get(kind)
                             .into_iter()

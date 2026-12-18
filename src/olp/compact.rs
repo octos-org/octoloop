@@ -102,6 +102,8 @@ fn governance(e: &Event) -> bool {
             | "approval_revoked"
             | "session_bound"
             | "session_closed"
+            | "scheduler_configured"
+            | "evidence_attested"
     )
 }
 
@@ -307,6 +309,7 @@ fn protected_plan(
         .iter()
         .filter(|e| e.kind == "message" && !stays(e))
         .count();
+    let outcomes = super::task::graph::project(events);
     let gone = going
         .iter()
         .filter_map(|card| {
@@ -324,6 +327,7 @@ fn protected_plan(
                 first: opened.seq,
                 last: ended.seq,
                 ended: ended.ts.clone(),
+                task: outcomes.get(card).cloned(),
             })
         })
         .collect();
@@ -355,6 +359,15 @@ pub fn same_reading(events: &[Event], plan: &Plan, now: DateTime<Utc>) -> Result
         .eq(plan.keep.iter().filter(|e| governance(e)))
     {
         return Err("任务或审批记录不一致".into());
+    }
+    let mut after = super::task::graph::project(&plan.keep);
+    for g in &plan.gone {
+        if let Some(t) = &g.task {
+            after.insert(g.card, t.clone());
+        }
+    }
+    if super::task::graph::project(events) != after {
+        return Err("归档后任务或证据裁决改变".into());
     }
     let whole = cards::settled(events, today);
     if let Some(open) = gone.iter().find(|card| !whole.contains(card)) {

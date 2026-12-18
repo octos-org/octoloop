@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use super::card::is_pane;
 use super::inbox::{Partition, items};
 use super::log::{AppendError, Draft, Event, Floor, Log};
+use super::ops::{self, Fault};
 use super::policy;
 use super::protect::{Binding, Protection};
 use super::unit;
@@ -44,7 +45,8 @@ const USAGE: &str = "用法: octoscode olp card dispatch <单元号|auto> --log 
   --allow-reviewers   复验方不在单元心跳里、或没登录也派(operator 点名时)
   --stale-after 秒    心跳多久算失联,默认 180
   --policy 命令       auto 选单元时改问外部策略(也可设 OLP_DISPATCH_POLICY);失败时退回内置规则
-  --strict-policy     auto 策略缺失、失败或越权时拒绝派单\n  --policy-crate 目录 用 Relax 从源码跑一个 Rust 策略包(需要 --features relax)
+  --strict-policy     auto 策略缺失、失败或越权时拒绝派单
+  --policy-crate 目录 用 Relax 从源码跑一个 Rust 策略包(需要 --features relax)
   --samples 文件      auto 选单元时把事实与判定记进样本(最多 2000 行;也可设 OLP_DISPATCH_SAMPLES)
   --replay 文件       不派卡,用样本里的事实重算并比较判定(全同退出码 0,有不同退出码 1)
   --json              以 JSON 输出结果
@@ -1225,22 +1227,101 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
             args.json,
         );
     }
-    let today = chrono::Local::now().date_naive();
-    let proof = if let Some(t) = task {
-        let events = match log.read() {
+    let (events, floor, _) = if task.is_some() || args.unit == "auto" {
+        match log.snapshot() {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("{prog}: {e}");
                 return 4;
             }
-        };
-        match super::approval::preflight(&events, t, Path::new(&args.log)) {
-            Ok(v) => v,
-            Err(super::ops::Fault(code, why)) => {
-                eprintln!("{prog}: {why}");
-                return code;
-            }
         }
+    } else {
+        (vec![], Floor::default(), 0)
+    };
+    let sent = match submit(&args, &body, &log, task, (&events, &floor), Mode::Manual) {
+        Ok(delivery) => delivery,
+        Err(Fault(code, why)) => {
+            eprintln!("{prog}: {why}");
+            return code;
+        }
+    };
+    if args.json {
+        println!("{}", json!(sent));
+        return 0;
+    }
+    let number = sent.number;
+    let target = &sent.unit;
+    if sent.created {
+        println!("已派出 #{number} → {target}");
+        if let Some(reason) = &sent.reason {
+            println!("策略理由:{reason}");
+        }
+        if let Some(pane) = &args.pane {
+            println!("已进 {target} 的收件箱(窗格 {pane}),由单元值守唤醒");
+        }
+    } else {
+        println!("#{number} 已在日志里(同一个键),没有重复派卡");
+    }
+    println!("{number}");
+    0
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Manual,
+    Preview,
+    Automatic(u64),
+}
+
+#[derive(Serialize)]
+pub(super) struct Delivery {
+    pub number: u64,
+    pub unit: String,
+    pub created: bool,
+    key: String,
+    pane: Option<String>,
+    attempt_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip)]
+    pub event: Option<Event>,
+}
+
+pub(super) fn scheduled(
+    argv: &[String],
+    task: &super::task::Task,
+    log: &Log,
+    view: (&[Event], &Floor),
+    mode: Mode,
+) -> ops::Result<Delivery> {
+    let mut args = parse(argv, false)
+        .map_err(|s| Fault(2, s))?
+        .ok_or_else(|| Fault(2, "无效的自动派单计划".into()))?;
+    args.protection = Protection::load(None).map_err(|s| Fault(4, s))?;
+    // A preview must never execute external policy code or write samples.
+    if mode == Mode::Preview {
+        args.policy = None;
+        args.samples = None;
+    }
+    let body = format!("{}\n", task.plan.body.trim_end_matches(['\n', '\r']));
+    submit(&args, &body, log, Some(task), view, mode)
+}
+
+/// One decision function for every JSONL dispatch. The only simulated
+/// events are held in a dry-run caller's local vector.
+fn submit(
+    args: &Args,
+    body: &str,
+    log: &Log,
+    task: Option<&super::task::Task>,
+    view: (&[Event], &Floor),
+    mode: Mode,
+) -> ops::Result<Delivery> {
+    let prog = "olp card dispatch";
+    let today = chrono::Local::now().date_naive();
+    let (events, floor) = view;
+    let proof = if let Some(t) = task {
+        super::approval::preflight(events, t, Path::new(&args.log))?
     } else {
         None
     };
@@ -1252,14 +1333,7 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
         let key = args
             .key
             .clone()
-            .unwrap_or_else(|| default_dispatch_key("auto", &args, &body));
-        let (events, floor, _) = match log.snapshot() {
-            Ok(snapshot) => snapshot,
-            Err(e) => {
-                eprintln!("{prog}: {e}");
-                return 4;
-            }
-        };
+            .unwrap_or_else(|| default_dispatch_key("auto", args, body));
         let existing_unit = events
             .iter()
             .find(|e| e.key.as_deref() == Some(key.as_str()) && e.kind == "dispatched")
@@ -1273,13 +1347,8 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
         let unit = if let Some(unit) = existing_unit {
             unit
         } else {
-            let facts = match gather_facts(&args, &events, &floor, today) {
-                Ok(facts) => facts,
-                Err(why) => {
-                    eprintln!("{prog}: {why},未写入");
-                    return 1;
-                }
-            };
+            let facts = gather_facts(args, events, floor, today)
+                .map_err(|why| Fault(1, format!("{why},未写入")))?;
             let ours = builtin(&facts);
             let asked = args
                 .policy
@@ -1287,8 +1356,7 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
                 .map(|source| ask_policy(source, &facts));
             if let Some(Err(why)) = &asked {
                 if args.strict_policy {
-                    eprintln!("{prog}: 策略失败({why})，--strict-policy 拒绝派单");
-                    return 1;
+                    return ops::fail(1, format!("策略失败({why})，--strict-policy 拒绝派单"));
                 }
                 eprintln!("{prog}: 策略没有给出可用的判定({why}),改用内置规则");
             }
@@ -1314,11 +1382,13 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
                 _ => ours,
             };
             let Some(chosen) = decision.unit else {
-                eprintln!(
-                    "{prog}: {},未写入",
-                    no_eligible_summary(&facts, decision.reason.as_deref())
+                return ops::fail(
+                    1,
+                    format!(
+                        "{},未写入",
+                        no_eligible_summary(&facts, decision.reason.as_deref())
+                    ),
                 );
-                return 1;
             };
             policy_reason = decision.reason.filter(|r| !r.is_empty());
             chosen
@@ -1329,7 +1399,7 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
         let key = args
             .key
             .clone()
-            .unwrap_or_else(|| default_dispatch_key(&target, &args, &body));
+            .unwrap_or_else(|| default_dispatch_key(&target, args, body));
         (target, key)
     };
     let target = &target;
@@ -1356,39 +1426,53 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
         }
     }
     let mut reused: Option<u64> = None;
+    if let Mode::Automatic(seq) = mode {
+        data["schedule_seq"] = seq.into();
+    }
     if let Some(t) = task {
         data["task"] = t.binding();
     }
     let mut original_seq = None;
-    let result = log.append_with_floor(|events, floor| {
+    let mut decide = |events: &[Event], floor: &Floor| -> Result<Vec<Draft>, String> {
         args.protection.recheck(args.manifest.as_deref())?;
-        args.resource_check(target,&key,None)?;
-        if let Some(first) = log.event_for_key(events, floor, &key).map_err(|e| e.to_string())? {
-            let Some(number) = first.card.filter(|_| {
-                first.kind == "dispatched" && first.unit.as_ref() == Some(target)
-            }) else {
+        args.resource_check(target, &key, None)?;
+        if let Some(first) = log
+            .event_for_key(events, floor, &key)
+            .map_err(|e| e.to_string())?
+        {
+            let Some(number) = first
+                .card
+                .filter(|_| first.kind == "dispatched" && first.unit.as_ref() == Some(target))
+            else {
                 return Err(format!("键 {key} 已用于其他卡或事件，与本次派卡不符"));
             };
             let voided = |e: &Event| e.kind == "voided" && e.card == Some(number);
             if events.iter().any(voided)
                 || (floor.gone.contains_key(&number)
-                    && !log.page(first.seq, 1, voided).map_err(|e| e.to_string())?.events.is_empty())
+                    && !log
+                        .page(first.seq, 1, voided)
+                        .map_err(|e| e.to_string())?
+                        .events
+                        .is_empty())
             {
                 return Err(format!(
                     "键 {key} 的 #{number} 已作废,不会重新生效;要重派请改标题或正文,或给一个新的 --key"
                 ));
             }
-            if !same_log_request(&first, &args, &key, &data) {
-                return Err(format!("键 {key} 已绑定 #{number}，与本次派卡内容或窗格不符"));
+            if !same_log_request(&first, args, &key, &data) {
+                return Err(format!(
+                    "键 {key} 已绑定 #{number}，与本次派卡内容或窗格不符"
+                ));
             }
-            args.resource_check(target,&key,Some(number))?;
-            original_seq=Some(first.seq);
+            args.resource_check(target, &key, Some(number))?;
+            original_seq = Some(first.seq);
             reused = Some(number);
             return Ok(Vec::new());
         }
         if task.is_none() && key.starts_with("task/") {
             return Err("task/ 键保留给 task dispatch".into());
         }
+        super::task::schedule::capacity(events, mode)?;
         if !args.skip_health {
             let Some(health) = unit::health(target, args.stale_after) else {
                 return Err(format!("单元 {target} 现在不能接卡:单元未登记"));
@@ -1476,19 +1560,38 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
             .max(floor.max_card)
             .checked_add(1)
             .ok_or_else(|| "卡号已用尽".to_string())?;
-        args.resource_check(target,&key,Some(next))?;
+        args.resource_check(target, &key, Some(next))?;
         if let Some(binding) = &args.resource {
-            let used = log.page(0, 1, |e| {
-                let prior = &e.data["resource"];
-                e.kind == "dispatched" && prior["id"] == binding.id
-                    && prior["generation"].as_u64().is_none_or(|n| n >= binding.generation)
-            }).map_err(|e| e.to_string())?;
-            if !used.events.is_empty() {
+            let used = log
+                .page(0, 1, |e| {
+                    let prior = &e.data["resource"];
+                    e.kind == "dispatched"
+                        && prior["id"] == binding.id
+                        && prior["generation"]
+                            .as_u64()
+                            .is_none_or(|n| n >= binding.generation)
+                })
+                .map_err(|e| e.to_string())?;
+            if !used.events.is_empty()
+                || events.iter().any(|e| {
+                    e.kind == "dispatched"
+                        && e.data["resource"]["id"] == binding.id
+                        && e.data["resource"]["generation"]
+                            .as_u64()
+                            .is_none_or(|n| n >= binding.generation)
+                })
+            {
                 return Err("同一资源代次已有派单，拒绝重复分配或倒退".into());
             }
         }
         args.protection.recheck(args.manifest.as_deref())?;
-        super::approval::admit(events,task,args.resource.is_some(),proof.as_ref()).map_err(|e|e.1)?;
+        if let Some(t) = task {
+            super::task::graph::Graph::read(log, events, floor)
+                .and_then(|graph| graph.admit(t))
+                .map_err(|e| e.1)?;
+        }
+        super::approval::admit(events, task, args.resource.is_some(), proof.as_ref())
+            .map_err(|e| e.1)?;
         Ok(vec![Draft {
             kind: "dispatched".to_string(),
             card: Some(next),
@@ -1497,51 +1600,55 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
             key: Some(key.clone()),
             data: data.clone(),
         }])
-    });
-    let written = match result {
-        Ok(written) => written,
-        Err(AppendError::Refused(why)) => {
-            eprintln!("{prog}: {why},未写入");
-            return 1;
-        }
-        Err(AppendError::Log(e)) => {
-            eprintln!("{prog}: {e}");
-            return 4;
-        }
     };
-    let created = !written.is_empty();
-    let Some(number) = written.first().and_then(|e| e.card).or(reused) else {
-        eprintln!("{prog}: 没有得到卡号");
-        return 4;
-    };
-    if args.json {
-        let mut out = json!({
-            "number": number,
-            "unit": target,
-            "created": created,
-            "key": key,
-            "pane": args.pane,
-            "attempt_seq": written.first().map(|e|e.seq).or(original_seq),
-        });
-        if let Some(reason) = &policy_reason {
-            out["reason"] = json!(reason);
-        }
-        println!("{out}");
-        return 0;
-    }
-    if created {
-        println!("已派出 #{number} → {target}");
-        if let Some(reason) = &policy_reason {
-            println!("策略理由:{reason}");
-        }
-        if let Some(pane) = &args.pane {
-            println!("已进 {target} 的收件箱(窗格 {pane}),由单元值守唤醒");
-        }
+    let event = if mode == Mode::Preview {
+        let proposed = decide(events, floor).map_err(|why| Fault(1, why))?;
+        let seq = events
+            .last()
+            .map_or(floor.upto, |e| e.seq.max(floor.upto))
+            .checked_add(1)
+            .ok_or_else(|| Fault(4, "事件序号已用尽".into()))?;
+        proposed.into_iter().next().map(|d| Event {
+            seq,
+            ts: chrono::Utc::now().to_rfc3339(),
+            kind: d.kind,
+            card: d.card,
+            actor: d.actor,
+            unit: d.unit,
+            key: d.key,
+            data: d.data,
+            who: None,
+        })
     } else {
-        println!("#{number} 已在日志里(同一个键),没有重复派卡");
-    }
-    println!("{number}");
-    0
+        super::ops::gate()?;
+        log.append_with_floor(decide)
+            .map_err(|e| match e {
+                AppendError::Refused(why) => Fault(1, format!("{why},未写入")),
+                AppendError::Log(e) => e.into(),
+            })?
+            .into_iter()
+            .next()
+    };
+    let number = event
+        .as_ref()
+        .and_then(|e| e.card)
+        .or(reused)
+        .ok_or_else(|| Fault(4, "没有得到卡号".into()))?;
+    let attempt_seq = event
+        .as_ref()
+        .map(|e| e.seq)
+        .or(original_seq)
+        .ok_or_else(|| Fault(4, "找不到派发代次".into()))?;
+    Ok(Delivery {
+        number,
+        attempt_seq,
+        key,
+        created: event.is_some(),
+        unit: target.clone(),
+        pane: args.pane.clone(),
+        reason: policy_reason,
+        event,
+    })
 }
 
 #[cfg(test)]

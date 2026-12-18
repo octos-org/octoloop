@@ -15,6 +15,8 @@
 
 [精确会话接续](OLP_SESSION.md) 说明 `session register|list|revoke`、`resume <UUID> [--check --json]` 与 Hub 只读对账。合约见 `.spec/task-olp-session.spec.md`。
 
+[任务依赖与验收](OLP_SCHEDULING.md) 说明 `task configure`、`task pull`、`approval challenge --evidence` 和 `manual_review`。合约见 `.spec/task-olp-scheduler.spec.md`。
+
 ## 1. 写入和迁移
 
 新项目运行 `octoloop init .`，先检查 `AGENTS.md`。迁移已有项目时保留原板、历史归档、

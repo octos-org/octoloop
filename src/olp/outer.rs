@@ -906,6 +906,48 @@ fn render_brief(b: &Value) -> String {
         out.push("监督任务的留言:".to_string());
         out.extend(notes.iter().map(|n| format!("  {n}")));
     }
+    let tasks = &b["task_handoff"];
+    if let Some(why) = tasks["unavailable"].as_str() {
+        out.push(format!("无法核对任务与会话，请暂停自动接班。{why}"));
+    } else if let Some(open) = tasks["tasks"].as_array() {
+        out.push(format!(
+            "日志序号 {}，待处理任务 {} 项，未关闭会话绑定 {} 个。绑定仍须核对进程和轮次。",
+            tasks["head_seq"],
+            open.len(),
+            tasks["unclosed_session_bindings"]
+        ));
+        for item in open.iter().take(12) {
+            let mut line = format!(
+                "  {}  {}  {}",
+                word(&item["id"]),
+                word(&item["state"]),
+                word(&item["title"])
+            );
+            if let Some(n) = item["card"].as_u64() {
+                line.push_str(&format!(
+                    "  #{n}  {}  attempt_seq={}",
+                    word(&item["assigned_unit"]),
+                    item["attempt_seq"]
+                ));
+            }
+            if let Some(ids) = item["waiting_for"].as_array().filter(|a| !a.is_empty()) {
+                line.push_str(&format!(
+                    "  等待 {}",
+                    ids.iter().map(word).collect::<Vec<_>>().join("、")
+                ));
+            }
+            if item["requires_human_approval"] == true && item["recorded_approval_seq"].is_null() {
+                line.push_str("  待签批");
+            }
+            if item["go_once_count"].as_u64().is_some_and(|n| n > 0) {
+                line.push_str("  须核对 GO_ONCE");
+            }
+            if item["state"] == "accepted" && item["satisfies_dependencies"] == false {
+                line.push_str("  需重新复核");
+            }
+            out.push(line);
+        }
+    }
     let s = &b["summary"];
     if let Some(why) = s.get("unavailable").and_then(Value::as_str) {
         out.push(format!("汇总读不到:{why}"));
@@ -984,7 +1026,7 @@ fn resume(c: Common) -> Result<i32, Fail> {
         (said.status.success(), text.trim().to_string())
     } else {
         (
-            lock == "HELD" && env("OLP_DUTY_PROJECT").is_some(),
+            false,
             "环境里没有 OLP_DUTY_LEASE(不是经 hold 启动,或版本较旧)".to_string(),
         )
     };
@@ -1026,23 +1068,26 @@ fn resume(c: Common) -> Result<i32, Fail> {
     let quoted = quote(&board);
     let is_log = Path::new(&board).is_dir();
     // What the supervisor left on an event log, newest last.
-    let notes: Vec<String> = if is_log {
-        let all = super::log::Log::at(&board).read().unwrap_or_default();
-        let notes: Vec<String> = all
-            .iter()
-            .filter(|e| e.kind == "note")
-            .map(|e| {
-                format!(
-                    "{} {}",
-                    e.ts,
-                    e.data.get("text").and_then(Value::as_str).unwrap_or("")
-                )
-            })
-            .collect();
-        notes[notes.len().saturating_sub(5)..].to_vec()
-    } else {
-        Vec::new()
-    };
+    let mut notes: Vec<String> = vec![];
+    let mut handoff = Value::Null;
+    if is_log {
+        let log = super::log::Log::at(&board);
+        handoff = match log.snapshot() {
+            Ok((all, floor, head)) => {
+                notes = all
+                    .iter()
+                    .rev()
+                    .filter(|e| e.kind == "note")
+                    .take(5)
+                    .map(|e| format!("{} {}", e.ts, e.data["text"].as_str().unwrap_or_default()))
+                    .collect();
+                notes.reverse();
+                super::task::handoff(&log, &all, &floor, head)
+                    .unwrap_or_else(|e| json!({"unavailable":e.1}))
+            }
+            Err(e) => json!({"unavailable":e.to_string()}),
+        };
+    }
     let (watch, sign) = if is_log {
         (
             format!(
@@ -1059,7 +1104,7 @@ fn resume(c: Common) -> Result<i32, Fail> {
             format!("在黑板上署名记一行接班:> 外环({sig})·接班:<时间>,收件箱 N 张已处理"),
         )
     };
-    let brief = json!({
+    let mut brief = json!({
         "time": stamp(),
         "board": board,
         "project": project,
@@ -1078,6 +1123,12 @@ fn resume(c: Common) -> Result<i32, Fail> {
         ],
         "notes": notes,
     });
+    if is_log {
+        brief["task_handoff"] = handoff;
+        if let Some(items) = brief["checklist"].as_array_mut() {
+            items.insert(0,json!(format!("用 octoloop task status --log {quoted} 核对任务、批准和前置条件。用 octoloop session list --log {quoted} 查绑定，在原机器运行 octoloop resume <UUID> --check --json。结果未知的一次性授权请先人工核销")));
+        }
+    }
     if c.json {
         println!(
             "{}",

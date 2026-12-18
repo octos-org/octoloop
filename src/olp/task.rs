@@ -1,12 +1,21 @@
 //! An immutable task is admitted once. Its assignment and progress are
 //! projections of dispatch/return/receipt events, never a parallel database.
+pub(super) mod graph;
+pub(super) mod notifications;
+pub(super) mod schedule;
+mod status;
 use super::log::{Draft, Event, Log};
 use super::ops::{self, Fault, Result, fail};
-use super::{approval, dispatch, protect::Binding};
+use super::{dispatch, protect::Binding};
 use clap::{Parser, Subcommand};
+use graph::Graph;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
+fn zero(value: &u16) -> bool {
+    *value == 0
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +39,12 @@ pub(super) struct Plan {
     /// Local ledger IDs. Default omitted to keep existing signed plans stable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub go_once: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub priority: u16,
 }
 
 impl Plan {
@@ -72,6 +87,7 @@ impl Plan {
     }
 
     fn validate(&self, log: &Path) -> Result<()> {
+        graph::validate(self)?;
         if self.go_once.len() > 32
             || self
                 .go_once
@@ -158,6 +174,10 @@ enum Action {
     },
     /// 按已登记的计划投递
     Dispatch { id: String },
+    /// 配置项目派单上限和自动派单开关，默认关闭
+    Configure(schedule::Configuration),
+    /// 每轮按优先级、直接解阻数和登记顺序选任务，默认预览
+    Pull(schedule::Pull),
     /// 读取任务投影
     Status { id: Option<String> },
 }
@@ -174,6 +194,7 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                 let digest = ops::digest(&serde_json::to_vec(&plan)?);
                 let mut previous = None;
                 let written = ops::mutate(&log, |events, floor| {
+                    Graph::read(&log, events, floor)?.check_parents(&plan)?;
                     if events
                         .iter()
                         .any(|e| e.kind == "task_created" && e.data["plan"]["id"] == plan.id)
@@ -214,37 +235,23 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                     fail(code, "任务未派出")
                 }
             }
+            Action::Configure(options) => schedule::configure(&log, options),
+            Action::Pull(options) => schedule::pull(&log, &path, options),
             Action::Status { id } => {
                 let (events, floor, head) = log.snapshot()?;
-                let mut tasks = Vec::new();
-                for entry in events.iter().filter(|e| e.kind == "task_created") {
-                    let task = Task::from_event(entry)?;
-                    if id.as_ref().is_some_and(|wanted| *wanted != task.plan.id) {
-                        continue;
-                    }
-                    let n = task
-                        .assigned(&events)
-                        .and_then(|e| e.card)
-                        .or_else(|| floor.card_of_key(&format!("task/{}", task.plan.id)));
-                    let mut row = task.binding();
-                    row["card"] = json!(n);
-                    row["attempt_seq"] = json!(
-                        n.and_then(|n| super::cards::activation(&events, n))
-                            .map(|e| e.seq)
-                    );
-                    row["requires_human_approval"] = json!(approval::required(
-                        &events,
-                        Some(&task),
-                        task.plan.resource.is_some()
-                    )?);
-                    row["plan"] = json!(task.plan);
-                    tasks.push(row);
-                }
-                if id.is_some() && tasks.is_empty() {
-                    return fail(5, "找不到任务");
-                }
-                Ok(json!({"head_seq":head,"tasks":tasks}))
+                status::report(&log, &events, &floor, head, id.as_deref(), false)
             }
         }
     })
+}
+
+/// A read-only briefing shares one sequence boundary for open tasks,
+/// dependencies and session bindings. It never starts or claims anything.
+pub(super) fn handoff(
+    log: &Log,
+    events: &[Event],
+    floor: &super::log::Floor,
+    head: u64,
+) -> Result<Value> {
+    status::report(log, events, floor, head, None, true)
 }

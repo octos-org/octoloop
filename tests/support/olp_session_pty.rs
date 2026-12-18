@@ -20,9 +20,19 @@ struct Terminal {
 }
 impl Drop for Terminal {
     fn drop(&mut self) {
+        // A session leader can be draining the slave on exit. Never
+        // wait on it with an unread master open, even during unwinding.
+        drop(self.master.take());
         if self.child.try_wait().ok().flatten().is_none() {
             let _ = self.child.kill();
-            let _ = self.child.wait();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while self.child.try_wait().is_ok_and(|s| s.is_none()) {
+                if Instant::now() >= deadline {
+                    eprintln!("tty fixture did not exit after hangup: {}", self.child.id());
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
         }
     }
 }
@@ -108,6 +118,20 @@ impl Terminal {
             std::thread::sleep(Duration::from_millis(12));
         }
     }
+    fn await_marker(&mut self, s: &Site, file: &str) {
+        let start = Instant::now();
+        while !s.path(file).exists() {
+            self.read();
+            assert!(
+                self.child.try_wait().unwrap().is_none()
+                    && start.elapsed() < Duration::from_secs(12),
+                "missing marker {file} in {:?}",
+                self.text()
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+
     fn exit(&mut self) -> ExitStatus {
         let start = Instant::now();
         loop {
@@ -175,10 +199,10 @@ fn agent_ctrl_c_does_not_clear_until_the_foreground_child_intentionally_exits() 
     fs::write(s.path("wait"), "").unwrap();
     let mut p = Terminal::open(&s, &["resume", &id], TOKEN);
     p.wait(ST);
-    s.await_file("launched");
+    p.await_marker(&s, "agent-ready");
     p.signal(Signal::INT);
     p.master.as_mut().unwrap().write_all(b"\x03").unwrap();
-    s.await_file("agent-interrupt");
+    p.await_marker(&s, "agent-interrupt");
     assert!(p.child.try_wait().unwrap().is_none());
     p.read();
     p.verify(&s, &id, false);
@@ -279,7 +303,7 @@ fn interrupted_wrapper_does_not_clear_or_reacquire_a_live_r7_holder() {
     fs::write(s.path("wait"), "").unwrap();
     let mut p = Terminal::open(&s, &["resume", &id], TOKEN);
     p.wait(ST);
-    s.await_file("launched");
+    p.await_marker(&s, "agent-ready");
     p.signal(Signal::TERM);
     assert!(!p.exit().success());
     p.verify(&s, &id, false);

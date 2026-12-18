@@ -255,6 +255,13 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
         key: args.key.clone(),
         data,
     };
+    // Preserve the idempotent-key path. A failed preflight is enforced
+    // only if this request would actually append a new acceptance.
+    let proof = if action == "accept" {
+        super::approval::evidence::prepare(&log, std::path::Path::new(&args.log), n)
+    } else {
+        Ok(None)
+    };
     let written = finish(
         &prog,
         log.append_with_floor(|events, floor| {
@@ -289,6 +296,27 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
                 )));
             }
             open_card(events, n)?;
+            // A return of already settled work creates a new occupied
+            // slot. A correction on an active card keeps its existing one.
+            if action == "return"
+                && super::cards::unit_of(events, n).flatten().is_some()
+                && super::cards::settled(events, chrono::Local::now().date_naive()).contains(&n)
+            {
+                super::task::schedule::capacity(events, super::dispatch::Mode::Manual)
+                    .map_err(Refusal::Rule)?;
+            }
+            if action == "accept" {
+                let verified = proof.as_ref().map_err(|e| Refusal::Rule(e.1.clone()))?;
+                super::approval::evidence::commit(
+                    &log,
+                    floor,
+                    events,
+                    n,
+                    verified.as_ref(),
+                    &mut draft,
+                )
+                .map_err(|e| Refusal::Rule(e.1))?;
+            }
             if args.parent_attempt.is_some()
                 && !events.iter().any(|e| {
                     e.card == Some(n)

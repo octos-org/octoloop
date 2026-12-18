@@ -1,5 +1,7 @@
 #[path = "support/olp_env.rs"]
 mod olp_env;
+#[path = "support/olp_schedule_cases.rs"]
+mod schedule_cases;
 
 use std::fs;
 use std::io::Write;

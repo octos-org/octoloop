@@ -3,10 +3,10 @@
 use super::{Provider, Role};
 use crate::olp::{
     approval, cards,
-    log::{Draft, Event, Log},
+    log::{Draft, Event, Floor, Log},
     ops::{self, Fault, Result, fail},
     protect::{Binding as Resource, Protection, valid_hash},
-    task::Task,
+    task::{Task, graph::Graph},
     unit,
 };
 use serde::{Deserialize, Serialize};
@@ -242,6 +242,23 @@ fn revision(events: &[Event], scope: &Scope) -> (u64, u64) {
     (card, grants)
 }
 
+/// Parent decisions can change without advancing this card's revision.
+/// Check the projection in both the assessed and committed snapshots.
+fn dependencies(log: &Log, events: &[Event], floor: &Floor, scope: &Scope) -> Result<()> {
+    let Some(a) = &scope.attempt else {
+        return Ok(());
+    };
+    if let Some(id) = events
+        .iter()
+        .find(|e| e.kind == "dispatched" && e.card == Some(a.card))
+        .and_then(|e| e.data["task"]["id"].as_str())
+    {
+        let task = Task::get(events, id)?;
+        Graph::read(log, events, floor)?.admit(&task)?;
+    }
+    Ok(())
+}
+
 fn inspect(
     path: &Path,
     log: &Log,
@@ -252,7 +269,8 @@ fn inspect(
         .page(0, 1, |_| true)?
         .log_id
         .ok_or_else(|| Fault(5, "没有可核对的日志身份，请先初始化项目".into()))?;
-    let events = log.read()?;
+    let (events, floor, _) = log.snapshot()?;
+    dependencies(log, &events, &floor, scope)?;
     let tickets = assess(path, &events, scope, owner)?;
     Ok((
         Context {
@@ -272,7 +290,8 @@ pub(super) fn handle(path: &Path, owner: Option<&str>, req: Request) -> Result<V
         Request::Check { id, stub_sha256 } => {
             let b = bound(&log.read()?, &id, Some(&stub_sha256), owner)?;
             let (actual, observed) = inspect(path, &log, &b.context.scope, owner)?;
-            let current = log.read()?;
+            let (current, floor, _) = log.snapshot()?;
+            dependencies(&log, &current, &floor, &b.context.scope)?;
             if actual != b.context
                 || revision(&current, &b.context.scope) != observed
                 || closed(&current, &id)
@@ -291,7 +310,8 @@ pub(super) fn handle(path: &Path, owner: Option<&str>, req: Request) -> Result<V
             if actual != b.context {
                 return fail(5, "当前任务或策略不再允许登记");
             }
-            ops::mutate(&log, |events, _| {
+            ops::mutate(&log, |events, floor| {
+                dependencies(&log, events, floor, scope)?;
                 if revision(events, scope) != observed {
                     return fail(5, "登记期间日志发生变化，请重新核对");
                 }
