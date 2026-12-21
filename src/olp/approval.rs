@@ -11,7 +11,6 @@ use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 const NS: &str = "octoloop-v1";
@@ -236,10 +235,8 @@ fn verify(policy: &Policy, request: &Request, sig: &str) -> Result<String> {
     let signature = dir.path().join("signature");
     std::fs::write(&allowed, signers(policy)?)?;
     std::fs::write(&signature, sig)?;
-    let mut cmd = Command::new("/usr/bin/ssh-keygen");
-    cmd.env_clear()
-        .env("LC_ALL", "C")
-        .args(["-Y", "verify", "-n", NS, "-I", &request.principal, "-f"])
+    let mut cmd = super::system::ssh_keygen();
+    cmd.args(["-Y", "verify", "-n", NS, "-I", &request.principal, "-f"])
         .arg(allowed)
         .arg("-s")
         .arg(signature);
@@ -295,36 +292,28 @@ fn candidate<'a>(events: &'a [Event], task: &Task) -> Result<(u64, u64, &'a str,
     Ok((n, seq, sha, accepted.seq))
 }
 
-fn promotion(events: &[Event], task: &Task, repo: &Path, remote: &str) -> Result<Purpose> {
+fn promotion(
+    events: &[Event],
+    task: &Task,
+    repo: &Path,
+    remote: &str,
+) -> Result<(Purpose, Vec<u8>)> {
     let (card, attempt_seq, head, accepted_seq) = candidate(events, task)?;
     if !ops::valid_name(remote) {
         return fail(2, "无效的远程名");
     }
     let repo = repo.canonicalize()?;
-    let out = Command::new("git")
-        .arg("--git-dir")
-        .arg(&repo)
-        .args(["remote", "get-url", "--push", "--all", remote])
-        .output()?;
-    if !out.status.success()
-        || out
-            .stdout
-            .split(|b| *b == b'\n')
-            .filter(|s| !s.is_empty())
-            .count()
-            != 1
-    {
-        return fail(5, "发布必须绑定唯一推送地址");
-    }
-    Ok(Purpose::Promote {
+    let address = super::system::push_url(&repo, remote)?;
+    let operation = Purpose::Promote {
         card,
         attempt_seq,
         head: head.into(),
         accepted_seq,
         repo,
         remote: remote.into(),
-        remote_sha256: ops::digest(&out.stdout),
-    })
+        remote_sha256: ops::digest(&address),
+    };
+    Ok((operation, address))
 }
 
 fn grant<'a>(events: &'a [Event], task: &Task, op: &Purpose) -> Result<&'a Event> {
@@ -444,9 +433,15 @@ fn history(log: &Log) -> Result<Vec<Event>> {
         .events)
 }
 
-pub(super) fn promote(log: &Path, n: u64, head: &str, repo: &Path, remote: &str) -> Result<()> {
+pub(super) fn promote(
+    log: &Path,
+    n: u64,
+    head: &str,
+    repo: &Path,
+    remote: &str,
+) -> Result<Option<super::system::Readback>> {
     if !log.is_dir() {
-        return Ok(());
+        return Ok(None);
     }
     let events = history(&Log::at(log))?;
     let Some(sent) = events
@@ -467,15 +462,15 @@ pub(super) fn promote(log: &Path, n: u64, head: &str, repo: &Path, remote: &str)
         }
     }
     if !required(&events, task.as_ref(), sent.data.get("resource").is_some())? {
-        return Ok(());
+        return Ok(None);
     }
     let task = task.ok_or_else(|| Fault(5, "本站发布需要审批任务".into()))?;
-    let op = promotion(&events, &task, repo, remote)?;
+    let (op, address) = promotion(&events, &task, repo, remote)?;
     if !matches!(&op,Purpose::Promote{card,head:sha,..} if *card==n && sha==head) {
         return fail(5, "发布目标已经变化");
     }
     verified(&events, &task, &op, log)?;
-    Ok(())
+    super::system::Readback::checked(repo, remote, &address).map(Some)
 }
 
 pub(crate) fn run(argv: &[String]) -> i32 {
@@ -546,7 +541,7 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                     )?
                 } else {
                     match (promote, repo) {
-                        (true, Some(ref dir)) => promotion(&events, &task, dir, &remote)?,
+                        (true, Some(ref dir)) => promotion(&events, &task, dir, &remote)?.0,
                         (false, None) => Purpose::Dispatch,
                         _ => return fail(2, "发布批准须提供 --promote 和 --repo"),
                     }

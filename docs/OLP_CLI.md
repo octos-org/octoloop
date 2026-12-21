@@ -13,7 +13,7 @@
 
 [派单、返工与人工签批](OLP_GOVERNANCE.md) 说明 `task`、`approval`、`--attempt-seq` 与 Git 接收门禁。合约见 `.spec/task-olp-governance.spec.md`。
 
-[精确会话接续](OLP_SESSION.md) 说明 `session register|list|revoke`、`resume <UUID> [--check --json]` 与 Hub 只读对账。合约见 `.spec/task-olp-session.spec.md`。
+[精确会话接续](OLP_SESSION.md) 说明 `session register|list|revoke`、可选的 `--allow-fast-forward` 和 `--rex`、`resume <UUID> [--check --json]` 与 Hub 只读对账。合约见 `.spec/task-olp-session.spec.md` 和 `.spec/task-olp-program-resume.spec.md`。
 
 [任务依赖与验收](OLP_SCHEDULING.md) 说明 `task configure`、`task pull`、`approval challenge --evidence` 和 `manual_review`。合约见 `.spec/task-olp-scheduler.spec.md`。
 

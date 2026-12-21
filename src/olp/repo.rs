@@ -473,7 +473,7 @@ fn is_sha(s: &str) -> bool {
 /// Read exactly one local binding without trimming the path or silently
 /// losing empty entries. The hook and publisher use the same git directory.
 pub(super) fn board_binding(repo: &Path) -> Result<Option<PathBuf>, String> {
-    let out = Command::new("git")
+    let out = super::system::hub_git()
         .arg("--git-dir")
         .arg(repo)
         .args(["config", "--local", "--null", "--get-all", "olp.board"])

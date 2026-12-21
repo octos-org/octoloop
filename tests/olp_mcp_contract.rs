@@ -347,11 +347,19 @@ fn ask_outer_returns_the_answer_without_waiting_for_a_slow_hub() {
     );
     // The question itself is on its way to the hub all the same.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !seen.exists() && Instant::now() < deadline {
+    // Shell redirection creates the file before echo writes the record.
+    // Observe the request itself, including when the file is still empty.
+    loop {
+        let calls = std::fs::read_to_string(&seen).unwrap_or_default();
+        if calls.contains("question ask") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hub did not receive question ask, recorded {calls:?}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let calls = std::fs::read_to_string(&seen).unwrap_or_default();
-    assert!(calls.contains("question ask"), "{calls}");
 }
 
 /// Scenario: 限额拒绝 — the 4th ask on one slice is refused and questions/

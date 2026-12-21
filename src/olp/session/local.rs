@@ -211,38 +211,62 @@ pub(super) fn vacant(cwd: &Path) -> Result<bool> {
     }
 }
 
-fn git_head(cwd: &Path) -> Result<String> {
-    let mut cmd = std::process::Command::new("/usr/bin/git");
-    cmd.env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .current_dir(cwd)
-        .args(["rev-parse", "--show-toplevel", "--verify", "HEAD"]);
-    let out = crate::olp::proc::run_with(
-        cmd,
-        None,
-        std::time::Duration::from_secs(8),
-        crate::olp::proc::Options {
-            max_output: Some(8192),
-            isolate_group: true,
-        },
-    )
-    .map_err(|_| Fault(5, "无法核对 Git 工作树".into()))?;
-    let text = std::str::from_utf8(&out.stdout).unwrap_or("");
+/// Recovery is local and read-only. Do not let replacement refs, legacy
+/// grafts or a partial clone's lazy fetch supply a different ancestry.
+fn git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let mut cmd = crate::olp::system::git();
+    cmd.current_dir(cwd)
+        .env("GIT_GRAFT_FILE", "/dev/null")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .args([
+            "-c",
+            "advice.graftFileDeprecated=false",
+            "-c",
+            "core.commitGraph=false",
+        ])
+        .args(args);
+    let out = crate::olp::proc::run_with_cap(cmd, None, std::time::Duration::from_secs(8), 8192)
+        .map_err(|_| Fault(5, "无法核对 Git 工作树或已超时".into()))?;
+    if out.code != Some(0) || out.truncated {
+        return fail(5, "无法核对 Git 工作树、分支或提交历史");
+    }
+    Ok(out.stdout)
+}
+
+fn git_head(cwd: &Path, allow_fast_forward: bool) -> Result<(String, Option<String>)> {
+    let mut args = vec!["rev-parse", "--show-toplevel"];
+    if allow_fast_forward {
+        args.extend(["HEAD^{commit}", "--symbolic-full-name", "HEAD"]);
+    } else {
+        args.extend(["--verify", "HEAD^{commit}"]);
+    }
+    let raw = git(cwd, &args)?;
+    let text = std::str::from_utf8(&raw).unwrap_or("");
     let mut lines = text.lines();
     let root = lines.next().unwrap_or_default();
     let sha = lines.next().unwrap_or_default();
-    if out.code != Some(0)
-        || out.truncated
-        || lines.next().is_some()
+    let branch = if allow_fast_forward {
+        let name = lines.next().unwrap_or_default();
+        if !name.starts_with("refs/heads/")
+            || name.chars().any(char::is_control)
+            || git(cwd, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])?
+                != format!("{name}\n").as_bytes()
+        {
+            return fail(5, "允许快进时必须处于明确的本地 Git 分支");
+        }
+        Some(name.into())
+    } else {
+        None
+    };
+    if lines.next().is_some()
         || Path::new(root) != cwd
         || !matches!(sha.len(), 40 | 64)
         || !sha.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return fail(5, "必须从原 Git 工作树根目录恢复，且需要有效的 HEAD");
     }
-    Ok(sha.into())
+    Ok((sha.into(), branch))
 }
 
 /// Only fixed program names, independent of the locator. Changing the
@@ -287,16 +311,23 @@ pub(super) struct Agent {
     transcript_ino: u64,
     metadata_sha256: String,
     git_head: String,
+    // Omit the opt-in binding for strict (including existing v1) locators.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fast_forward_branch: Option<String>,
     binary_sha256: String,
     installation_sha256: String,
 }
 
 impl Agent {
+    pub fn allows_fast_forward(&self) -> bool {
+        self.fast_forward_branch.is_some()
+    }
     pub fn capture(
         provider: Provider,
         id: &str,
         path: &Path,
         cwd: &Path,
+        allow_fast_forward: bool,
     ) -> Result<(Self, PathBuf)> {
         if !crate::olp::unit::is_uuid(id) || !path.symlink_metadata()?.is_file() {
             return fail(5, "需要已保存的精确会话 UUID 与普通账本文件");
@@ -364,6 +395,7 @@ impl Agent {
             break;
         }
         let (program, binary_sha256) = program(provider, cwd)?;
+        let (git_head, fast_forward_branch) = git_head(cwd, allow_fast_forward)?;
         let installation_sha256 = ops::digest(program.as_os_str().as_encoded_bytes());
         Ok((
             Self {
@@ -373,18 +405,36 @@ impl Agent {
                 transcript_dev: meta.dev(),
                 transcript_ino: meta.ino(),
                 metadata_sha256: ops::digest(&prefix),
-                git_head: git_head(cwd)?,
+                git_head,
+                fast_forward_branch,
                 binary_sha256,
                 installation_sha256,
             },
             program,
         ))
     }
-    pub fn command(&self, cwd: &Path) -> Result<Vec<String>> {
-        let (actual, binary) =
-            Self::capture(self.provider, &self.session_id, &self.transcript, cwd)?;
+    pub fn command(&self, cwd: &Path) -> Result<(Vec<String>, String)> {
+        let (mut actual, binary) = Self::capture(
+            self.provider,
+            &self.session_id,
+            &self.transcript,
+            cwd,
+            self.allows_fast_forward(),
+        )?;
+        if actual.fast_forward_branch != self.fast_forward_branch {
+            return fail(5, "工作树已切换 Git 分支，需人工接班");
+        }
+        // Compare all immutable fields, checking only the tip separately.
+        let tip = std::mem::replace(&mut actual.git_head, self.git_head.clone());
         if actual != *self {
-            return fail(5, "工作树 HEAD、Agent 安装或会话账本已变，需人工接班");
+            return fail(5, "Agent 安装或会话账本已变，需人工接班");
+        }
+        if tip != self.git_head {
+            if !self.allows_fast_forward() {
+                return fail(5, "工作树 HEAD 已变，需人工接班");
+            }
+            git(cwd, &["merge-base", "--is-ancestor", &self.git_head, &tip])
+                .map_err(|_| Fault(5, "无法证明当前 HEAD 从登记提交快进，需人工接班".into()))?;
         }
         let mut args = vec![binary.to_string_lossy().into_owned()];
         match self.provider {
@@ -392,6 +442,16 @@ impl Agent {
             Provider::Claude => args.push("--resume".into()),
         }
         args.push(self.session_id.clone());
-        Ok(args)
+        Ok((args, tip))
+    }
+
+    /// Do not accept even a valid fast-forward *during* a reconciliation.
+    /// A new checkout needs a fresh check against its own Hub snapshot.
+    pub fn confirm_checkout(&self, cwd: &Path, tip: &str) -> Result<()> {
+        let (current, branch) = git_head(cwd, self.allows_fast_forward())?;
+        if current != tip || branch != self.fast_forward_branch {
+            return fail(5, "对账期间 Git 分支或 HEAD 已变化，请重新核对");
+        }
+        Ok(())
     }
 }

@@ -2,6 +2,7 @@
 use super::{A, B, BIN, Site};
 use rustix::process::{Pid, Signal, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -39,6 +40,9 @@ impl Drop for Terminal {
 
 impl Terminal {
     fn open(site: &Site, args: &[&str], token: &str) -> Self {
+        Self::with_tostop(site, args, token, false)
+    }
+    fn with_tostop(site: &Site, args: &[&str], token: &str, tostop: bool) -> Self {
         let master = File::from(openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap());
         rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
         rustix::fs::fcntl_setfl(&master, rustix::fs::OFlags::NONBLOCK).unwrap();
@@ -52,12 +56,18 @@ impl Terminal {
                 .open(name.to_str().unwrap())
                 .unwrap()
         };
+        let input = slave();
+        if tostop {
+            let mut settings = tcgetattr(&input).unwrap();
+            settings.local_modes.insert(LocalModes::TOSTOP);
+            tcsetattr(&input, OptionalActions::Now, &settings).unwrap();
+        }
         let mut c = site.cmd(BIN);
         c.args(args)
             .env("OSC7577_TOKEN", token)
             .env("HERDR_ENV", "fake")
             .env("PROGRAM_RESUME_TOKEN", "legacy-token")
-            .stdin(slave())
+            .stdin(input)
             .stdout(slave())
             .stderr(slave());
         // SAFETY: the child owns fd 0, opened on our private tty. Only
@@ -332,4 +342,35 @@ fn interrupted_wrapper_does_not_clear_or_reacquire_a_live_r7_holder() {
         fs::read_to_string(s.path("leases")).unwrap(),
         "VALID\nVALID\n"
     );
+}
+
+#[test]
+fn agent_registration_precedes_tui_output_even_with_tostop() {
+    let s = Site::new();
+    s.executable("bin/codex", "#!/bin/sh\nprintf first-frame\n");
+    let id = s.register("outer-duty", "codex", A, &["--rex"]);
+    let mut p = Terminal::with_tostop(&s, &["resume", &id], TOKEN, true);
+    assert!(p.exit().success(), "{:?}", p.text());
+    p.verify(&s, &id, true);
+    let text = p.text();
+    assert!(text.starts_with(PREFIX), "{text:?}");
+    assert!(text.split_once(ST).unwrap().1.starts_with("first-frame"));
+    s.check(&id, 5);
+}
+
+#[test]
+fn failed_exec_clears_only_the_terminal_and_real_exit_127_keeps_recovery() {
+    let s = Site::new();
+    // An executable file can pass the installation checks even if the OS
+    // cannot find its interpreter. A real program may also exit with 127.
+    s.executable("bin/codex", "#!/nonexistent/octoloop-test/interpreter\n");
+    s.executable("bin/claude", "#!/bin/sh\nprintf running\nexit 127\n");
+    for (provider, thread, code, clear) in [("codex", A, 4, true), ("claude", B, 127, false)] {
+        let id = s.register("outer-duty", provider, thread, &["--rex"]);
+        let mut p = Terminal::with_tostop(&s, &["resume", &id], TOKEN, true);
+        assert_eq!(p.exit().code(), Some(code), "{:?}", p.text());
+        p.verify(&s, &id, clear);
+        assert_eq!(p.text().contains("running"), !clear);
+        s.check(&id, 0);
+    }
 }

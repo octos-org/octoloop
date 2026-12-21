@@ -484,6 +484,42 @@ impl Site {
     fn git(&self, args: &[&str]) -> String {
         self.other("git", args)
     }
+    fn accepted_install(&self) -> String {
+        self.init("marked");
+        self.unit("m07");
+        self.risk();
+        self.authorize(&[]);
+        let a = self.json(DISPATCH)["attempt_seq"].to_string();
+        self.git_setup();
+        self.run(
+            &["repo", "push", "1", "--verified-by", "m07-codex"],
+            "",
+            &[],
+            1,
+        );
+        self.ok(&[
+            "repo",
+            "push",
+            "1",
+            "--verified-by",
+            "m07-codex",
+            "--attempt-seq",
+            &a,
+        ]);
+        self.ok(&[
+            "card",
+            "ack",
+            "1",
+            "done",
+            "passed",
+            "--log",
+            "log",
+            "--attempt-seq",
+            &a,
+        ]);
+        self.ok(&["card", "accept", "1", "review", "--log", "log"]);
+        a
+    }
     fn git_setup(&self) {
         self.git(&["init", "-q", "-b", "task/1"]);
         self.git(&["commit", "--allow-empty", "-q", "-m", "test"]);
@@ -511,39 +547,7 @@ impl Site {
 #[test]
 fn promotion_requires_a_distinct_signature_bound_to_attempt_head_and_exact_destination() {
     let s = Site::new();
-    s.init("marked");
-    s.unit("m07");
-    s.risk();
-    s.authorize(&[]);
-    let a = s.json(DISPATCH)["attempt_seq"].to_string();
-    s.git_setup();
-    s.run(
-        &["repo", "push", "1", "--verified-by", "m07-codex"],
-        "",
-        &[],
-        1,
-    );
-    s.ok(&[
-        "repo",
-        "push",
-        "1",
-        "--verified-by",
-        "m07-codex",
-        "--attempt-seq",
-        &a,
-    ]);
-    s.ok(&[
-        "card",
-        "ack",
-        "1",
-        "done",
-        "passed",
-        "--log",
-        "log",
-        "--attempt-seq",
-        &a,
-    ]);
-    s.ok(&["card", "accept", "1", "review", "--log", "log"]);
+    let a = s.accepted_install();
     let promote = [
         "repo", "promote", "1", "--repo", "hub.git", "--board", "log", "--remote", "github",
     ];
@@ -588,6 +592,165 @@ fn promotion_requires_a_distinct_signature_bound_to_attempt_head_and_exact_desti
         op["head"],
         s.git(&["--git-dir", "publish.git", "rev-parse", "refs/heads/task/1"])
     );
+}
+
+#[test]
+fn signed_promotion_uses_system_git_and_one_repository_destination() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Site::new();
+    s.accepted_install();
+    let target = s.path("publish.git");
+    let other = s.path("elsewhere.git");
+    s.git(&["init", "--bare", "-q", "elsewhere.git"]);
+    let challenge = [
+        "approval",
+        "challenge",
+        "install",
+        "--log",
+        "log",
+        "--principal",
+        "operator",
+        "--expires-at",
+        UNTIL,
+        "--promote",
+        "--repo",
+        "hub.git",
+        "--remote",
+        "github",
+    ];
+    let promote = [
+        "repo", "promote", "1", "--repo", "hub.git", "--board", "log",
+    ];
+    let reference = s.json(&challenge);
+    let marker = s.path("unexpected-tool");
+    for tool in ["git", "ssh-keygen"] {
+        s.write(
+            tool,
+            "#!/bin/sh\nprintf used > \"$HOME/unexpected-tool\"\nexit 72\n",
+        );
+        fs::set_permissions(s.path(tool), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = format!("{}:/usr/bin:/bin", s.0.path().display());
+    let config_key = format!("url.{}.insteadOf", other.display());
+    let env = [
+        ("PATH", path.as_str()),
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", config_key.as_str()),
+        ("GIT_CONFIG_VALUE_0", target.to_str().unwrap()),
+    ];
+    let req = String::from_utf8(s.run(&challenge, "", &env, 0).stdout).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&req).unwrap()["operation"],
+        reference["operation"]
+    );
+    s.sign(&req, "key");
+    s.record(0);
+    s.run(&promote, "", &env, 0);
+    assert!(!marker.exists());
+    assert_eq!(
+        s.git(&["--git-dir", "publish.git", "rev-parse", "refs/heads/task/1"]),
+        reference["operation"]["head"]
+    );
+    assert_eq!(s.git(&["--git-dir", "elsewhere.git", "for-each-ref"]), "");
+    // Any second push URL or an embedded line break fails before signing.
+    for url in [target.to_str().unwrap(), other.to_str().unwrap()] {
+        s.git(&[
+            "--git-dir",
+            "hub.git",
+            "remote",
+            "set-url",
+            "--push",
+            "--add",
+            "github",
+            url,
+        ]);
+    }
+    s.run(&challenge, "", &env, 5);
+    s.git(&[
+        "--git-dir",
+        "hub.git",
+        "config",
+        "--replace-all",
+        "remote.github.pushurl",
+        "invalid\n",
+    ]);
+    s.run(&challenge, "", &env, 5);
+}
+
+#[test]
+fn signed_promotion_checks_the_push_url_even_when_the_fetch_url_has_the_expected_head() {
+    let s = Site::new();
+    s.accepted_install();
+    let publish = s.path("publish.git");
+    s.git(&["init", "--bare", "-q", "mirror.git"]);
+    s.git(&[
+        "--git-dir",
+        "hub.git",
+        "remote",
+        "set-url",
+        "--push",
+        "github",
+        publish.to_str().unwrap(),
+    ]);
+    s.git(&[
+        "--git-dir",
+        "hub.git",
+        "remote",
+        "set-url",
+        "github",
+        s.path("mirror.git").to_str().unwrap(),
+    ]);
+    s.authorize(&["--promote", "--repo", "hub.git", "--remote", "github"]);
+    let promote = [
+        "repo", "promote", "1", "--repo", "hub.git", "--board", "log",
+    ];
+    let reference = "refs/heads/task/1";
+    let head = s.git(&["rev-parse", "HEAD"]);
+    // The fetch mirror is still empty. A real push succeeds immediately.
+    s.ok(&promote);
+    assert_eq!(
+        s.git(&["--git-dir", "publish.git", "rev-parse", reference]),
+        head
+    );
+    assert_eq!(s.git(&["--git-dir", "mirror.git", "for-each-ref"]), "");
+    // The mirror and local tracking ref agree, but the published ref has
+    // since been deleted. A retry must recreate it on the approved target.
+    s.git(&["push", "-q", "mirror.git", reference]);
+    s.git(&["--git-dir", "publish.git", "update-ref", "-d", reference]);
+    s.ok(&promote);
+    assert_eq!(
+        s.git(&["--git-dir", "publish.git", "rev-parse", reference]),
+        head
+    );
+    assert_eq!(s.git(&["--git-dir", "hub.git", "remote"]), "github");
+
+    // The signed push URL comes from expanding "publish". A second
+    // expansion during readback would redirect us to the mirror.
+    s.git(&[
+        "--git-dir",
+        "hub.git",
+        "config",
+        "remote.github.pushurl",
+        "publish",
+    ]);
+    s.git(&[
+        "--git-dir",
+        "hub.git",
+        "config",
+        &format!("url.{}.insteadOf", publish.display()),
+        "publish",
+    ]);
+    s.git(&[
+        "--git-dir",
+        "hub.git",
+        "config",
+        &format!("url.{}.insteadOf", s.path("mirror.git").display()),
+        publish.to_str().unwrap(),
+    ]);
+    s.git(&["--git-dir", "publish.git", "update-ref", "-d", reference]);
+    let denied = s.run(&promote, "", &[], 5);
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("回读地址"));
+    assert_eq!(s.git(&["--git-dir", "publish.git", "for-each-ref"]), "");
 }
 
 #[test]

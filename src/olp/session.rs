@@ -149,6 +149,9 @@ struct Register {
     card: Option<u64>,
     #[arg(long, requires = "card")]
     attempt_seq: Option<u64>,
+    /// 允许在原 Git 分支上恢复到登记提交的后代，默认要求 HEAD 完全相同
+    #[arg(long, requires = "agent")]
+    allow_fast_forward: bool,
     /// 额外核对本机 GO_ONCE 账本中的授权 ID，可重复
     #[arg(long = "ticket")]
     tickets: Vec<String>,
@@ -156,7 +159,7 @@ struct Register {
     port: Option<u16>,
     #[arg(long)]
     require_auth: bool,
-    /// 仅在恢复后的前台进程就绪时，向支持 OSC 7577 的终端登记 UUID
+    /// 在 Agent 接管前台前或服务就绪时向支持 OSC 7577 的终端登记 UUID
     #[arg(long, alias = "program-resume")]
     rex: bool,
 }
@@ -245,6 +248,7 @@ impl Stub {
 
     fn info(&self) -> Value {
         json!({"id":self.id,"rex":self.rex,"role":self.role(),"provider":self.context.scope.provider,
+            "allow_fast_forward": self.agent.as_ref().is_some_and(Agent::allows_fast_forward),
             "attempt":self.context.scope.attempt,"log_id":self.context.log_id})
     }
 }
@@ -278,7 +282,7 @@ fn register(log: Option<PathBuf>, r: Register) -> Result<Value> {
     };
     let agent = match (r.role.agent(), r.agent, r.session_id, r.transcript) {
         (true, Some(provider), Some(id), Some(path)) => {
-            Some(Agent::capture(provider, &id, &path, &cwd.path)?.0)
+            Some(Agent::capture(provider, &id, &path, &cwd.path, r.allow_fast_forward)?.0)
         }
         (false, None, None, None) => None,
         _ => {
@@ -403,11 +407,13 @@ fn launch_agent(session: &Loaded, agent: &Agent, check: bool) -> Result<i32> {
     } else {
         None
     };
-    let command = agent.command(&s.cwd.path)?;
+    let (command, tip) = agent.command(&s.cwd.path)?;
     if outer {
         reserve(s)?;
     }
     session.check()?;
+    s.cwd.check()?;
+    agent.confirm_checkout(&s.cwd.path, &tip)?;
     // The agent's own foreground process group receives terminal Ctrl+C.
     // A SIGINT directed at the wrapper alone must not abandon the agent.
     signal_hook::flag::register(
@@ -415,9 +421,15 @@ fn launch_agent(session: &Loaded, agent: &Agent, check: bool) -> Result<i32> {
         Arc::new(AtomicBool::new(false)),
     )?;
     let mut report = Report::prepare(s.rex, &s.cwd.path, &s.id);
-    let mut child = crate::outer_duty::spawn_holder_child(&command)
-        .map_err(|e| Fault(4, format!("Agent 启动失败 {e}")))?;
+    // Register while we still own the foreground, before the provider
+    // can write its first TUI frame or enable terminal job control.
     Report::started(&mut report);
+    let mut child = crate::outer_duty::spawn_holder_child(&command).map_err(|e| {
+        // No program started. Undo just this registration, leaving the
+        // binding available for an explicit retry after repair.
+        Report::clear(&mut report);
+        Fault(4, format!("Agent 启动失败 {e}"))
+    })?;
     if let Some(lock) = &hold {
         let _ = crate::outer_duty::write_metadata(
             &lock.lock_path,

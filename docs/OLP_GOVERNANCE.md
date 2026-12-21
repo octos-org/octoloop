@@ -69,3 +69,11 @@ octoloop task dispatch patch-17 --log "$log"
 ```
 
 `approval revoke patch-17 --log "$log" --reason '计划变更'` 使旧签批和未提交的旧挑战失效。已产生的外部效果不会回滚。发布需另行生成 `approval challenge patch-17 --promote --repo "$hub" --remote github …`，再按同一流程签名和登记。签批绑定本轮卡号、采认序号、精确提交、仓库、远端名称与单一推送地址摘要。`repo promote` 仅推送 `task/N`，最终合并仍走原有目标分支核验。
+
+### 签批与发布使用的系统工具
+
+会话核对和 Hub 验签、仓库核对使用 `/usr/bin/git` 和 `/usr/bin/ssh-keygen`。Linux 缺少对应工具时还会查找 `/run/current-system/sw/bin` 下的同名程序。找不到系统工具时停止核对。
+
+签批挑战、签批后的推送和回读使用同一套 Git 环境，只读取仓库配置，忽略调用者的 `PATH`、`GIT_*` 配置覆盖以及系统和用户级 Git 配置。推送地址必须唯一且不含控制字符。请在 Hub 仓库内明确配置远端，避免依赖全局 URL 重写。需要认证时可用 `SSH_AUTH_SOCK` 和 `HOME`，或在仓库内配置可信的凭据助手。普通未要求签批的传输保留原有的认证环境。
+
+若 `pushurl` 与拉取地址不同，签批发布会回读推送地址上的 `refs/heads/task/N`。回读使用仅供当前 Git 进程使用的临时远端，不修改仓库配置。地址被再次重写或无法核对时，推送前即停止。

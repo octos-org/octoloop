@@ -352,6 +352,108 @@ exit "${SIM_EXIT-0}"
     }
 
     #[test]
+    fn fast_forward_is_opt_in_per_binding_and_keeps_the_original_attempt() {
+        let s = Site::new();
+        s.claim();
+        s.git(&["branch", "-m", "task/1"]);
+        let strict = s.register("outer-duty", "codex", A, &[]);
+        let id = s.register("inner-agent", "claude", B, &["--allow-fast-forward"]);
+        let original = fs::read(s.stub(&id)).unwrap();
+        let log = s.log();
+        assert_eq!(s.check(&id, 0)["allow_fast_forward"], true);
+        assert_eq!(s.check(&strict, 0)["allow_fast_forward"], false);
+        for name in ["one", "two"] {
+            s.git(&["commit", "--allow-empty", "-qm", name]);
+            assert_eq!(s.check(&id, 0)["attempt"]["attempt_seq"], 1);
+            s.check(&strict, 5);
+        }
+        assert_eq!(s.log(), log);
+        assert_eq!(fs::read(s.stub(&id)).unwrap(), original);
+        s.run(&["resume", &id], &[("OLP_DENY_AGENTS", "claude")], "", 5);
+        s.ok(&["card", "return", "1", "rework", "--log", "log"]);
+        s.run(&["resume", &id], &[], "", 5);
+        assert!(!s.path("launched").exists());
+    }
+
+    #[test]
+    fn fast_forward_rejects_branch_switch_detach_rewind_and_rewritten_parents() {
+        let s = Site::new();
+        s.git(&["branch", "-m", "task/1"]);
+        s.git(&["commit", "--allow-empty", "-qm", "anchor"]);
+        s.git(&["tag", "anchor"]);
+        let id = s.register("outer-duty", "codex", A, &["--allow-fast-forward"]);
+        s.git(&["checkout", "-qb", "other"]);
+        s.check(&id, 5);
+        s.git(&["checkout", "-q", "--detach"]);
+        s.check(&id, 5);
+        let file = s.transcript("claude", B);
+        s.run(
+            &[
+                "session",
+                "register",
+                "--role",
+                "outer-duty",
+                "--log",
+                "log",
+                "--agent",
+                "claude",
+                "--session-id",
+                B,
+                "--transcript",
+                file.to_str().unwrap(),
+                "--allow-fast-forward",
+            ],
+            &[],
+            "",
+            5,
+        );
+        s.run(
+            &[
+                "session",
+                "register",
+                "--role",
+                "dashboard",
+                "--log",
+                "log",
+                "--allow-fast-forward",
+            ],
+            &[],
+            "",
+            2,
+        );
+        s.git(&["checkout", "-q", "task/1"]);
+        s.git(&["reset", "--quiet", "--hard", "HEAD^"]);
+        s.check(&id, 5);
+        s.git(&["commit", "--allow-empty", "-qm", "diverged"]);
+        s.check(&id, 5);
+        // A local replacement ref or historical graft must not make a
+        // divergent branch look like it descends from the pinned commit.
+        s.git(&["replace", "--graft", "HEAD", "anchor"]);
+        s.check(&id, 5);
+        let graft = s
+            .cmd("/usr/bin/git")
+            .args(["rev-parse", "HEAD", "anchor"])
+            .output()
+            .unwrap();
+        let graft = String::from_utf8(graft.stdout).unwrap().replace('\n', " ");
+        fs::write(
+            s.path("project/.git/info/grafts"),
+            format!("{}\n", graft.trim()),
+        )
+        .unwrap();
+        s.check(&id, 5);
+        assert!(!s.path("launched").exists());
+        s.git(&["reset", "--quiet", "--hard", "anchor"]);
+        s.git(&["commit", "--allow-empty", "-qm", "resumed"]);
+        s.ok(&["resume", &id]);
+        assert_eq!(
+            fs::read_to_string(s.path("launched")).unwrap(),
+            format!("--no-daemon resume {A}\n")
+        );
+        assert_eq!(fs::read_to_string(s.path("leases")).unwrap(), "VALID\n");
+    }
+
+    #[test]
     fn session_lock_and_r7_prevent_duplicate_holders_and_an_unexpected_exit_keeps_the_binding() {
         let s = Site::new();
         let id = s.register("outer-duty", "codex", A, &[]);
@@ -498,6 +600,7 @@ exit "${SIM_EXIT-0}"
     fn remote_unit_needs_no_hub_mount_and_must_reconcile_before_start_and_after_disconnect() {
         let s = Site::new();
         s.claim();
+        s.git(&["branch", "-m", "task/1"]);
         let remote = s.path("hub-storage");
         fs::rename(s.path("project/log"), &remote).unwrap();
         s.executable(
@@ -506,6 +609,13 @@ exit "${SIM_EXIT-0}"
 set -eu
 [ "$5" = "worker@hub" ] || exit 44
 [ ! -e "$HOME/offline" ] || exit 255
+if [ "$6" = reconcile ] && [ -e "$HOME/switch" ]; then
+    if [ -e "$HOME/once" ]; then
+        /usr/bin/git checkout -qb different
+    else
+        : > "$HOME/once"
+    fi
+fi
 printf '%s\n' "$6" >> "$HOME/requests"
 export SSH_ORIGINAL_COMMAND="$6"
 exec "$TEST_OCTOLOOP" remote serve-log --unit m07 --log "$HOME/hub-storage"
@@ -531,6 +641,7 @@ exec "$TEST_OCTOLOOP" remote serve-log --unit m07 --log "$HOME/hub-storage"
                 "1",
                 "--agent",
                 "codex",
+                "--allow-fast-forward",
                 "--session-id",
                 A,
                 "--transcript",
@@ -556,6 +667,14 @@ exec "$TEST_OCTOLOOP" remote serve-log --unit m07 --log "$HOME/hub-storage"
         s.run(&["resume", id], &env, "", 4);
         assert!(!s.path("launched").exists());
         fs::remove_file(s.path("offline")).unwrap();
+        // A checkout while waiting for the final Hub RPC invalidates
+        // the already-inspected local launch, even at the very same SHA.
+        fs::write(s.path("switch"), "").unwrap();
+        s.run(&["resume", id], &env, "", 5);
+        assert!(!s.path("launched").exists());
+        fs::remove_file(s.path("switch")).unwrap();
+        s.git(&["checkout", "-q", "task/1"]);
+        s.git(&["commit", "--allow-empty", "-qm", "next"]);
         s.run(&["resume", id], &env, "", 0);
         assert_eq!(
             fs::read_to_string(s.path("launched")).unwrap(),
@@ -565,7 +684,7 @@ exec "$TEST_OCTOLOOP" remote serve-log --unit m07 --log "$HOME/hub-storage"
         let ops = fs::read_to_string(s.path("requests")).unwrap();
         assert_eq!(
             ops,
-            "reconcile\nsession-bind\nreconcile\nreconcile\nsession-close\n"
+            "reconcile\nsession-bind\nreconcile\nreconcile\nreconcile\nreconcile\nsession-close\n"
         );
         s.run(&["resume", id], &env, "", 5);
     }

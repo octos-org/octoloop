@@ -24,7 +24,22 @@ Hub 日志须已初始化且至少有一条事件。只读检查不会创建主�
 | `watch-serve` | 本机 `--log` 和已登记的持久订阅 | 单实例持续处理，沿用磁盘游标 |
 | `dashboard` | 本机 `--log`，可选 `--port`、`--require-auth` | 仅 `127.0.0.1`，默认端口 7788 |
 
-`session list` 列出绑定和关闭记录，不代表进程存活。工作树根目录、设备号和 inode、Git HEAD、安装路径或程序内容、会话账本身份和元数据不符时暂停。手工核实后撤销并重新登记。工作树允许未提交内容，检查不保证所有未提交文件均未变化。
+`session list` 列出绑定和关闭记录，不代表进程存活。工作树根目录、设备号和 inode、安装路径或程序内容、会话账本身份和元数据不符时暂停。工作树允许未提交内容，检查不保证所有未提交文件均未变化。
+
+### 提交代码后继续同一会话
+
+默认要求 HEAD 与登记时完全相同。旧版存根仍按此规则核对。若会话需要在同一个本地分支连续提交，可以在登记 Agent 时显式加 `--allow-fast-forward`。已有绑定应先核实原实例已停止，再执行 `octoloop session revoke "$old_id"`，使用同一份会话账本重新登记。核对并保存新输出的 `id`。
+
+```sh
+octoloop session register --role outer-duty --log "$log" \
+  --agent codex --session-id "$thread" --transcript "$rollout" \
+  --allow-fast-forward --rex
+octoloop resume "$id" --check --json
+```
+
+登记和只读核对的输出都包含 `allow_fast_forward`。选项只适用于 Agent 角色，不能在 `resume` 时临时加上。启用后会把本地分支全名和原始提交绑定到存根摘要。仅当分支未变、HEAD 仍为原提交或能在本地证明是其后代时才允许恢复。切到同一个提交的另一分支、分离 HEAD、退到登记点之前、历史分叉或缺少必要对象都会暂停。最终对账期间分支或提交发生变化时也会中止本次启动，请重新核对。
+
+比较基准始终是登记时的提交。它无法识别两次核对之间先推进又退回到某个后代的操作，也不验证提交作者。需要固定代码版本的会话请保留默认设置。这个选项不会更新存根、改派任务、放宽签批或重放一次性授权。
 
 支持 Codex 的 `$CODEX_HOME/sessions/**/rollout-…-<UUID>.jsonl` 和 Claude 的 `$CLAUDE_CONFIG_DIR/projects/**/<UUID>.jsonl`。默认目录分别是 `~/.codex` 和 `~/.claude`。在开头 2 MiB 内核对完整元数据行中的 ID 与工作目录。程序从 PATH 的绝对目录解析，拒绝工作树内、组或其他用户可改写的 Agent 可执行文件。重新构造的参数仅有 `codex --no-daemon resume <UUID>` 或 `claude --resume <UUID>`。不会补发提示词、恢复危险参数或猜测最近的对话。未知格式、暂不支持的 Agent、已改变的授权或未保存的会话，使用 `outer resume` 和 `remote inbox` 人工交接。
 
@@ -55,7 +70,7 @@ octoloop resume "$id" --check --json
 octoloop resume "$id"
 ```
 
-终端只收到当前 OctoLoop 安装的绝对路径、`resume`、恢复 UUID 和工作目录。启动后会重新登记。程序需要可验证的 `octoloop` 安装路径，不能位于当前工作树内或允许组和其他用户修改。上报长度限制为 2048 字节。`OSC7577_TOKEN` 只用于本进程的协议摘要，启动任何子进程前已从环境移除。所有手动或一次性命令均不登记，`exec run` 也不转发令牌。
+终端只收到当前 OctoLoop 安装的绝对路径、`resume`、恢复 UUID 和工作目录。Agent 包装器完成对账后，先在前台登记，再启动子进程并交出控制终端。常驻服务在就绪后登记。程序需要可验证的 `octoloop` 安装路径，不能位于当前工作树内或允许组和其他用户修改。上报长度限制为 2048 字节。`OSC7577_TOKEN` 只用于本进程的协议摘要，启动任何子进程前已从环境移除。所有手动或一次性命令均不登记，`exec run` 也不转发令牌。
 
 下面是最小权限的 [Rex 信任规则](https://www.superlogical.com/rex/docs/customize/resume-rules) 示例。将两个绝对路径替换为自己的稳定安装路径和专用工作树目录。Rex 的 `dir` 还覆盖其子目录。不要授予任意子命令、额外 flags 或 shell 通配权限。
 
@@ -72,7 +87,8 @@ rex.set("resume.trust.octoloop", {
 |---|---|
 | Agent 中断流式输出，子进程仍在 | 继续持锁，保留登记 |
 | 子 Agent 正常成功退出、服务收到 Ctrl+C 或订阅自然终止 | 先封存会话，再向仍在线的终端发送 `clear=1` |
-| SIGHUP、SIGTERM、丢失控制终端或异常退出 | 不发 `clear`，下次仍须从头对账 |
+| 已发登记，但操作系统无法启动子程序 | 向在线终端发 `clear=1` 撤回本次登记，保留本地存根和 Hub 绑定，修复后可手工重试 |
+| SIGHUP、SIGTERM、丢失控制终端或已启动的程序异常退出（包括退出码 127） | 不发 `clear`，下次仍须从头对账 |
 | 会话切换、分叉或工作树改变 | 主动撤销旧 UUID，核实新会话后登记。外部 Agent 内部切换不会自动修改已有绑定 |
 
 ## 服务、撤销与安全边界

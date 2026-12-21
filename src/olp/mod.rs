@@ -59,6 +59,7 @@ pub mod stall;
 pub(crate) mod subscriptions;
 pub mod summary;
 pub mod symptom;
+mod system;
 pub(crate) mod task;
 pub(crate) mod transaction;
 pub mod tune;

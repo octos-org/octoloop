@@ -45,11 +45,11 @@ enum Kind {
 }
 
 fn git(repo: &str, args: &[&str]) -> (bool, String, String) {
-    match Command::new("git")
-        .args(["--git-dir", repo])
-        .args(args)
-        .output()
-    {
+    run_git(super::system::hub_git(), repo, args)
+}
+
+fn run_git(mut cmd: Command, repo: &str, args: &[&str]) -> (bool, String, String) {
+    match cmd.args(["--git-dir", repo]).args(args).output() {
         Ok(out) => (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -560,16 +560,19 @@ fn promote(argv: &[String]) -> Result<i32, Fail> {
         )
         .map_err(|e| Fail(e.0, e.1))
     };
-    approve()?;
+    // Keep ordinary credential helpers available when no signature is
+    // required. A signed push must be verified against its push URL.
+    let target = approve()?;
     let reference = format!("refs/heads/task/{number}");
-    let remote_matches = || {
-        let (ok, out, _) = git(
-            &args.repo,
-            &["ls-remote", "--refs", &args.remote, &reference],
-        );
+    let remote_matches = |target: &Option<super::system::Readback>| {
+        let (cmd, name) = match target {
+            Some(t) => (t.git(), &t.name),
+            None => (Command::new("git"), &args.remote),
+        };
+        let (ok, out, _) = run_git(cmd, &args.repo, &["ls-remote", "--refs", name, &reference]);
         ok && out == format!("{head}\t{reference}")
     };
-    if status.state == "submitted" && (args.dry_run || remote_matches()) {
+    if status.state == "submitted" && (args.dry_run || remote_matches(&target)) {
         println!(
             "task/{number} @ {} 已在 {} 上,无需再推",
             short(&head),
@@ -586,8 +589,14 @@ fn promote(argv: &[String]) -> Result<i32, Fail> {
         return Ok(0);
     }
     super::duty::gate("olp-local-pr").map_err(|code| Fail(code, String::new()))?;
-    approve()?;
-    let (ok, _, err) = git(
+    let target = approve()?;
+    let cmd = if target.is_some() {
+        super::system::hub_git()
+    } else {
+        Command::new("git")
+    };
+    let (ok, _, err) = run_git(
+        cmd,
         &args.repo,
         &[
             "push",
@@ -602,7 +611,7 @@ fn promote(argv: &[String]) -> Result<i32, Fail> {
     // A bare repository does not always move the tracking ref on push;
     // record it so `status` can tell without going online.
     let tracking = format!("refs/remotes/{}/task/{number}", args.remote);
-    if !remote_matches() {
+    if !remote_matches(&target) {
         return Err(Fail(
             1,
             format!(
