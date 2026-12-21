@@ -68,24 +68,21 @@ fn real(path: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| absolute(path))
 }
 
-/// This binary as a later command should call it: the `octoscode` on PATH
-/// when that is the same file (a package manager's link survives upgrades),
-/// else the running file.
+/// Persist an absolute package-manager link to this binary when possible.
+/// Another installation earlier on PATH must not hijack the saved command.
 pub(super) fn self_exe() -> String {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("octoscode"));
-    let on_path = std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join("octoscode"))
-            .find(|p| p.is_file())
-    });
-    match on_path {
-        Some(p) if std::fs::canonicalize(&p).ok() == std::fs::canonicalize(&exe).ok() => {
-            std::path::absolute(&p).unwrap_or(p)
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("octoloop"));
+    if let (Ok(real), Some(paths)) = (exe.canonicalize(), std::env::var_os("PATH")) {
+        for name in ["octoloop", "octoscode"] {
+            for dir in std::env::split_paths(&paths).filter(|p| p.is_absolute()) {
+                let candidate = dir.join(name);
+                if candidate.canonicalize().is_ok_and(|path| path == real) {
+                    return candidate.to_string_lossy().into_owned();
+                }
+            }
         }
-        _ => exe,
     }
-    .to_string_lossy()
-    .into_owned()
+    exe.to_string_lossy().into_owned()
 }
 
 fn shell(words: &[&str]) -> String {
@@ -365,14 +362,37 @@ fn card_on_board(text: &str, number: u64) -> Card {
 fn read_card(board: &Path, number: u64) -> Result<Card, String> {
     if board.is_dir() {
         let events = Log::at(board).read().map_err(|e| e.to_string())?;
+        if events
+            .iter()
+            .any(|e| e.card == Some(number) && e.kind == "voided")
+        {
+            return Err(format!("#{number} 已作废"));
+        }
+        if super::cards::unit_of(&events, number).is_some() {
+            super::cards::check_attempt(&events, number, push_attempt()?)?;
+        }
         let scan = super::cards::scan(&events);
         return Ok(scan.entries.get(&number).map(|entry| {
             let review = (!entry.review.is_empty()).then(|| entry.review.clone());
             (entry.unit.clone(), review)
         }));
     }
-    let bytes = std::fs::read(board).map_err(|e| e.to_string())?;
-    Ok(card_on_board(&String::from_utf8_lossy(&bytes), number))
+    if push_attempt()?.is_some() {
+        return Err("Markdown 无法核对 --attempt-seq".into());
+    }
+    let text = std::fs::read_to_string(board).map_err(|e| e.to_string())?;
+    if super::board::scan(&text)
+        .events
+        .get(&number)
+        .is_some_and(|events| {
+            events
+                .iter()
+                .any(|e| e.kind == super::board::EventKind::Voided)
+        })
+    {
+        return Err(format!("#{number} 已作废"));
+    }
+    Ok(card_on_board(&text, number))
 }
 
 fn push_options() -> Vec<String> {
@@ -392,6 +412,21 @@ fn is_signer(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || "._@+-".contains(c))
 }
 
+/// A push option is immutable across both receive hooks. In particular the
+/// post hook must not derive a new attempt from a concurrent return.
+fn push_attempt() -> Result<Option<u64>, String> {
+    let mut supplied = None;
+    for option in push_options() {
+        if let Some(s) = option.strip_prefix("olp-attempt=") {
+            if supplied.is_some() {
+                return Err("重复的 olp-attempt".into());
+            }
+            supplied = Some(super::cards::parse_attempt(s)?);
+        }
+    }
+    Ok(supplied)
+}
+
 /// The signer, when a push option vouches for exactly `new`.
 fn verified_by(new: &str) -> Option<String> {
     push_options().iter().find_map(|option| {
@@ -403,11 +438,11 @@ fn verified_by(new: &str) -> Option<String> {
 /// `m07-codex+claude` → codex, claude (the unit prefix is optional).
 fn signed_reviewers(signer: &str, unit: &str) -> Vec<String> {
     let lower = signer.to_lowercase();
-    let body = lower
-        .strip_prefix(&format!("{}-", unit.to_lowercase()))
-        .unwrap_or(&lower);
-    body.split('+')
+    let prefix = format!("{}-", unit.to_lowercase());
+    lower
+        .split('+')
         .map(str::trim)
+        .map(|part| part.strip_prefix(&prefix).unwrap_or(part))
         .filter(|part| !part.is_empty())
         .map(str::to_string)
         .collect()
@@ -435,8 +470,35 @@ fn is_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn board_of_repo() -> PathBuf {
-    PathBuf::from(git(&["config", "olp.board"], None).unwrap_or_default())
+/// Read exactly one local binding without trimming the path or silently
+/// losing empty entries. The hook and publisher use the same git directory.
+pub(super) fn board_binding(repo: &Path) -> Result<Option<PathBuf>, String> {
+    let out = super::system::hub_git()
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["config", "--local", "--null", "--get-all", "olp.board"])
+        .output()
+        .map_err(|e| format!("无法读取 olp.board: {e}"))?;
+    if out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty() {
+        return Ok(None); // repository predates the local binding
+    }
+    if !out.status.success() {
+        return Err(format!(
+            "无法读取 olp.board: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let path = std::str::from_utf8(&out.stdout)
+        .ok()
+        .and_then(|s| s.strip_suffix('\0'))
+        .filter(|s| !s.trim().is_empty() && !s.contains(['\0', '\r', '\n']))
+        .ok_or("仓库必须且只能配置一个有效的 olp.board")?;
+    Ok(Some(repo.join(path)))
+}
+
+fn board_of_repo() -> Result<PathBuf, String> {
+    let repo = git(&["rev-parse", "--absolute-git-dir"], None)?;
+    board_binding(Path::new(&repo))?.ok_or_else(|| "仓库未配置 olp.board".to_string())
 }
 
 fn pre_receive() -> i32 {
@@ -462,7 +524,10 @@ fn pre_receive() -> i32 {
         eprintln!("olp-hub: 拒收:单元号不合法 {unit}");
         return 1;
     }
-    let board = board_of_repo();
+    let board = match board_of_repo() {
+        Ok(board) => board,
+        Err(why) => return die(1, &format!("拒收，无法确定 olp.board 绑定: {why}")),
+    };
     let mut errors = Vec::new();
     for (new, reference) in &updates {
         let Some(number) = task_number(reference) else {
@@ -506,9 +571,20 @@ fn pre_receive() -> i32 {
         // The card names the reviewers; every one of them must have signed.
         let required = required.unwrap_or_default();
         let signed = signed_reviewers(&signer, &unit);
+        // Apply hub policy even when the host chose its own reviewers or
+        // a signer is extra to the required list.
+        if let Err(why) = super::unit::check_roles(None, &signed) {
+            errors.push(format!("{reference}:#{n} 复验署名 {signer} 不合规，{why}"));
+            continue;
+        }
         let missing: Vec<&str> = required
             .iter()
-            .filter(|r| !signed.contains(&r.to_lowercase()))
+            .filter(|r| {
+                !signed.iter().any(|name| {
+                    super::unit::canonical_agent(name)
+                        .eq_ignore_ascii_case(super::unit::canonical_agent(r))
+                })
+            })
             .map(String::as_str)
             .collect();
         if !missing.is_empty() {
@@ -528,10 +604,7 @@ fn pre_receive() -> i32 {
 
 /// Record a received push on the blackboard.
 fn record(board: &Path, unit: &str, number: &str, new: &str, signer: &str) -> Result<(), String> {
-    let said = format!(
-        "task/{number} @ {} 复验 {signer}",
-        &new[..12.min(new.len())]
-    );
+    let said = format!("task/{number} @ {new} 复验 {signer}");
     if board.is_dir() {
         let card: Option<u64> = number.parse().ok();
         let base = format!("{unit}:pushed:{number}:{new}");
@@ -541,10 +614,16 @@ fn record(board: &Path, unit: &str, number: &str, new: &str, signer: &str) -> Re
             actor: format!("单元({unit})"),
             unit: Some(unit.to_string()),
             key: Some(base.clone()),
-            data: json!({ "text": said }),
+            data: json!({ "text": said, "sha": new, "verified_by": signer }),
         };
         return Log::at(board)
             .append_with(|events| {
+                let n = card.ok_or("卡号无效")?;
+                if super::cards::unit_of(events, n).flatten().as_deref() != Some(unit) {
+                    return Err("单元不再持有该卡".to_string());
+                }
+                super::cards::bind_attempt(events, n, push_attempt()?, &mut draft)?;
+                let base = draft.key.clone().ok_or("缺少推送键")?;
                 // Only the push recorded last can be this one said again
                 // (the hook run twice). A ref moved back to a commit it
                 // was at before is a new push and is recorded as one.
@@ -608,7 +687,15 @@ fn post_receive() -> i32 {
     if unit.is_empty() {
         return 0;
     }
-    let board = board_of_repo();
+    let board = match board_of_repo() {
+        Ok(board) => board,
+        Err(why) => {
+            return die(
+                1,
+                &format!("已收推送，但无法确定 olp.board 绑定，请人工核对登记: {why}"),
+            );
+        }
+    };
     for (new, reference) in &updates {
         let Some(number) = task_number(reference) else {
             continue;
@@ -616,7 +703,17 @@ fn post_receive() -> i32 {
         if new.bytes().all(|b| b == b'0') {
             continue;
         }
-        let signer = verified_by(new).unwrap_or_else(|| "?".to_string());
+        let Some(signer) = verified_by(new) else {
+            eprintln!("olp-hub: 已收 {reference}，缺少对应提交的复验记录，拒绝登记");
+            continue;
+        };
+        if !is_sha(new)
+            || !is_unit(&unit)
+            || super::unit::check_roles(None, &signed_reviewers(&signer, &unit)).is_err()
+        {
+            eprintln!("olp-hub: 已收 {reference}，单元、提交或复验身份无效，拒绝登记");
+            continue;
+        }
         let short = &new[..12.min(new.len())];
         // A failed record does not undo the push; the pusher is told.
         match record(&board, &unit, number, new, &signer) {

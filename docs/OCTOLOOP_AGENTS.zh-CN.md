@@ -23,7 +23,7 @@
      读黑板 → 执行 → commit(绝不 push)→ ACK(done|wontdo|blocked)
 ```
 
-便宜模型干活、可反复重跑;贵模型只花在审查与裁决上。**推送权只在外环**,
+实现方负责执行，外环负责审查与裁决。**推送权只在外环**,
 每个 commit 都过两双眼睛。
 
 ## 1. 只认一个身份
@@ -39,35 +39,46 @@
 
 ## 2. 内环契约
 
-内环契约**与 agent 无关**:任何能读文件、跑命令、被窗格驱动的 agent 都能
-当内环。只有四条:
+遵守项目的 `OLP_DENY_AGENTS`、权限巡检与审批要求。执行器已登录仍须核对授权。
+
+**事件日志单元（`store = log`）。** 从 `octoloop remote inbox [窗格]` 收卡，Markdown 镜像只读。
+单元主持根据 `items` 和 `held` 的 `next` 办理，将本次通知中的 `attempt_seq` 记为 `S`。
+返工先读 `returned.text`。下面演示主持领取新卡，在实现和独立复验通过后推送并回执。
+
+```sh
+octoloop remote progress "$N" claimed --attempt-seq "$S"
+# 等所有指定复验方核验同一提交并通过后再执行
+octoloop repo push "$N" --verified-by "$reviewers" --attempt-seq "$S"
+octoloop remote ack "$N" done "$evidence" --attempt-seq "$S"
+```
+
+重试保留原 `S`，严禁给旧结果换上新轮次。`pickup_only` 只执行 `next.claim` 补确认。
+`snoozed` 等待到期。`manual_review` 暂停处理，请操作员核对。中断后严禁自动重放 GO_ONCE。
+
+**Markdown 黑板。** 使用黑板时遵守以下四条。
 
 1. **读** `<repo>/.octos/OUTER_LOOP_REVIEW.md` 的 `Active` 区。
 2. **执行**编号最小且尚无 `ACK(` 行的条目。已 ACK 的条目与
    `Historical record` 区只供审计——**绝不重放**。
 3. **只 commit,绝不 push。** 推送权在外环。(多机部署的单元例外只有一条:
-   全部复验方通过后,由单元主持用 `octoscode olp repo push`(备用
-   `scripts/olp-task-push.sh`)把 `task/<N>` 推到
-   hub 的本地仓库。那是交出 commit,不是发布;推 GitHub 仍然只在外环。)
+   全部复验通过后，由单元主持用 `octoloop repo push` 把 `task/<N>` 推到 hub 的本地仓库。
+   推 GitHub 仍然只在外环。)
 4. **落 ACK**,在该条目下写一行 v1 定式:
 
 ```
 ACK(done|wontdo|blocked): <说明>
 ```
 
-   (多机部署的单元上,黑板是只读镜像:**每次读板前先执行
-   `octoscode olp remote mirror` 同步它**,否则可能读不到刚派来的卡。这条命令在
-   任何目录都能用。它不可用时(octoscode 太旧、没有 `olp` 子命令)用备用写法:
-   脚本在本机的 octoscode 仓库里,仓库位置记在 `~/.octos/outer/octoscode-home`,即
-   `python3 "$(cat ~/.octos/outer/octoscode-home)/scripts/olp-board-remote.py" mirror`。
-   镜像不能原地写:改用
-   `octoscode olp remote ack <N> done|wontdo|blocked <说明>`(备用
-   `scripts/olp-board-remote.py ack …`),它把同样
-   内容的一行追加到 hub 的权威黑板。olp/v3 起单元里分工:卡上的 `impl:` 行是
+   (使用 Markdown 通道时，单元上的黑板是只读镜像。**每次读板前先执行
+   `octoloop remote mirror` 同步它**,否则可能读不到刚派来的卡。这条命令在
+   任何目录都能用。请通过 `octoloop remote ack <N> done|wontdo|blocked <说明>`
+   向 hub 的权威黑板追加回执。)
+
+   两种通道均按 olp/v3 分工。卡上的 `impl:` 行是
    实现方、`review:` 行是复验方。**实现方做完不向 hub 回执 done**,而是在单元
    复验板 `.octos/UNIT_BOARD.md` 写 `> 实现(<种类>)·提交(#N-rK): <提交号>` 并告诉
    单元主持;复验方把结论写在同一块板上;全部通过后由单元主持推送并向 hub 回执。
-   单元上的内环一律免沙箱启动。)
+   单元内环按操作者明确授权的权限启动。
 
 - `done` — 已执行。说明里附证据:commit hash、测试结果,以及你跑过的
   **逐字复验命令**(crate / 模块 / feature 全写明)。
@@ -113,7 +124,7 @@ ACK(done|wontdo|blocked): <说明>
 ### 3.0 先取权限
 
 ```bash
-octoscode outer-duty hold --project <项目> --signature <署名> \
+octoloop outer-duty hold --project <项目> --signature <署名> \
   --duties <职责> -- <你的 agent 启动命令>
 ```
 
@@ -150,29 +161,20 @@ ls -t ~/.octos/instances/         # 按 mtime 对号(哈希 = 项目 cwd 的 Def
 
 ### 3.2 派单——只追加,不改写
 
-写入必须走原子追加助手(flock 互斥,正文从 stdin 喂)。助手在 octoscode
-仓库内是 `scripts/olp-board-append.sh`;`olp-init.sh` 会为其他项目在
-`~/.octos/outer/board-append.sh` 装一份。**编号由助手在锁内分配**:标题
-写 `{N}`,助手取板上最大号 +1 填入,并把编号打印到 stdout——多个写入方
-并发也不会撞号:
+使用 `octoloop board append`，从标准输入提供正文。Rust 命令持有板锁，按当前最大号加一，
+将 `{N}` 替换为新编号并打印到标准输出。
 
 ```bash
-~/.octos/outer/board-append.sh <板> <<'EOF'
+octoloop board append "$board" <<'EOF'
 ### {N}. <标题>(<日期>,<署名>)
-...正文(可以用 {N} 引用自己的编号,例如分支 task/{N})...
+...正文(可以用 {N} 引用自己的编号，例如分支 task/{N})...
 EOF
 ```
 
 可能重发的写入(断网重试、离线队列回放)加 `--key <自然键>`:同一个键
 已在板上时不再追加,返回原编号。键只允许 `[A-Za-z0-9._:/@+=-]`。
 
-自己写死编号的旧写法(`### 12. …`)仍然接受,但取号和写入之间没有锁,
-并发下会撞号,新条目不要用。旧版助手(不认 `{N}`)用
-`cp scripts/olp-board-append.sh ~/.octos/outer/board-append.sh` 更新。
-
-助手依赖 `flock(1)`:Linux 属 util-linux;macOS 用 `brew install flock`
-(非交互 ssh 的 PATH 不含 Homebrew 目录,助手会自己到 `/opt/homebrew/bin`
-与 `/usr/local/bin` 找)。找不到时助手退出码 2,不写入任何内容。
+新条目一律用 `{N}`，避免手工取号导致并发冲突。文件锁由二进制直接获取。
 
 条目必须**自包含**:背景、精确文件与行号、修法方向、验收标准、分支名
 (基于 main)、预算档,并写明"只 commit 不 push,主审复验后代推"。
@@ -187,7 +189,7 @@ EOF
 > 外环(<署名>)·R2 记档(#N):<声称 vs 复验事实>
 ```
 
-另有三条行首定式供收件箱(`scripts/olp-inbox.py`)机械识别。它们按 `#N`
+另有三条行首定式供收件箱(`octoloop board inbox`)机械识别。它们按 `#N`
 归属,写在板上任何位置都算,同样**逐字照抄**:
 
 ```
@@ -196,7 +198,7 @@ EOF
 > 外环(<署名>)·搁置(#N) 至 YYYY-MM-DD:<等什么>
 ```
 
-`olp-inbox.py <板>` 从这些行和 ACK 行算出每张卡现在等谁:**收件箱**
+`octoloop board inbox <板>` 从这些行和 ACK 行算出每张卡现在等谁:**收件箱**
 (内环已 ACK 或单元已推送,等外环决定)、**进行中**(等内环 ACK)、**搁置**
 (到期前不打扰)、**已了结**(已采认、已打回、被改判作废、已归档;派给单元的
 卡被打回后是进行中,等它返工)。状态
@@ -298,7 +300,7 @@ octoscode --stdio-command 'octos serve --stdio --solo --danger-full-access'
 | `permission profile is not allowed outside local solo mode` | serve 少了 `--solo` |
 | `octos: 'serve' 不是子命令` | 源码构建漏 feature:`cargo build --release --features api` |
 | herdr 注入静默丢失 | 双重门:named-agent 名单**与**窗格前台进程名匹配,缺一即丢。降级 tmux `send-keys` |
-| 黑板没被内环读到 | 黑板被误 track 或跨分支裂脑——确认 `.octos/OUTER_LOOP_REVIEW.md` 已 gitignore;重跑 `olp-init.sh`(幂等) |
+| 黑板没被内环读到 | 黑板被误 track 或跨分支裂脑——确认 `.octos/OUTER_LOOP_REVIEW.md` 已 gitignore;重跑 `octoloop init`(幂等) |
 | MCP 工具(`ask_outer`)不出现 | profile JSON 写坏(时间戳必须 RFC3339 **带 Z**),或会话早于配置——修好后**新建会话** |
 | 全线空转/报错停摆 | 未配 `llm.fallbacks`,主道 quota/auth 拒付 |
 | Linux 构建链接器 SIGBUS / EDQUOT | `/tmp` 是带配额的 tmpfs:`export TMPDIR=$HOME/.local/tmp` |

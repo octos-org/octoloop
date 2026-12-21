@@ -618,6 +618,12 @@ pub fn spawn_holder_child(command: &[String]) -> Result<HolderChild> {
     }
     let child = cmd
         .spawn()
+        .inspect_err(|_| {
+            // pre_exec may have transferred the terminal before exec failed.
+            if let Some(term) = terminal {
+                terminal::reclaim(term);
+            }
+        })
         .wrap_err_with(|| format!("failed to spawn duty child: {}", command[0]))?;
     Ok(HolderChild { child, terminal })
 }
@@ -630,7 +636,11 @@ pub fn spawn_holder_child(command: &[String]) -> Result<HolderChild> {
 #[cfg(target_os = "macos")]
 pub fn spawn_holder_child(command: &[String]) -> Result<HolderChild> {
     let terminal = terminal::capture();
-    let (guardian, agent) = macos::spawn_guarded(command, terminal)?;
+    let (guardian, agent) = macos::spawn_guarded(command, terminal).inspect_err(|_| {
+        if let Some(term) = terminal {
+            terminal::reclaim(term);
+        }
+    })?;
     Ok(HolderChild {
         guardian,
         agent,
@@ -659,24 +669,33 @@ fn process_starttime(pid: u32) -> u64 {
 /// for operators; 0 when unreadable.
 #[cfg(target_os = "macos")]
 pub fn process_starttime(pid: u32) -> u64 {
-    #[allow(unsafe_code)]
-    unsafe {
-        let mut info: libc::proc_bsdinfo = std::mem::zeroed();
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let read = libc::proc_pidinfo(
-            pid as libc::c_int,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdinfo).cast(),
-            size,
-        );
-        if read != size {
-            return 0;
-        }
+    process_info(pid).map_or(0, |info| {
         info.pbi_start_tvsec
             .saturating_mul(1_000_000)
             .saturating_add(info.pbi_start_tvusec)
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn process_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: the ABI structure is aligned, writable and exactly `size`
+    // bytes. Only a complete PROC_PIDTBSDINFO result initializes it.
+    let read = unsafe {
+        libc::proc_pidinfo(
+            i32::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if read != size {
+        return None;
     }
+    // SAFETY: proc_pidinfo returned a full integer-only proc_bsdinfo.
+    Some(unsafe { info.assume_init() })
 }
 
 /// macOS guardian (reaper) implementation. Everything that runs after
@@ -722,9 +741,15 @@ mod macos {
                 return Err(std::io::Error::last_os_error())
                     .wrap_err("outer-duty: failed to create the guardian pipe");
             }
-            // The agent must not inherit either end.
-            libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+            // The agent's successful exec must close the last writer.
+            if libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC) == -1
+                || libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC) == -1
+            {
+                let error = std::io::Error::last_os_error();
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+                return Err(error).wrap_err("outer-duty: failed to seal the guardian pipe");
+            }
 
             let wrapper = libc::getpid();
             let guardian = libc::fork();
@@ -739,15 +764,16 @@ mod macos {
                 guardian_main(wrapper, fds[1], argv.as_ptr(), terminal);
             }
             libc::close(fds[1]);
-            let agent = read_pid(fds[0]);
-            libc::close(fds[0]);
+            // SAFETY: the wrapper owns the only remaining read descriptor.
+            use std::os::fd::FromRawFd;
+            let agent = read_pid(std::fs::File::from_raw_fd(fds[0]));
             match agent {
                 Some(agent) => Ok((guardian, agent)),
                 None => {
                     let mut status = 0;
                     waitpid_retry(guardian, &mut status);
                     Err(eyre!(
-                        "failed to spawn duty child: {} (guardian exited before starting it)",
+                        "failed to spawn duty child: {} (guardian or exec failed)",
                         command[0]
                     ))
                 }
@@ -824,15 +850,15 @@ mod macos {
                     libc::sigaction(*signal, &previous[index], std::ptr::null_mut());
                 }
                 libc::execvp(*argv, argv);
-                let message = b"outer-duty hold: failed to exec the duty child\n";
-                libc::write(2, message.as_ptr().cast(), message.len());
+                // Distinguish a failed exec from a program that ran and
+                // returned 127. The marker may precede or follow the pid.
+                report(report_fd, &[0]);
                 libc::_exit(127);
             }
             // Set the group from this side too, so it exists before the
             // first kill regardless of scheduling.
             libc::setpgid(agent, agent);
-            let bytes = agent.to_ne_bytes();
-            libc::write(report_fd, bytes.as_ptr().cast(), bytes.len());
+            report(report_fd, &agent.to_ne_bytes());
             libc::close(report_fd);
             watch_exit(kq, agent);
 
@@ -972,28 +998,25 @@ mod macos {
         }
     }
 
-    /// Read one native-endian pid from the report pipe (None on EOF or a
-    /// short read).
-    unsafe fn read_pid(fd: libc::c_int) -> Option<libc::pid_t> {
-        let mut bytes = [0u8; std::mem::size_of::<libc::pid_t>()];
-        let mut filled = 0usize;
+    // Both writes fit in PIPE_BUF and are atomic. Only async-signal-safe
+    // calls here, in both children after fork.
+    unsafe fn report(fd: libc::c_int, bytes: &[u8]) {
         unsafe {
-            while filled < bytes.len() {
-                let read = libc::read(
-                    fd,
-                    bytes.as_mut_ptr().add(filled).cast(),
-                    bytes.len() - filled,
-                );
-                if read > 0 {
-                    filled += read as usize;
-                } else if read == -1 && *libc::__error() == libc::EINTR {
-                    continue;
-                } else {
-                    return None;
-                }
-            }
+            while libc::write(fd, bytes.as_ptr().cast(), bytes.len()) == -1
+                && *libc::__error() == libc::EINTR
+            {}
         }
-        Some(libc::pid_t::from_ne_bytes(bytes))
+    }
+
+    /// Wrapper side. Success is exactly one native pid followed by EOF
+    /// from close-on-exec. An extra byte in either order means exec failed.
+    fn read_pid(pipe: std::fs::File) -> Option<libc::pid_t> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        pipe.take(std::mem::size_of::<libc::pid_t>() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        Some(libc::pid_t::from_ne_bytes(bytes.try_into().ok()?))
     }
 }
 

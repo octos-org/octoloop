@@ -418,3 +418,164 @@ fn local_pr_rejects_bad_usage() {
         );
     }
 }
+
+fn run_log_command(args: &[&str]) {
+    let out = Command::new(tool()).args(args).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+}
+
+fn compact_import(board: &std::path::Path) {
+    let log = board.to_str().unwrap();
+    // A legacy receipt without a clock must not become old at import.
+    // Then exercise a real rebase with known source times on this fixture.
+    run_log_command(&["log", "compact", log, "--keep-days", "0", "--keep", "0"]);
+    let segment = board.join("events-000001.jsonl");
+    assert!(segment.is_file());
+    let mut dated = String::new();
+    for line in std::fs::read_to_string(&segment).unwrap().lines() {
+        let mut row: serde_json::Value = serde_json::from_str(line).unwrap();
+        row["data"]["source_ts"] = serde_json::json!("2020-01-01T12:00:00Z");
+        dated.push_str(&row.to_string());
+        dated.push('\n');
+    }
+    std::fs::write(&segment, dated).unwrap();
+    run_log_command(&["log", "compact", log, "--keep-days", "0", "--keep", "0"]);
+    assert!(board.join("archive/events-000001.jsonl").is_file());
+}
+
+/// Scenario: 复验提交号在导入和压缩后仍能解析，作废永久撤销发布资格
+#[test]
+fn promotion_survives_import_and_compaction_but_not_a_void() {
+    let h = Hub::new();
+    h.board_line("## Active\n### 1. test\nunit: m01\n> 单元(m01)·进度(#1): claimed");
+    h.unit_push(1, "v1");
+    h.board_line("> 内环(m01)·#1 ACK(done): done\n> 外环(hub)·采认(#1): ok");
+    assert!(h.run(&["promote", "1", "--dry-run"]).status.success());
+    let source = h.dir.path().join("source.md");
+    std::fs::rename(h.board(), &source).unwrap();
+    let board = h.board();
+    let log = board.to_str().unwrap();
+    run_log_command(&["board", "import", source.to_str().unwrap(), "--to", log]);
+    assert_eq!(h.state(1), "accepted");
+    assert!(h.run(&["promote", "1", "--dry-run"]).status.success());
+    compact_import(&board);
+    assert_eq!(h.state(1), "accepted");
+    assert!(h.run(&["promote", "1", "--dry-run"]).status.success());
+    // Re-import with a later void. Neither another acceptance nor a tracking
+    // ref at the same hash can restore authorization for that card.
+    std::fs::rename(h.board(), h.dir.path().join("prior")).unwrap();
+    std::fs::rename(&source, h.board()).unwrap();
+    h.board_line("> 外环(hub)·改判(作废 #1): stop\n> 外环(hub)·采认(#1): stale");
+    assert_eq!(h.state(1), "voided");
+    assert_eq!(h.run(&["promote", "1"]).status.code(), Some(1));
+    std::fs::rename(h.board(), &source).unwrap();
+    run_log_command(&["board", "import", source.to_str().unwrap(), "--to", log]);
+    compact_import(&board);
+    assert_eq!(h.state(1), "voided");
+    assert_eq!(h.run(&["promote", "1", "--dry-run"]).status.code(), Some(1));
+    assert_eq!(h.github_ref("refs/heads/task/1"), None);
+}
+
+#[test]
+fn mismatched_receipt_cannot_reuse_an_earlier_verified_head() {
+    let h = Hub::new();
+    let head = h.unit_push(1, "v1");
+    h.board_line(&format!(
+        "> 单元(m01)·本地复验通过(#1): task/9 @ {head} 复验 m01-ver"
+    ));
+    h.board_line("> 外环(hub)·采认(#1): ok");
+    assert_eq!(h.run(&["promote", "1", "--dry-run"]).status.code(), Some(1));
+}
+
+#[test]
+fn promotion_requires_the_board_bound_to_the_repository() {
+    let h = Hub::new();
+    h.unit_push(1, "v1");
+    h.board_line("> 外环(hub)·采认(#1): valid only on this board");
+    let assigned = h.dir.path().join("bound.md");
+    std::fs::write(&assigned, "## Active\n").unwrap();
+    h.hub_git(&["config", "olp.board", assigned.to_str().unwrap()]);
+    for args in [vec!["promote", "1", "--dry-run"], vec!["promote", "1"]] {
+        let out = h.run(&args);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(stderr(&out).contains("olp.board"));
+    }
+    assert_eq!(h.github_ref("refs/heads/task/1"), None);
+    h.hub_git(&["config", "olp.board", h.board().to_str().unwrap()]);
+    assert!(h.run(&["promote", "1", "--dry-run"]).status.success());
+    for extra in [h.board().to_str().unwrap(), ""] {
+        h.hub_git(&["config", "--add", "olp.board", extra]);
+        let out = h.run(&["promote", "1", "--dry-run"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(stderr(&out).contains("olp.board"));
+        h.hub_git(&[
+            "config",
+            "--replace-all",
+            "olp.board",
+            h.board().to_str().unwrap(),
+        ]);
+    }
+}
+
+#[test]
+fn receipt_from_another_unit_cannot_authorize_promotion() {
+    let h = Hub::new();
+    h.board_line("## Active\n### 1. assigned to m02\nunit: m02");
+    h.unit_push(1, "v1"); // The signature is from m01, the commit itself is correct.
+    h.board_line("> 内环(m02)·#1 ACK(done): done\n> 外环(hub)·采认(#1): ok");
+    let denied = || {
+        assert_eq!(h.run(&["promote", "1", "--dry-run"]).status.code(), Some(1));
+        assert_eq!(h.github_ref("refs/heads/task/1"), None);
+    };
+    denied();
+    let source = h.dir.path().join("source.md");
+    let board = h.board();
+    std::fs::rename(&board, &source).unwrap();
+    let import = |strict: bool| {
+        let mut cmd = Command::new(tool());
+        cmd.args(["board", "import"])
+            .arg(&source)
+            .arg("--to")
+            .arg(&board);
+        if strict {
+            cmd.arg("--verify-parity");
+        }
+        cmd.output().unwrap()
+    };
+    let strict = import(true);
+    assert_eq!(strict.status.code(), Some(5), "{}", stderr(&strict));
+    assert!(!board.exists());
+    // A non-strict migration may preserve the original evidence, but a bad
+    // signature must never become publishable by replaying that evidence.
+    assert!(import(false).status.success());
+    denied();
+    compact_import(&board);
+    denied();
+}
+
+#[test]
+fn relative_board_binding_uses_the_bare_repository_not_the_callers_cwd() {
+    let h = Hub::new();
+    h.unit_push(1, "v1");
+    h.board_line("> 外环(hub)·采认(#1): ok");
+    let binding = "relative.md";
+    h.hub_git(&["config", "olp.board", binding]);
+    std::fs::copy(h.board(), h.repo().join(binding)).unwrap();
+    let other = h.dir.path().join("elsewhere");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::copy(h.board(), other.join(binding)).unwrap();
+    let check = |path: &std::path::Path| {
+        Command::new(tool())
+            .current_dir(&other)
+            .args(["repo", "promote", "1", "--dry-run", "--repo"])
+            .arg(h.repo())
+            .arg("--board")
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let ok = check(&h.repo().join(binding));
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    assert_eq!(check(std::path::Path::new(binding)).status.code(), Some(1));
+    assert_eq!(h.github_ref("refs/heads/task/1"), None);
+}

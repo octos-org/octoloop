@@ -17,6 +17,12 @@ use eyre::Result;
 
 use olp_runtime_watch::{OlpRuntimeWatchArgs, OlpRuntimeWatchCli};
 
+/// Called once by the binary before scrubbing terminal credentials.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn capture_resume_credential() {
+    crate::olp::session::capture();
+}
+
 /// Native top-level subcommands outside `olp <group>`.
 const NATIVE_SUBCOMMANDS: &[&str] = &["olp", "olp-mcp-serve", "olp-runtime-watch", "outer-duty"];
 
@@ -28,6 +34,11 @@ where
     S: Into<String>,
 {
     let argv: Vec<String> = args.into_iter().map(Into::into).collect();
+    #[cfg(unix)]
+    if argv.len() == 1 && argv[0] == crate::olp::proc::guard::NAME {
+        crate::olp::proc::guard::watch()?;
+        return Ok(Some(0));
+    }
     if argv.len() <= 1 {
         return Ok(None);
     }

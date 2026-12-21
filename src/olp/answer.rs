@@ -85,6 +85,20 @@ fn pending(dir: &Path) -> Vec<(String, PathBuf, Value)> {
         else {
             continue;
         };
+        // A failed cleanup can leave both originals after consumption.
+        // Only a complete receipt for this exact question closes it.
+        if let (Some(parent), Some(name)) = (dir.parent(), path.file_name()) {
+            let consumed = parent.join("consumed").join(name);
+            if std::fs::read(consumed)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|pair| {
+                    pair["question"] == payload && pair["answer"]["answer"].is_string()
+                })
+            {
+                continue;
+            }
+        }
         let id = id.to_string();
         // A later file with the same id replaces the earlier one.
         out.retain(|(seen, _, _)| *seen != id);

@@ -63,8 +63,9 @@ fn calls(tokens: &[String]) -> Vec<(bool, &str, usize)> {
         .iter()
         .enumerate()
         .filter_map(|(i, token)| {
-            if matches!(base(token), "octoscode" | "octoloop")
-                && tokens.get(i + 1).map(String::as_str) == Some("olp")
+            if base(token) == "octoloop"
+                || (base(token) == "octoscode"
+                    && tokens.get(i + 1).map(String::as_str) == Some("olp"))
             {
                 Some((true, token.as_str(), i))
             } else if is_script(base(token)) {
@@ -141,9 +142,10 @@ fn judge(tokens: &[String], roots: &[String]) -> Option<(&'static str, String)> 
                 "固定在某一版本的工具目录,升级 octoscode 后仍跑旧代码:{path}"
             ));
         } else if !cli {
-            notes.push(format!("调用仓库里的脚本(随 git pull 更新):{path}"));
+            status = worse(status, "warn");
+            notes.push(format!("依赖旧脚本 {path}，请迁移到 octoloop"));
         } else {
-            notes.push(format!("调用 {path} olp"));
+            notes.push(format!("调用 {path}"));
         }
     }
     Some((status, notes.join(";")))
@@ -572,60 +574,67 @@ fn stale_processes() -> Vec<(u32, String)> {
     }
     #[cfg(target_os = "macos")]
     {
-        let text = |cmd: &mut Command| {
-            cmd.output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default()
-        };
-        let uid = text(Command::new("id").arg("-u"));
-        let listing = text(Command::new("ps").args(["-U", uid.trim(), "-o", "pid=,lstart=,comm="]));
-        for line in listing.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let Some(pid) = parts.first().and_then(|p| p.parse::<u32>().ok()) else {
-                continue;
-            };
-            if parts.len() < 7 || pid == me {
-                continue;
-            }
-            // `comm` is the name it was started with, often bare: ask for the
-            // executable's real path when it is not one.
-            let comm = parts[6..].join(" ");
-            if !COMPONENTS.contains(&base(&comm)) {
-                continue;
-            }
-            let path = if Path::new(&comm).is_absolute() {
-                comm
-            } else {
-                let files = text(Command::new("lsof").args([
-                    "-p",
-                    &pid.to_string(),
-                    "-a",
-                    "-d",
-                    "txt",
-                    "-Fn",
-                ]));
-                match files.lines().find_map(|l| l.strip_prefix('n')) {
-                    Some(path) if COMPONENTS.contains(&base(path)) => path.to_string(),
-                    _ => continue,
-                }
-            };
-            let started = chrono::NaiveDateTime::parse_from_str(
-                &parts[1..6].join(" "),
-                "%a %b %d %H:%M:%S %Y",
+        // A global `ps` listing may hang while resolving unrelated process
+        // paths. Inspect the kernel's short names first and only resolve
+        // executables belonging to our user and these components.
+        let uid = rustix::process::getuid().as_raw();
+        // SAFETY: a null output and size zero request only a count.
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) }.clamp(64, 1_000_000);
+        let mut pids = vec![0i32; count as usize + 128];
+        // SAFETY: the initialized pid_t buffer is writable for the exact
+        // byte size passed. Truncating the result never grows the buffer.
+        let got = unsafe {
+            libc::proc_listallpids(
+                pids.as_mut_ptr().cast(),
+                std::mem::size_of_val(&pids[..]) as i32,
             )
-            .ok()
-            .and_then(|at| at.and_local_timezone(chrono::Local).single());
-            let Some(started) = started else { continue };
-            // The file at the path is newer than the process, or gone.
-            let replaced = std::fs::metadata(&path)
+        };
+        pids.truncate(got.max(0) as usize);
+        for p in pids {
+            if p <= 0 || p as u32 == me {
+                continue;
+            }
+            let Some(info) = crate::outer_duty::process_info(p as u32) else {
+                continue;
+            };
+            if info.pbi_ruid != uid {
+                continue;
+            }
+            let name = info.pbi_name.map(|c| c as u8);
+            let Some(name) = name
+                .split(|b| *b == 0)
+                .next()
+                .and_then(|s| std::str::from_utf8(s).ok())
+            else {
+                continue;
+            };
+            if !COMPONENTS.contains(&name) {
+                continue;
+            }
+            let mut bytes = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            // SAFETY: proc_pidpath receives exactly the writable buffer
+            // length. No C string is read beyond that buffer.
+            if unsafe { libc::proc_pidpath(p, bytes.as_mut_ptr().cast(), bytes.len() as u32) } <= 0
+            {
+                continue;
+            }
+            let path = String::from_utf8_lossy(bytes.split(|b| *b == 0).next().unwrap_or_default());
+            if !COMPONENTS.contains(&base(&path)) {
+                continue;
+            }
+            let started = info
+                .pbi_start_tvsec
+                .saturating_mul(1_000_000)
+                .saturating_add(info.pbi_start_tvusec);
+            if started == 0 || crate::outer_duty::process_starttime(p as u32) != started {
+                continue;
+            }
+            let modified = std::fs::metadata(path.as_ref())
                 .and_then(|m| m.modified())
-                .map(|modified| {
-                    chrono::DateTime::<chrono::Local>::from(modified)
-                        > started + chrono::Duration::seconds(1)
-                })
-                .unwrap_or(true);
-            if replaced {
-                out.push((pid, path));
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+            if modified.is_none_or(|time| time.as_micros() > u128::from(started) + 1_000_000) {
+                out.push((p as u32, path.into_owned()));
             }
         }
     }
@@ -717,6 +726,36 @@ fn check_heartbeats(report: &mut Report) {
                 Some(format!(
                     "在单元 {unit} 上升级 octoscode 后重装心跳任务:octoscode olp keepalive heartbeat --unit {unit} --hub <hub>"
                 )),
+            );
+        }
+    }
+}
+
+/// Inspect only the known, locally installed entry points. Never run a
+/// user-provided shell script or recursively scan arbitrary project files.
+fn check_installed_entries(report: &mut Report) {
+    for (rel, fix) in [
+        (
+            ".claude/skills/octoloop/SKILL.md",
+            "核对后使用 octoloop skill install 更新",
+        ),
+        (".octos/outer/board-append.sh", "改用 octoloop board append"),
+        (".octos/outer/watch-board.sh", "改用 octoloop board watch"),
+    ] {
+        let path = home().join(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.contains("scripts/olp-") || text.contains("OCTOSCODE_OLP_LEGACY") {
+            report.add(
+                "legacy",
+                &path.to_string_lossy(),
+                "warn",
+                "安装入口仍引用独立版已删除的脚本或旧回退开关",
+                Some(fix.to_string()),
             );
         }
     }
@@ -814,6 +853,7 @@ pub fn run(argv: &[String]) -> i32 {
     }
     check_keepalive(&mut report);
     check_octoscode_home(&mut report);
+    check_installed_entries(&mut report);
     check_heartbeats(&mut report);
     check_running_versions(&mut report);
 

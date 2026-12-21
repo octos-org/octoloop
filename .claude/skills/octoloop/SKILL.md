@@ -11,5 +11,4 @@ description: OctoLoop 一键入口——一个 skill 上手双环全能力。四
 **完整读取 `skills/octoloop/AGENTS.md`,按其中规程执行。** 读不到就停下
 告知用户,不要凭记忆操作。
 
-在别的项目里用 `/octoloop`:在 octoscode 仓库里执行一次
-`scripts/olp-install-skill.sh`,它会装一张不含固定路径的全局薄卡。
+要在其他项目中使用 `/octoloop`，请运行 `octoloop skill install` 安装全局入口。

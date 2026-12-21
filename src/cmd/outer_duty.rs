@@ -44,34 +44,13 @@ fn run_check(project: &std::path::Path) -> i32 {
     }
 }
 
-fn run_hold(args: &OuterDutyArgs, project: &std::path::Path) -> i32 {
-    if args.command.is_empty() {
-        eprintln!("outer-duty hold: a child command after `--` is required");
-        return 2;
-    }
-    if let Some(refusal) = shared_server_refusal(&args.command) {
-        eprintln!("outer-duty hold: {refusal}");
-        return 2;
-    }
-    let hold = match outer_duty::acquire(project) {
-        Ok(hold) => hold,
-        Err(err) => {
-            eprintln!("outer-duty hold: {err:#}");
-            return 1;
-        }
-    };
-    // Fencing lease: written before the agent starts, handed to it (and to
-    // every command it runs) through the environment, with where to check
-    // it. The process is still single-threaded here.
-    let lease = match outer_duty::new_lease()
-        .and_then(|lease| outer_duty::write_lease(&hold.lock_path, &lease).map(|()| lease))
-    {
-        Ok(lease) => lease,
-        Err(err) => {
-            eprintln!("outer-duty hold: {err:#}");
-            return 1;
-        }
-    };
+/// Shared by hold and the exact-session launcher. Must run before
+/// starting concurrent work. The caller keeps the OS lock through wait.
+pub(crate) fn acquire_lease(project: &std::path::Path) -> eyre::Result<outer_duty::DutyHold> {
+    let hold = outer_duty::acquire(project)?;
+    let lease = outer_duty::new_lease()?;
+    outer_duty::write_lease(&hold.lock_path, &lease)?;
+    // SAFETY: only single-threaded CLI entrypoints call this function.
     let canonical = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
     #[allow(unsafe_code)]
     unsafe {
@@ -87,6 +66,25 @@ fn run_hold(args: &OuterDutyArgs, project: &std::path::Path) -> i32 {
             std::env::set_var("OLP_DUTY_BIN", exe);
         }
     }
+    Ok(hold)
+}
+
+fn run_hold(args: &OuterDutyArgs, project: &std::path::Path) -> i32 {
+    if args.command.is_empty() {
+        eprintln!("outer-duty hold: a child command after `--` is required");
+        return 2;
+    }
+    if let Some(refusal) = shared_server_refusal(&args.command) {
+        eprintln!("outer-duty hold: {refusal}");
+        return 2;
+    }
+    let hold = match acquire_lease(project) {
+        Ok(hold) => hold,
+        Err(err) => {
+            eprintln!("outer-duty hold: {err:#}");
+            return 1;
+        }
+    };
     // #38-r2: spawn first (the sidecar wants the child pid), guardian
     // death-coupled (Linux: setpgid + PDEATHSIG, wrapper sole fd holder;
     // macOS: a guardian process between wrapper and agent) — the wrapper

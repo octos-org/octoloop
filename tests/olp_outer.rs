@@ -21,14 +21,6 @@ fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn has_flock() -> bool {
-    Command::new("sh")
-        .args(["-c", "command -v flock >/dev/null 2>&1"])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 /// herdr as far as `olp outer` uses it. State lives in files next to it:
 /// `workspaces.json`, `busy` (foreground program names, one per line),
 /// `agent_state` ("never": the agent never gets ready), `calls.log` (every
@@ -57,6 +49,12 @@ elif args[:2] == ["workspace", "create"]:
 elif args[:2] == ["pane", "list"]:
     out({"panes": [{"pane_id": w["workspace_id"] + ":p1", "workspace_id": w["workspace_id"]} for w in workspaces]})
 elif args[:2] == ["pane", "process-info"]:
+    if os.path.exists(os.path.join(here, "block_save")):
+        # Break the destination only after the supervisor has acquired
+        # its lock and loaded state. The atomic replace must now fail.
+        root = os.environ["OLP_OUTER_STATE"]
+        name, = [n[:-5] for n in os.listdir(root) if n.endswith(".json.lock")]
+        os.mkdir(os.path.join(root, name))
     busy = os.path.join(here, "busy")
     names = open(busy).read().split() if os.path.exists(busy) else []
     procs = [{"name": "zsh", "pid": 1}] + [{"name": n, "pid": 2} for n in names]
@@ -90,10 +88,21 @@ elif args[:2] == ["pane", "send-keys"]:
     open(os.path.join(here, "entered"), "w").write(args[3])
     out({})
 elif args[:2] == ["pane", "run"]:
+    if os.path.exists(os.path.join(here, "lost_receipt")):
+        root = os.environ["OLP_OUTER_STATE"]
+        name, = [n for n in os.listdir(root) if n.endswith(".json")]
+        state = json.load(open(os.path.join(root, name)))
+        with open(os.path.join(here, "at_dispatch"), "w") as f:
+            json.dump(state, f)
+        print(json.dumps({"error": {"message": "lost receipt"}}))
+        sys.exit(1)
     p = subprocess.Popen(["/bin/sh", "-c", args[3]], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    with open(os.path.join(here, "run.pids"), "a") as f:
-        f.write("%d\n" % p.pid)
+    if os.path.exists(os.path.join(here, "wait_for_exit")):
+        p.wait(timeout=15)
+    else:
+        with open(os.path.join(here, "run.pids"), "a") as f:
+            f.write("%d\n" % p.pid)
     out({})
 else:
     print(json.dumps({"error": {"message": "fake herdr: unsupported " + " ".join(args)}}))
@@ -224,13 +233,11 @@ fn outer_supervise_restarts_a_vacant_outer_and_leaves_a_held_one_alone() {
         "the outer's workspace is created once"
     );
     assert_eq!(sb.calls("pane run"), 1);
-    if has_flock() {
-        assert!(
-            sb.board().contains("外环已自动重启(hub-outer)"),
-            "{}",
-            sb.board()
-        );
-    }
+    assert!(
+        sb.board().contains("外环已自动重启(hub-outer)"),
+        "{}",
+        sb.board()
+    );
 
     // HELD: nothing is started, whatever the interval brings.
     let out = sb.supervise(&[], agent);
@@ -260,6 +267,9 @@ fn outer_supervise_restarts_a_vacant_outer_and_leaves_a_held_one_alone() {
 #[test]
 fn outer_supervise_pauses_after_repeated_failures() {
     let sb = Sb::new();
+    // A still-exiting hold may legitimately be observed as HELD. This
+    // scenario checks the pause after two completed failed launches.
+    std::fs::write(sb.p("herdr/wait_for_exit"), "").unwrap();
     let fails = |extra: &[&str]| {
         let mut args = vec!["--max-restarts", "2", "--wait", "1"];
         args.extend_from_slice(extra);
@@ -275,17 +285,95 @@ fn outer_supervise_pauses_after_repeated_failures() {
         assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
     }
     assert_eq!(sb.calls("pane run"), 2, "no restart while paused");
-    if has_flock() {
-        assert_eq!(
-            sb.board().matches("外环自动重启已暂停").count(),
-            1,
-            "{}",
-            sb.board()
-        );
-    }
+    assert_eq!(
+        sb.board().matches("外环自动重启已暂停").count(),
+        1,
+        "{}",
+        sb.board()
+    );
     let out = fails(&["--reset"]);
     assert_eq!(out.status.code(), Some(1), "--reset allows another try");
     assert_eq!(sb.calls("pane run"), 3);
+}
+
+#[test]
+fn outer_reserves_before_dispatch_and_preserves_invalid_restart_state() {
+    let sb = Sb::new();
+    std::fs::write(sb.p("herdr/lost_receipt"), "").unwrap();
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--max-restarts", "1"];
+        args.extend_from_slice(extra);
+        sb.supervise(&args, "exit 1")
+    };
+    let out = run(&[]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("lost receipt"), "{}", stderr(&out));
+    let at_dispatch: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(sb.p("herdr/at_dispatch")).unwrap()).unwrap();
+    assert_eq!(at_dispatch["restarts"].as_array().unwrap().len(), 1);
+    assert_eq!(at_dispatch["last_pane"], "w1:p1");
+    assert_eq!(run(&[]).status.code(), Some(4));
+    let state = std::fs::read_dir(sb.p("state"))
+        .unwrap()
+        .map(|p| p.unwrap().path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let guard = std::fs::File::open(state.with_extension("json.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&guard).unwrap();
+    let before = std::fs::read(&state).unwrap();
+    assert_eq!(run(&["--reset"]).status.code(), Some(75));
+    assert_eq!(std::fs::read(&state).unwrap(), before);
+    drop(guard);
+    for bad in [
+        "{broken",
+        "[]",
+        r#"{"restarts":[0,null]}"#,
+        r#"{"restarts":[-1]}"#,
+    ] {
+        std::fs::write(&state, bad).unwrap();
+        let out = run(&[]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(stderr(&out).contains("--reset"), "{}", stderr(&out));
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), bad);
+    }
+    assert_eq!(sb.calls("pane run"), 1);
+    assert_eq!(run(&["--reset"]).status.code(), Some(1));
+    assert_eq!(sb.calls("pane run"), 2);
+}
+
+#[test]
+fn outer_failed_restart_checkpoint_never_launches_the_command() {
+    let sb = Sb::new();
+    std::fs::write(sb.p("herdr/block_save"), "").unwrap();
+    let out = sb.supervise(&["--wait", "0"], "exit 1");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("记不下重启记录"), "{}", stderr(&out));
+    assert_eq!(sb.calls("pane run"), 0);
+}
+
+#[test]
+fn outer_rejects_ambiguous_targets_and_unrepresentable_timeouts() {
+    let sb = Sb::new();
+    for args in [
+        ["--ready", "1e99"],
+        ["--settle", "1e99"],
+        ["--wait", "18446744073709551615"],
+    ] {
+        let out = sb.supervise(&args, "exit 1");
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    }
+    assert_eq!(sb.calls("workspace list"), 0);
+    for workspaces in [
+        "null",
+        r#"[{"label":"olp-outer"}]"#,
+        r#"[{"workspace_id":"w1","label":"olp-outer"},{"workspace_id":"w2","label":"olp-outer"}]"#,
+    ] {
+        std::fs::write(sb.p("herdr/workspaces.json"), workspaces).unwrap();
+        let out = sb.supervise(&["--wait", "0"], "exit 1");
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    }
+    assert_eq!(sb.calls("workspace create"), 0);
+    assert_eq!(sb.calls("pane run"), 0);
 }
 
 /// Scenario: 外环窗格里还有程序在跑而锁空着时不重启
@@ -417,7 +505,7 @@ fn outer_supervise_hands_the_restarted_outer_the_resume_prompt() {
     assert!(wait < prompt, "wait first, then prompt: {log}");
     let prompts = std::fs::read_to_string(sb.p("herdr/prompts.log")).unwrap();
     assert!(
-        prompts.contains("octoscode olp outer resume --board"),
+        prompts.contains("octoloop outer resume --board"),
         "{prompts}"
     );
     assert!(prompts.contains("board.md"), "{prompts}");
@@ -482,15 +570,13 @@ fn outer_supervise_notes_a_pane_that_stays_busy_without_the_lock() {
     for round in 1..=3 {
         let out = sb.supervise(&[], "true");
         assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
-        if has_flock() {
-            let notes = sb.board().matches("外环没有持锁").count();
-            assert_eq!(
-                notes,
-                usize::from(round >= 2),
-                "round {round}: {}",
-                sb.board()
-            );
-        }
+        let notes = sb.board().matches("外环没有持锁").count();
+        assert_eq!(
+            notes,
+            usize::from(round >= 2),
+            "round {round}: {}",
+            sb.board()
+        );
     }
     assert_eq!(sb.calls("pane run"), 0);
 }
@@ -502,9 +588,7 @@ fn outer_supervise_notes_a_prompt_that_was_not_delivered() {
     let out = sb.supervise(&["--ready", "1"], "while true; do sleep 0.1; done");
     assert_eq!(out.status.code(), Some(0), "the restart itself succeeded");
     assert!(stderr(&out).contains("接班提示没送到"), "{}", stderr(&out));
-    if has_flock() {
-        assert!(sb.board().contains("接班提示未送达"), "{}", sb.board());
-    }
+    assert!(sb.board().contains("接班提示未送达"), "{}", sb.board());
     assert_eq!(sb.calls("agent prompt"), 0);
 }
 
@@ -563,7 +647,8 @@ fn outer_supervise_writes_its_notes_into_an_event_log() {
         .unwrap();
     let said = stdout(&brief);
     assert!(said.contains("监督任务的留言"), "{said}");
-    assert!(said.contains("olp outer watch"), "{said}");
+    assert!(said.contains("octoloop outer watch"), "{said}");
+    assert!(said.contains("octoloop watch list"), "{said}");
     assert!(said.contains("keepalive list"), "{said}");
     assert!(!said.contains("board watch"), "{said}");
 }
@@ -628,6 +713,10 @@ fn outer_resume_briefs_the_holder_and_warns_anyone_else() {
     assert_eq!(inbox.len(), 1, "{json}");
     assert_eq!(inbox[0]["number"], 7);
     let checklist = json["checklist"].as_array().unwrap();
+    let instructions = json["checklist"].to_string();
+    assert!(instructions.contains("octoloop board inbox"));
+    assert!(instructions.contains("octoloop board summary --board"));
+    assert!(!instructions.contains("octoscode olp"));
     assert!(
         checklist
             .iter()

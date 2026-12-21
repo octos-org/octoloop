@@ -332,3 +332,78 @@ unit: m08
         sb.report(&sb.board(), &["--all"])
     );
 }
+
+/// Scenario: 幂等键、派送窗格、领取、送达失败和独立记录进入结构化事件
+#[test]
+fn import_preserves_retry_and_delivery_semantics() {
+    let text = format!(
+        "## Active\n2026-12-01T12:30:00Z daily note\n<!-- olp-key: note:1 -->\n### 1. first\nunit: m07\n<!-- olp-dispatch: n=1 sha256={} pane=w3:p1 -->\n<!-- olp-key: project:key1 n=1 -->\n> 单元(m07)·进度(#1): claimed\n### 2. second\nverify-of: #1\nunit: m08\n> 单元(m08)·进度(#2): undelivered\n",
+        "a".repeat(64)
+    );
+    let sb = Sandbox::new(&text);
+    let out = olp(&[
+        "board",
+        "import",
+        &sb.board(),
+        "--to",
+        &sb.log(),
+        "--verify-parity",
+        "--json",
+    ]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["parity"], true);
+    assert_eq!(report["keys"], 2);
+    let rows = events(&sb.log());
+    assert!(rows.iter().any(|e| e["key"] == "note:1"
+        && e["data"]["text"] == "2026-12-01T12:30:00Z daily note"
+        && e["data"]["source_ts"] == "2026-12-01T12:30:00+00:00"));
+    assert!(
+        rows.iter()
+            .any(|e| e["key"] == "project:key1" && e["data"]["pane"] == "w3:p1")
+    );
+    assert!(
+        rows.iter()
+            .any(|e| e["card"] == 2 && e["data"]["verify_of"] == 1)
+    );
+    assert_eq!(
+        sb.report(&sb.log(), &["--all"]),
+        sb.report(&sb.board(), &["--all"])
+    );
+    let unit = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+        .args(["remote", "serve-log", "--unit", "m07", "--log", &sb.log()])
+        .env("SSH_ORIGINAL_COMMAND", "inbox")
+        .output()
+        .unwrap();
+    let inbox: serde_json::Value = serde_json::from_slice(&unit.stdout).unwrap();
+    assert_eq!(inbox["items"], serde_json::json!([]));
+    assert_eq!(inbox["held"][0]["number"], 1);
+    let render = olp(&["board", "render", &sb.log()]);
+    assert_eq!(stdout(&render).matches("daily note").count(), 1);
+    assert_eq!(
+        stdout(&render).matches("<!-- olp-key: note:1 -->").count(),
+        1
+    );
+}
+
+#[test]
+fn strict_import_reports_ambiguous_bindings_without_writing() {
+    let sb = Sandbox::new(
+        "## Active\n### 1. first\n<!-- olp-key: same n=1 -->\n### 2. second\n<!-- olp-key: same n=2 -->\n",
+    );
+    let out = olp(&[
+        "board",
+        "import",
+        &sb.board(),
+        "--to",
+        &sb.log(),
+        "--verify-parity",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(!Path::new(&sb.log()).exists());
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["written"], false);
+    assert_eq!(report["parity"], false);
+    assert!(report["differences"].to_string().contains("same"));
+}

@@ -127,12 +127,9 @@ pub fn classify(
     }
     match last {
         Some(Last::Accepted) => return state(Partition::Settled, "已采认"),
-        // A returned card goes back to its unit along the dispatch path and
-        // is pushed again on the same branch: it still occupies the unit.
-        Some(Last::Returned) if entry.unit.is_some() => {
-            return state(Partition::Working, "已打回,等单元返工后重新推送");
+        Some(Last::Returned) if entry.unit.is_none() => {
+            return state(Partition::Settled, "已打回(整改见后续条目)");
         }
-        Some(Last::Returned) => return state(Partition::Settled, "已打回(整改见后续条目)"),
         _ => {}
     }
 
@@ -188,7 +185,12 @@ pub fn classify(
         Some(Last::AckDone) => "待复验:内环已 ACK(done)",
         Some(Last::AckWontdo) => "待回应:内环 ACK(wontdo),接受或升级",
         Some(Last::AckBlocked) => "待解阻塞:内环 ACK(blocked)",
-        Some(Last::Pushed) | Some(Last::Accepted) | Some(Last::Returned) => "待审核:单元已推送",
+        // A later, unexpired snooze suspends rework. Once it expires the
+        // original return still holds the unit and its original attempt.
+        Some(Last::Returned) => {
+            return state(Partition::Working, "已打回,等单元返工后重新推送");
+        }
+        Some(Last::Pushed) | Some(Last::Accepted) => "待审核:单元已推送",
     };
     state(Partition::Inbox, format!("{reason}{expired}"))
 }

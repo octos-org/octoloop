@@ -121,6 +121,88 @@ pub fn unit_of(events: &[Event], n: u64) -> Option<Option<String>> {
         .map(|e| e.unit.clone())
 }
 
+/// A dispatch or return starts a new attempt. Never manufacture an attempt
+/// from the time a retry arrived or from an unrelated event on this card.
+pub(super) fn activation(events: &[Event], n: u64) -> Option<&Event> {
+    events
+        .iter()
+        .rev()
+        .find(|e| e.card == Some(n) && matches!(e.kind.as_str(), "dispatched" | "returned"))
+}
+
+pub(super) fn parse_attempt(raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|v| *v > 0 && v.to_string() == raw)
+        .ok_or_else(|| "--attempt-seq 必须是正整数".into())
+}
+
+/// A pre-upgrade client can only report an ordinary first delivery. Once
+/// returned, an unscoped report is indistinguishable from a stale retry.
+pub(super) fn check_attempt(
+    events: &[Event],
+    n: u64,
+    supplied: Option<u64>,
+) -> Result<u64, String> {
+    attempt_for(events, n, supplied, false)
+}
+
+fn attempt_for(
+    events: &[Event],
+    n: u64,
+    supplied: Option<u64>,
+    delivery_only: bool,
+) -> Result<u64, String> {
+    let start = activation(events, n).ok_or_else(|| format!("没有 #{n} 这张卡"))?;
+    let required = start.kind != "dispatched" || start.data.get("task").is_some();
+    if supplied.map_or(required, |seq| seq != start.seq) {
+        return Err(format!(
+            "#{n} 缺少或不匹配的 --attempt-seq，请按原始派单或返工通知核对，禁止将旧结果补为新轮"
+        ));
+    }
+    if events.iter().any(|e| {
+        e.card == Some(n)
+            && (e.kind == "voided"
+                || e.seq > start.seq
+                    && (e.kind == "archived" || (!delivery_only && e.kind == "accepted")))
+    }) {
+        return Err(format!("#{n} 已被改判作废、采认或归档"));
+    }
+    Ok(start.seq)
+}
+
+pub(super) fn bind_attempt(
+    events: &[Event],
+    n: u64,
+    supplied: Option<u64>,
+    draft: &mut super::log::Draft,
+) -> Result<(), String> {
+    // A late pickup can retire an unclaimed pane delivery. It confers no
+    // permission to reopen an accepted card or report work against it.
+    let pickup = draft.kind == "progress" && draft.data["node"] == "claimed";
+    let seq = attempt_for(events, n, supplied, pickup)?;
+    draft.data["attempt_seq"] = seq.into();
+    if activation(events, n).is_some_and(|e| e.kind == "returned") {
+        draft.key = draft.key.take().map(|key| format!("{key}:a{seq}"));
+    }
+    Ok(())
+}
+
+fn response(event: &Event) -> bool {
+    event.kind == "ack"
+        || event.kind == "progress"
+            && matches!(text(event, "node"), "claimed" | "review" | "rework")
+}
+
+/// Monitoring, usage, questions and failed deliveries are not work. This
+/// watermark is also the identity of a follow-up, even after an alert.
+pub(super) fn last_action(events: &[Event], n: u64) -> Option<&Event> {
+    events.iter().rev().find(|e| {
+        e.card == Some(n)
+            && (matches!(e.kind.as_str(), "dispatched" | "returned" | "pushed") || response(e))
+    })
+}
+
 /// What a unit may see: every event about a card that is with it now, and
 /// its own events that name no card (its questions). Nothing about any
 /// other unit's cards.
@@ -146,6 +228,7 @@ pub fn visible_to<'a>(events: &'a [Event], unit: &str) -> Vec<&'a Event> {
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Pending {
     pub number: u64,
+    pub attempt_seq: u64,
     pub title: String,
     pub pane: String,
     #[serde(rename = "impl")]
@@ -185,6 +268,7 @@ pub fn pending_for(events: &[Event], unit: &str) -> Vec<Pending> {
         }
         out.push(Pending {
             number: *number,
+            attempt_seq: activation(events, *number).map_or(entry.line as u64, |e| e.seq),
             title: entry.title.clone(),
             pane,
             implementer: entry.implementer.clone(),
@@ -210,11 +294,12 @@ pub fn pending_for(events: &[Event], unit: &str) -> Vec<Pending> {
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Held {
     pub number: u64,
+    pub attempt_seq: u64,
     pub title: String,
     pub pane: String,
     /// The card's text as dispatched, for a host that has to read it again.
     pub body: String,
-    /// The last event about the card, and how long ago it was written.
+    /// Last meaningful action, and how long ago it was written.
     pub last_seq: u64,
     pub quiet_seconds: i64,
     /// The outer loop sent the card back and the unit has said nothing
@@ -228,6 +313,23 @@ pub struct Held {
 pub struct Returned {
     pub seq: u64,
     pub text: String,
+}
+
+/// Time-based suppression must use the inbox's date and precedence
+/// rules, including when a snooze expires in a returned attempt.
+pub(super) fn snoozed(
+    events: &[Event],
+    today: chrono::NaiveDate,
+) -> std::collections::BTreeMap<u64, String> {
+    if !events.iter().any(|e| e.kind == "snoozed") {
+        return Default::default();
+    }
+    let mut scan = scan(events);
+    super::inbox::items(&mut scan, today, |_| true)
+        .into_iter()
+        .filter(|i| i.partition == super::inbox::Partition::Snoozed)
+        .filter_map(|i| Some((i.number, i.until?)))
+        .collect()
 }
 
 /// Cards that are over: accepted, voided, or otherwise settled.
@@ -257,21 +359,24 @@ pub fn held_by(events: &[Event], unit: &str, now: chrono::DateTime<chrono::Utc>)
                 e.kind == "ack" || (e.kind == "progress" && text(e, "node") == "claimed")
             })?;
             let dispatched = about().find(|e| e.kind == "dispatched")?;
-            let last = about().next_back()?;
+            let start = activation(events, item.number)?;
+            let last = last_action(events, item.number)?;
+            let returned =
+                start.kind == "returned" && !about().any(|e| e.seq > start.seq && response(e));
             let quiet = chrono::DateTime::parse_from_rfc3339(&last.ts)
                 .map(|at| (now - at.with_timezone(&chrono::Utc)).num_seconds())
                 .unwrap_or(0);
             Some(Held {
                 number: item.number,
+                attempt_seq: start.seq,
                 title: item.title.clone(),
                 pane: text(dispatched, "pane").to_string(),
                 body: text(dispatched, "body").trim().to_string(),
                 last_seq: last.seq,
                 quiet_seconds: quiet,
-                // Still the last word on the card: nothing was done about it.
-                returned: (last.kind == "returned").then(|| Returned {
-                    seq: last.seq,
-                    text: text(last, "text").to_string(),
+                returned: returned.then(|| Returned {
+                    seq: start.seq,
+                    text: text(start, "text").to_string(),
                 }),
             })
         })
@@ -281,27 +386,22 @@ pub fn held_by(events: &[Event], unit: &str, now: chrono::DateTime<chrono::Utc>)
 /// Questions asked through `ask_outer` that were neither answered nor
 /// timed out, in the order they were first asked.
 pub fn pending_questions(events: &[Event]) -> Vec<Question> {
-    let mut asked: Vec<Question> = Vec::new();
-    let mut closed: Vec<&str> = Vec::new();
-    for event in events {
-        let id = text(event, "id");
-        match event.kind.as_str() {
-            "asked" if !id.is_empty() => {
-                let record = Question {
-                    id: id.to_string(),
-                    unit: event.unit.clone(),
-                    question: text(event, "question").trim().to_string(),
-                    line: event.seq as usize,
-                };
-                match asked.iter_mut().find(|q| q.id == record.id) {
-                    Some(existing) => *existing = record,
-                    None => asked.push(record),
-                }
-            }
-            "answered" | "timed_out" => closed.push(id),
-            _ => {}
-        }
-    }
-    asked.retain(|q| !closed.contains(&q.id.as_str()));
-    asked
+    super::board::unresolved(events.iter().filter_map(|e| {
+        let closes = match e.kind.as_str() {
+            "asked" => None,
+            "answered" => Some("answer"),
+            "timed_out" => Some("timeout"),
+            _ => return None,
+        };
+        let id = text(e, "id");
+        (!id.is_empty()).then(|| super::board::QuestionLine {
+            question: Question {
+                id: id.to_string(),
+                unit: e.unit.clone(),
+                question: text(e, "question").trim().to_string(),
+                line: e.seq as usize,
+            },
+            closes,
+        })
+    }))
 }

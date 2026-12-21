@@ -35,7 +35,7 @@ impl Hub {
         ] {
             let mut args = vec!["--title", title];
             if let Some(unit) = unit {
-                args.extend(["--unit", unit]);
+                args.extend(["--unit", unit, "--skip-health"]);
             }
             assert!(hub.outer("open", &args, "正文\n").status.success());
         }
@@ -336,13 +336,38 @@ fn an_ack_after_a_return_is_a_new_answer() {
 
     assert!(hub.outer("return", &["1", "再试一次"], "").status.success());
     assert_eq!(hub.partition(1), "working");
-    // The same result with the same words, after the return.
+    // Late first-round traffic cannot be mistaken for a new answer.
+    assert_eq!(ack().status.code(), Some(3));
+    assert_eq!(
+        hub.unit(
+            "m07",
+            "attempt=1 ack 1 wontdo m07:ack:1:abc",
+            "做不了:缺权限\n"
+        )
+        .status
+        .code(),
+        Some(3)
+    );
+    assert_eq!(
+        hub.unit("m07", "attempt=1 progress 1 review 1", "")
+            .status
+            .code(),
+        Some(3)
+    );
+    assert_eq!(hub.partition(1), "working");
+    let ack = || {
+        hub.unit(
+            "m07",
+            "attempt=5 ack 1 wontdo m07:ack:1:abc",
+            "做不了:缺权限\n",
+        )
+    };
     let out = ack();
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("已记录"), "{}", stdout(&out));
     let last = hub.events().pop().unwrap();
     assert_eq!(last["kind"], "ack");
-    assert_eq!(last["key"], "m07:ack:1:abc:r1");
+    assert_eq!(last["key"], "m07:ack:1:abc:a5");
     assert_eq!(hub.partition(1), "inbox", "the card is answered again");
     // A retry of that one is still a retry.
     let before = hub.events().len();
@@ -479,4 +504,60 @@ fn usage_batch_writes_atomically_and_idempotently() {
     assert!(again.status.success(), "{}", stderr(&again));
     assert!(stdout(&again).contains("已经记录过"), "{}", stdout(&again));
     assert_eq!(hub.events().len(), before + 2);
+}
+
+#[test]
+fn retired_alert_keys_still_distinguish_retries_from_other_requests() {
+    let h = Hub::new();
+    let ask = "alert m07:neg:prior unknown";
+    assert!(h.unit("m07", ask, "observation").status.success());
+    let out = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+        .args(["log", "compact", &h.log(), "--keep-hours", "0", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(result["compacted"], true);
+    let replay = h.unit("m07", ask, "observation");
+    assert!(replay.status.success() && stdout(&replay).contains("没有重复写入"));
+    for (command, body) in [
+        ("usage-batch 1", "m07:neg:prior in=100"),
+        ("ack 1 done m07:neg:prior", "reviewed"),
+    ] {
+        let other = h.unit("m07", command, body);
+        assert_eq!(other.status.code(), Some(3), "{}", stderr(&other));
+        assert!(stderr(&other).contains("已用于"), "{}", stderr(&other));
+    }
+}
+
+#[test]
+fn equal_question_ids_are_independent_per_unit_and_protected_as_pairs() {
+    let h = Hub::new();
+    for unit in ["m07", "m08"] {
+        assert!(h.unit(unit, "question ask q-001", unit).status.success());
+    }
+    assert!(h.unit("m07", "question answer q-001", "").status.success());
+    let manifest = h.dir.path().join("protect.json");
+    std::fs::write(&manifest,serde_json::json!({"version":1,"cards":[],"keys":["m07:question:q-001:ask"],"expires_at":chrono::Utc::now()+chrono::Duration::days(1)}).to_string()).unwrap();
+    let compact = |protected: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_octoloop"));
+        cmd.args(["log", "compact", &h.log(), "--keep-hours", "0", "--json"]);
+        if protected {
+            cmd.arg("--protect-manifest").arg(&manifest);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(compact(true)["compacted"], false);
+    assert_eq!(compact(false)["compacted"], true);
+    let inbox = Command::new(env!("CARGO_BIN_EXE_octoloop"))
+        .args(["board", "inbox", &h.log(), "--json"])
+        .output()
+        .unwrap();
+    let data: serde_json::Value = serde_json::from_slice(&inbox.stdout).unwrap();
+    assert_eq!(data["questions"].as_array().unwrap().len(), 1, "{data}");
+    assert_eq!(data["questions"][0]["unit"], "m08");
+    let retry = h.unit("m07", "question ask q-001", "m07");
+    assert!(retry.status.success() && stdout(&retry).contains("没有重复写入"));
 }

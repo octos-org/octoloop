@@ -1,18 +1,7 @@
-//! `octoscode olp board stall <日志目录>` — has the whole cluster gone
-//! quiet with work unfinished?
-//!
-//! A card that takes long is not a problem while somebody is working on
-//! it: a long build is normal. A stall is when cards are open, no inner
-//! loop on any unit that holds one is working, and nothing has been
-//! written to the log for a while — everybody waits for somebody else and
-//! nobody will move unless told. Then this says, per card, what it waits
-//! on, since when (by event number) and who can move it. The same silence
-//! is not reported twice in a row: again only when the card's state
-//! changed or three more runs have passed, and three times at most.
-//!
-//! Read-only on the log; it keeps its own small state file. Run it on a
-//! timer on the hub. Exit codes: 0 (stalled or not — read the output);
-//! 2 usage; 4 the log could not be read.
+//! `octoloop board stall` measures each card's actionable silence. A working
+//! unit can explain one active assignment, not its peers or other cards.
+//! The cluster-wide quiet flag is separate. Repeat reports are bounded.
+//! Read-only on the log. An optional checkpoint records report budgets.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -21,14 +10,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::inbox::{Partition, items};
-use super::log::{Event, Log};
+use super::log::Log;
 use super::{policy, unit};
 
 const USAGE: &str = "用法: octoscode olp board stall <日志目录> [--quiet 秒] [--stale-after 秒] [--state 文件] [--policy 命令 | --policy-crate 目录] [--samples 文件] [--json] [--peek]
       octoscode olp board stall --replay <样本文件> [--policy 命令 | --policy-crate 目录] [--json]
 
-集群是否整体静默:有未了结的卡、占着卡的单元上没有内环在工作、日志已 --quiet 秒(默认取 olp tune 的 stall_quiet,即 600)
-没有新事件时,逐张卡说明在等什么、从哪条事件起、谁能推动。有人在工作就不算。
+按每张卡最近的派发、返工和有效进度计算静默，默认取 stall_quiet（600 秒）。
+同一单元只有一张进行中的卡时，工作心跳可延后该卡告警。cluster_silent 单独表示集群整体静默。
 --policy:把事实(JSON)从 stdin 交给这条命令,由它判定是否静默、每张卡在等谁(stdout 一行 JSON);
 命令失败、超时或输出不合规时改用内置规则并在 stderr 说明。也可用环境变量 OLP_STALL_POLICY。
 --policy-crate:策略是一个 Rust 包,由 Relax 从源码直接运行(需要带 relax feature 的构建;relax 取 OLP_RELAX 或 PATH)。
@@ -47,7 +36,7 @@ const MAX_REPORTS: u32 = 3;
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Seen {
-    /// The card's last event when it was last reported.
+    /// Last meaningful action when this card was last reported.
     seq: u64,
     /// The run it was last reported on.
     run: u64,
@@ -336,31 +325,27 @@ fn replay(prog: &str, file: &str, source: Option<&policy::Source>, as_json: bool
 
 /// The rule this tool ships with.
 fn builtin(facts: &Facts) -> Decision {
-    let all_quiet = !facts.cards.is_empty()
-        && facts.working_units.is_empty()
-        && facts.silent_seconds >= facts.quiet as i64;
     let alerts: Vec<Verdict> = facts
         .cards
         .iter()
-        // A unit with its own limit — another cluster, a person — is not
-        // measured by the pace of the rest, nor the rest by its pace.
-        .filter(|c| match c.quiet {
-            Some(limit) => {
-                c.silent_seconds >= limit as i64 && !facts.working_units.contains(&c.unit)
-            }
-            None => all_quiet,
+        // A heartbeat describes a unit, not a particular assignment. Another
+        // busy pane cannot prove this card progressed. Keep the group signal
+        // in the facts for operators and optional policies.
+        .filter(|c| {
+            c.silent_seconds >= c.quiet.unwrap_or(facts.quiet) as i64
+                && (c.partition == "inbox"
+                    || !facts.working_units.contains(&c.unit)
+                    || facts.cards.iter().any(|other| {
+                        other.unit == c.unit
+                            && other.number != c.number
+                            && other.partition == "working"
+                    }))
         })
         .map(|c| {
             let (waits_on, cause) = match c.partition.as_str() {
                 "inbox" => ("outer", format!("等外环:{}", c.reason)),
-                _ if !c.claimed => (
-                    "unit",
-                    format!("派出后没有领取,{} 上没有内环在工作", c.unit),
-                ),
-                _ => (
-                    "unit",
-                    format!("领取后没有回执,{} 上没有内环在工作", c.unit),
-                ),
+                _ if !c.claimed => ("unit", format!("派出后没有领取,{} 上该卡无进展", c.unit)),
+                _ => ("unit", format!("领取后没有回执,{} 上该卡无进展", c.unit)),
             };
             Verdict {
                 number: c.number,
@@ -411,10 +396,6 @@ fn agent_statuses(name: &str, stale_after: u64) -> Vec<String> {
         .iter()
         .filter_map(|a| a.get("status").and_then(|s| s.as_str()).map(String::from))
         .collect()
-}
-
-fn last_about(events: &[Event], card: u64) -> Option<&Event> {
-    events.iter().rev().find(|e| e.card == Some(card))
 }
 
 /// `argv` is what follows `olp board stall`.
@@ -567,7 +548,7 @@ pub fn run(argv: &[String]) -> i32 {
         cards: open
             .iter()
             .filter_map(|item| {
-                let last = last_about(&events, item.number)?;
+                let last = super::cards::last_action(&events, item.number)?;
                 Some(CardFact {
                     number: item.number,
                     unit: item.unit.clone().unwrap_or_default(),
@@ -685,6 +666,7 @@ pub fn run(argv: &[String]) -> i32 {
             "{}",
             json!({
                 "stalled": stalled,
+                "cluster_silent": !open.is_empty() && working.is_empty() && silent_for>=quiet as i64,
                 "open": open.len(),
                 "working_units": working,
                 "unknown_units": unknown,

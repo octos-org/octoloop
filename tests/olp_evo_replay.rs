@@ -14,8 +14,73 @@ fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
-fn replay_dir() -> PathBuf {
-    repo_root().join(".fixtures/evolution/replay")
+/// Historical fixtures live outside Git. In a clean checkout build a
+/// deterministic test corpus in the same temporary root as the replay.
+fn replay_dir(sb: &Sb) -> PathBuf {
+    let archived = repo_root().join(".fixtures/evolution/replay");
+    if archived.try_exists().unwrap() {
+        return archived;
+    }
+    let dir = sb.root.join("replay");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut events = String::new();
+    for (i, (kind, detail)) in [
+        ("goal_transition", "goal transitioned to `blocked`"),
+        ("goal_transition", "goal transitioned to `blocked`"),
+        ("goal_transition", "goal transitioned to `budget_limited`"),
+        ("escalation", "peer parked on approval: git push"),
+        ("turn_error", "connection closed before turn completed"),
+        (
+            "fallback_switch",
+            "router failover: lane-a -> lane-b (quota exhausted, 1200ms)",
+        ),
+        (
+            "fallback_switch",
+            "router failover: lane-b -> lane-c (quota exhausted, 900ms)",
+        ),
+        (
+            "malformed_exhausted",
+            "feedback_limit=3 observed_malformed=4",
+        ),
+        ("peer_staged", "peer staged"),
+        ("steer_consumed", "steer consumed"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let event = serde_json::json!({"ts":format!("2026-09-01T{:02}:00:00Z",10+i),"kind":kind,"goal_id":format!("goal_{i}"),"detail":detail});
+        events.push_str(&format!("{event}\n"));
+    }
+    std::fs::write(dir.join("events.jsonl"), events).unwrap();
+    std::fs::write(dir.join("review-board.md"),"### 1. synthetic\nACK(blocked): stuck on step 2\n### 2. synthetic\nACK(blocked): stuck on step 3\nACK(wontdo): declined\n> 外环(hub)·改判(作废 #1):stop\n> 外环(hub)·R2 记档(#2):audit\n> ACK(blocked): quoted example\n").unwrap();
+    let mut mcp = String::new();
+    for (i, detail) in [
+        "ask: id=abc question=example",
+        "timeout: id=b2c3d4e5f6a1 no answer in 90s",
+        "timeout: id=c3d4e5f6a1b2 no answer in 90s",
+        "blocked: reason=first needs=review",
+        "blocked: reason=second needs=review",
+    ]
+    .iter()
+    .enumerate()
+    {
+        mcp.push_str(&format!(
+            "- 2026-09-01 1{i}:00:00 MCP(ask_outer) {detail}\n"
+        ));
+    }
+    std::fs::write(dir.join("mcp-board.md"), mcp).unwrap();
+    let expected = serde_json::json!({
+        "cards":17,"by_source":{"events":8,"mcp":4,"review":5},"candidates":13,
+        "by_trigger":{"ack_blocked":2,"ack_wontdo":1,"ask_outer_timeout":2,"escalation":1,"fallback_switch":2,"goal_blocked":2,"goal_budget_limited":1,"malformed_exhausted":1,"override":1,"r2_record":1,"report_blocked":2,"turn_error":1},
+        "recurrence":{"ack_blocked|stuck on step <num>":2,"ack_wontdo|declined":1,"override|stop":1,"r2_record|audit":1,
+            "ask_outer_timeout|no answer in 90s":2,"report_blocked|first":1,"report_blocked|second":1,
+            "goal_blocked|goal transitioned to `blocked`":2,"goal_budget_limited|goal transitioned to `budget_limited`":1,
+            "escalation|peer parked on approval: git push":1,"turn_error|connection closed before turn completed":1,
+            "fallback_switch|router failover: <lane> -> <lane> (quota exhausted)":2,
+            "malformed_exhausted|feedback_limit=<num> observed_malformed=<num>":1}
+    });
+    std::fs::write(dir.join("expected.json"), expected.to_string()).unwrap();
+    dir
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -53,7 +118,7 @@ impl Drop for Sb {
 #[test]
 fn olp_evo_replay_matches_expected() {
     let sb = Sb::new("replay");
-    let fx = replay_dir();
+    let fx = replay_dir(&sb);
     // review-board is the LIVE board; events/mcp copied beside the repo.
     std::fs::copy(
         fx.join("review-board.md"),
@@ -177,7 +242,8 @@ fn olp_evo_replay_fixture_matches_allowlist() {
         ("Authorization", "auth header"),
         ("Bearer ", "bearer token"),
     ];
-    for entry in std::fs::read_dir(replay_dir()).unwrap().flatten() {
+    let sb = Sb::new("allowlist");
+    for entry in std::fs::read_dir(replay_dir(&sb)).unwrap().flatten() {
         let path = entry.path();
         if !path.is_file() {
             continue;

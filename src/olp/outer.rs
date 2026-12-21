@@ -16,7 +16,7 @@
 //! Exit codes: 0 the lock is HELD (already, or after a restart; `resume`:
 //! this session holds it); 1 error; 2 usage; 3 a program still runs in the
 //! outer's pane (`resume`: this session is not the holder); 4 paused after
-//! too many restarts.
+//! too many restart attempts; 75 another supervisor owns the state lock.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -154,7 +154,7 @@ pub(super) fn duty_state(project: &str) -> String {
         .unwrap_or_else(|| "ERROR".to_string())
 }
 
-fn state_path(project: &str) -> PathBuf {
+pub(super) fn state_path(project: &str) -> PathBuf {
     let real = std::fs::canonicalize(project).unwrap_or_else(|_| PathBuf::from(project));
     let digest = Sha256::digest(real.to_string_lossy().as_bytes());
     let name: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
@@ -168,18 +168,102 @@ fn state_path(project: &str) -> PathBuf {
         .join(format!("{name}.json"))
 }
 
-fn load_state(project: &str) -> Value {
-    std::fs::read_to_string(state_path(project))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}))
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct RestartState {
+    restarts: Vec<f64>,
+    last_pane: Option<String>,
+    paused_noted: bool,
+    busy_seen: u64,
 }
 
-fn save_state(project: &str, data: &Value) {
-    let path = state_path(project);
-    if let Err(e) = super::proc::write_atomic(&path, data.to_string().as_bytes()) {
-        eprintln!("{PROG}: 记不下重启记录 {}: {e}", path.display());
+impl RestartState {
+    fn read(path: &Path) -> Result<Self, Fail> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return fail(1, format!("读不到重启记录 {}: {e}", path.display())),
+        };
+        let invalid = |why: &str| {
+            Fail(
+                1,
+                format!(
+                    "重启记录 {} 损坏，已保留原件，请核对后用 --reset 重置: {why}",
+                    path.display()
+                ),
+            )
+        };
+        // Older records include {} and {"busy_seen": 1}. Only accept objects,
+        // never a sequence of fields or an unreadable history as an empty one.
+        let doc: Value = serde_json::from_slice(&bytes).map_err(|e| invalid(&e.to_string()))?;
+        if !doc.is_object() {
+            return Err(invalid("需要 JSON 对象"));
+        }
+        let state: Self = serde_json::from_value(doc).map_err(|e| invalid(&e.to_string()))?;
+        if state.restarts.iter().any(|t| !t.is_finite() || *t < 0.0) {
+            return Err(invalid("重启时间必须是非负数"));
+        }
+        Ok(state)
+    }
+}
+
+/// A single check and launch per project (or unit host). This lock protects
+/// accounting across renames and --reset. Only outer-duty owns the R7 lock.
+pub(super) struct RestartBudget {
+    _guard: std::fs::File,
+    path: PathBuf,
+    state: RestartState,
+}
+
+impl RestartBudget {
+    pub(super) fn claim(path: &Path, reset: bool, window: u64) -> Result<Self, Fail> {
+        let (guard, path) = super::watcher::claim_path(path).map_err(|e| {
+            let code = if e.kind() == std::io::ErrorKind::WouldBlock {
+                75
+            } else {
+                1
+            };
+            Fail(code, format!("无法锁定重启记录 {}: {e}", path.display()))
+        })?;
+        let state = if reset {
+            RestartState::default()
+        } else {
+            RestartState::read(&path)?
+        };
+        let mut budget = Self {
+            _guard: guard,
+            path,
+            state,
+        };
+        if reset {
+            budget.save()?;
+        }
+        let started = now();
+        budget
+            .state
+            .restarts
+            .retain(|t| started - t < window as f64);
+        Ok(budget)
+    }
+
+    pub(super) fn attempts(&self) -> usize {
+        self.state.restarts.len()
+    }
+
+    fn save(&self) -> Result<(), Fail> {
+        let bytes = serde_json::to_vec(&self.state).map_err(|e| Fail(1, e.to_string()))?;
+        super::proc::write_atomic(&self.path, &bytes)
+            .map_err(|e| Fail(1, format!("记不下重启记录 {}: {e}", self.path.display())))
+    }
+
+    /// A lost acknowledgement from herdr can mean the command is running.
+    /// Charge the attempt before dispatch and never refund it on error.
+    pub(super) fn reserve(&mut self, pane: &str) -> Result<(), Fail> {
+        self.state.restarts.push(now());
+        self.state.last_pane = Some(pane.to_owned());
+        self.state.paused_noted = false;
+        self.state.busy_seen = 0;
+        self.save()
     }
 }
 
@@ -325,8 +409,14 @@ fn parse(action: &str, argv: &[String]) -> Result<Common, Fail> {
         let real = |text: String| {
             text.parse::<f64>()
                 .ok()
-                .filter(|v| v.is_finite())
-                .ok_or_else(|| Fail(2, format!("{name} 必须是数字")))
+                .filter(|v| {
+                    Duration::try_from_secs_f64(*v)
+                        .ok()
+                        .and_then(|d| Instant::now().checked_add(d))
+                        .is_some()
+                        && *v * 1000.0 < i64::MAX as f64
+                })
+                .ok_or_else(|| Fail(2, format!("{name} 必须是范围内的非负秒数")))
         };
         match name {
             "--project" => c.project = value()?,
@@ -349,6 +439,12 @@ fn parse(action: &str, argv: &[String]) -> Result<Common, Fail> {
             other => return fail(2, format!("不认识的参数: {other}")),
         }
     }
+    if Instant::now()
+        .checked_add(Duration::from_secs(c.wait))
+        .is_none()
+    {
+        return fail(2, "--wait 超出可用时间范围");
+    }
     if c.project.is_empty() {
         return fail(2, "缺少 --project");
     }
@@ -363,27 +459,26 @@ fn parse(action: &str, argv: &[String]) -> Result<Common, Fail> {
 }
 
 /// The outer's pane: the first pane of the workspace labelled `--label`,
-/// created when there is none. `true` when it was just created.
-fn find_pane(c: &Common) -> Result<(String, bool), Fail> {
+/// created when there is none.
+fn find_pane(c: &Common) -> Result<String, Fail> {
     let cwd = c.cwd.as_deref().unwrap_or(&c.project);
     pane_for_label(&c.label, cwd, c.session.as_deref())
 }
 
 /// The first pane of the workspace labelled `label`; the workspace is
-/// created in `cwd` when there is none (`true`).
+/// created in `cwd` when there is none.
 pub(super) fn pane_for_label(
     label: &str,
     cwd: &str,
     session: Option<&str>,
-) -> Result<(String, bool), Fail> {
+) -> Result<String, Fail> {
     let workspaces = herdr(&["workspace", "list"], session)?;
-    let found = workspaces["workspaces"]
+    let mut matching = workspaces["workspaces"]
         .as_array()
-        .into_iter()
-        .flatten()
-        .find(|w| w["label"].as_str() == Some(label))
-        .and_then(|w| w["workspace_id"].as_str().map(str::to_string));
-    let Some(workspace) = found else {
+        .ok_or_else(|| Fail(1, "herdr 未返回工作区列表，不新建窗格".into()))?
+        .iter()
+        .filter(|w| w["label"].as_str() == Some(label));
+    let Some(found) = matching.next() else {
         let created = herdr(
             &[
                 "workspace",
@@ -400,18 +495,25 @@ pub(super) fn pane_for_label(
             .pointer("/root_pane/pane_id")
             .and_then(Value::as_str)
         {
-            Some(pane) => Ok((pane.to_string(), true)),
-            None => fail(1, "herdr 没有给出新工作区的窗格"),
+            Some(pane) if !pane.is_empty() => Ok(pane.to_string()),
+            _ => fail(1, "herdr 没有给出新工作区的窗格"),
         };
     };
+    if matching.next().is_some() {
+        return fail(1, format!("有多个工作区使用标签 {label}，无法确定启动窗格"));
+    }
+    let workspace = found["workspace_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| Fail(1, format!("工作区 {label} 缺少标识")))?;
     let panes = herdr(&["pane", "list"], session)?;
     panes["panes"]
         .as_array()
         .into_iter()
         .flatten()
-        .find(|p| p["workspace_id"].as_str() == Some(workspace.as_str()))
-        .and_then(|p| p["pane_id"].as_str())
-        .map(|pane| (pane.to_string(), false))
+        .find(|p| p["workspace_id"].as_str() == Some(workspace))
+        .and_then(|p| p["pane_id"].as_str().filter(|id| !id.is_empty()))
+        .map(str::to_owned)
         .ok_or_else(|| Fail(1, format!("工作区 {label} 里没有窗格")))
 }
 
@@ -437,24 +539,25 @@ pub(super) fn pane_of_label(label: &str, session: Option<&str>) -> Option<String
 /// shell runs while starting.
 pub(super) fn busy_programs(pane: &str, session: Option<&str>) -> Result<Vec<String>, Fail> {
     let info = herdr(&["pane", "process-info", "--pane", pane], session)?;
-    Ok(info
+    let invalid = || Fail(1, format!("无法确认窗格 {pane} 的前台进程，不启动"));
+    let processes = info
         .pointer("/process_info/foreground_processes")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|proc| {
-            let raw = ["name", "argv0"]
-                .iter()
-                .find_map(|k| proc[*k].as_str().filter(|s| !s.is_empty()))?;
-            let name = raw
-                .rsplit('/')
-                .next()
-                .unwrap_or(raw)
-                .trim_start_matches('-');
-            (!name.is_empty() && !SHELLS.contains(&name) && !SHELL_HELPERS.contains(&name))
-                .then(|| name.to_string())
-        })
-        .collect())
+        .ok_or_else(invalid)?;
+    let mut busy = Vec::new();
+    for proc in processes {
+        let name = ["name", "argv0"]
+            .iter()
+            .filter_map(|k| proc[*k].as_str())
+            .filter_map(|raw| raw.rsplit('/').next())
+            .map(|name| name.trim().trim_start_matches('-'))
+            .find(|name| !name.is_empty())
+            .ok_or_else(invalid)?;
+        if !SHELLS.contains(&name) && !SHELL_HELPERS.contains(&name) {
+            busy.push(name.to_owned());
+        }
+    }
+    Ok(busy)
 }
 
 /// HELD for `settle` seconds: an outer loop that dies right after taking
@@ -479,7 +582,7 @@ fn resume_prompt(c: &Common) -> Option<String> {
     }
     let board = c.board.as_ref()?;
     Some(format!(
-        "外环刚被自动重启(锁空出后由监督任务拉起)。接班:先运行 `octoscode olp outer resume --board {} --project {} --signature {}`,按它的检查单逐项恢复,再继续工作。",
+        "外环刚被自动重启(锁空出后由监督任务拉起)。接班:先运行 `octoloop outer resume --board {} --project {} --signature {}`,按它的检查单逐项恢复,再继续工作。",
         quote(board),
         quote(&c.project),
         quote(&c.signature)
@@ -645,17 +748,12 @@ fn supervise(mut c: Common) -> Result<i32, Fail> {
     if !Path::new(&c.project).is_dir() {
         return fail(2, format!("项目目录不存在: {}", c.project));
     }
-    if c.reset {
-        save_state(&c.project, &json!({}));
-    }
+    let mut budget = RestartBudget::claim(&state_path(&c.project), c.reset, c.window)?;
     match duty_state(&c.project).as_str() {
         "HELD" => {
-            let mut record = load_state(&c.project);
-            if record.get("busy_seen").is_some() {
-                if let Some(fields) = record.as_object_mut() {
-                    fields.remove("busy_seen");
-                }
-                save_state(&c.project, &record);
+            if budget.state.busy_seen != 0 {
+                budget.state.busy_seen = 0;
+                budget.save()?;
             }
             println!("held");
             return Ok(0);
@@ -663,37 +761,31 @@ fn supervise(mut c: Common) -> Result<i32, Fail> {
         "VACANT" => {}
         other => return fail(1, format!("读不出锁的状态({other})")),
     }
-    let mut record = load_state(&c.project);
-    let started = now();
-    let recent: Vec<f64> = record["restarts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_f64)
-        .filter(|t| started - t < c.window as f64)
-        .collect();
-    if recent.len() >= c.max_restarts {
-        if record["paused_noted"] != json!(true) {
+    if budget.attempts() >= c.max_restarts {
+        if !budget.state.paused_noted {
             board_note(
                 c.board.as_deref(),
                 &format!(
-                    "> 外环自动重启已暂停({}):{} 分钟内重启了 {} 次,外环一起来就挂,需要人看。{}\n",
+                    "> 外环自动重启已暂停({}):{} 秒内已尝试启动 {} 次，请核对窗格和持锁状态。{}\n",
                     c.signature,
-                    c.window / 60,
-                    recent.len(),
+                    c.window,
+                    budget.attempts(),
                     stamp()
                 ),
             );
-            record["paused_noted"] = json!(true);
-            record["restarts"] = json!(recent);
-            save_state(&c.project, &record);
+            budget.state.paused_noted = true;
+            budget.save()?;
         }
-        eprintln!("paused: {} restarts in {}s", recent.len(), c.window);
+        eprintln!(
+            "paused: {} restart attempts in {}s",
+            budget.attempts(),
+            c.window
+        );
         return Ok(4);
     }
-    let (pane, created) = find_pane(&c)?;
+    let pane = find_pane(&c)?;
     let busy = busy_programs(&pane, c.session.as_deref())?;
-    if !busy.is_empty() && !created {
+    if !busy.is_empty() {
         eprintln!(
             "{PROG}: 外环窗格 {pane} 里还有程序在跑({}),锁却空着;未重启",
             busy.join(", ")
@@ -701,7 +793,7 @@ fn supervise(mut c: Common) -> Result<i32, Fail> {
         // Seen twice in a row it is no passing moment: something runs in the
         // outer's pane that did not come up through `hold` — an agent herdr
         // resumed by itself, or one started by hand. Said once.
-        let seen = record["busy_seen"].as_u64().unwrap_or(0) + 1;
+        let seen = budget.state.busy_seen.saturating_add(1);
         if seen == 2 {
             board_note(
                 c.board.as_deref(),
@@ -713,8 +805,8 @@ fn supervise(mut c: Common) -> Result<i32, Fail> {
                 ),
             );
         }
-        record["busy_seen"] = json!(seen);
-        save_state(&c.project, &record);
+        budget.state.busy_seen = seen;
+        budget.save()?;
         return Ok(3);
     }
     let exe = super::repo::self_exe();
@@ -739,13 +831,17 @@ fn supervise(mut c: Common) -> Result<i32, Fail> {
     ];
     hold.extend(c.command.iter().map(String::as_str));
     let line = hold.iter().map(|w| quote(w)).collect::<Vec<_>>().join(" ");
+    // Pane discovery can take several seconds. A manual hold may have won.
+    match duty_state(&c.project).as_str() {
+        "HELD" => {
+            println!("held");
+            return Ok(0);
+        }
+        "VACANT" => {}
+        other => return fail(1, format!("读不出锁的状态({other})")),
+    }
+    budget.reserve(&pane)?;
     herdr(&["pane", "run", &pane, &line], c.session.as_deref())?;
-    let mut restarts = recent;
-    restarts.push(started);
-    save_state(
-        &c.project,
-        &json!({"restarts": restarts, "last_pane": pane}),
-    );
 
     let deadline = Instant::now() + Duration::from_secs(c.wait);
     while Instant::now() < deadline {
@@ -798,7 +894,7 @@ fn render_brief(b: &Value) -> String {
         .map(word)
         .collect();
     if !restarts.is_empty() {
-        out.push(format!("最近的自动重启:{}", restarts.join(", ")));
+        out.push(format!("最近的自动重启尝试:{}", restarts.join(", ")));
     }
     let notes: Vec<String> = b["notes"]
         .as_array()
@@ -809,6 +905,48 @@ fn render_brief(b: &Value) -> String {
     if !notes.is_empty() {
         out.push("监督任务的留言:".to_string());
         out.extend(notes.iter().map(|n| format!("  {n}")));
+    }
+    let tasks = &b["task_handoff"];
+    if let Some(why) = tasks["unavailable"].as_str() {
+        out.push(format!("无法核对任务与会话，请暂停自动接班。{why}"));
+    } else if let Some(open) = tasks["tasks"].as_array() {
+        out.push(format!(
+            "日志序号 {}，待处理任务 {} 项，未关闭会话绑定 {} 个。绑定仍须核对进程和轮次。",
+            tasks["head_seq"],
+            open.len(),
+            tasks["unclosed_session_bindings"]
+        ));
+        for item in open.iter().take(12) {
+            let mut line = format!(
+                "  {}  {}  {}",
+                word(&item["id"]),
+                word(&item["state"]),
+                word(&item["title"])
+            );
+            if let Some(n) = item["card"].as_u64() {
+                line.push_str(&format!(
+                    "  #{n}  {}  attempt_seq={}",
+                    word(&item["assigned_unit"]),
+                    item["attempt_seq"]
+                ));
+            }
+            if let Some(ids) = item["waiting_for"].as_array().filter(|a| !a.is_empty()) {
+                line.push_str(&format!(
+                    "  等待 {}",
+                    ids.iter().map(word).collect::<Vec<_>>().join("、")
+                ));
+            }
+            if item["requires_human_approval"] == true && item["recorded_approval_seq"].is_null() {
+                line.push_str("  待签批");
+            }
+            if item["go_once_count"].as_u64().is_some_and(|n| n > 0) {
+                line.push_str("  须核对 GO_ONCE");
+            }
+            if item["state"] == "accepted" && item["satisfies_dependencies"] == false {
+                line.push_str("  需重新复核");
+            }
+            out.push(line);
+        }
     }
     let s = &b["summary"];
     if let Some(why) = s.get("unavailable").and_then(Value::as_str) {
@@ -888,16 +1026,17 @@ fn resume(c: Common) -> Result<i32, Fail> {
         (said.status.success(), text.trim().to_string())
     } else {
         (
-            lock == "HELD" && env("OLP_DUTY_PROJECT").is_some(),
+            false,
             "环境里没有 OLP_DUTY_LEASE(不是经 hold 启动,或版本较旧)".to_string(),
         )
     };
-    let record = load_state(&project);
-    let restarts: Vec<String> = record["restarts"]
-        .as_array()
+    let record = RestartState::read(&state_path(&project)).unwrap_or_else(|Fail(_, why)| {
+        eprintln!("{PROG}: {why}");
+        RestartState::default()
+    });
+    let restarts: Vec<String> = record
+        .restarts
         .into_iter()
-        .flatten()
-        .filter_map(Value::as_f64)
         .filter_map(|t| {
             chrono::DateTime::from_timestamp(t as i64, 0).map(|at| {
                 at.with_timezone(&chrono::Local)
@@ -929,39 +1068,43 @@ fn resume(c: Common) -> Result<i32, Fail> {
     let quoted = quote(&board);
     let is_log = Path::new(&board).is_dir();
     // What the supervisor left on an event log, newest last.
-    let notes: Vec<String> = if is_log {
-        let all = super::log::Log::at(&board).read().unwrap_or_default();
-        let notes: Vec<String> = all
-            .iter()
-            .filter(|e| e.kind == "note")
-            .map(|e| {
-                format!(
-                    "{} {}",
-                    e.ts,
-                    e.data.get("text").and_then(Value::as_str).unwrap_or("")
-                )
-            })
-            .collect();
-        notes[notes.len().saturating_sub(5)..].to_vec()
-    } else {
-        Vec::new()
-    };
+    let mut notes: Vec<String> = vec![];
+    let mut handoff = Value::Null;
+    if is_log {
+        let log = super::log::Log::at(&board);
+        handoff = match log.snapshot() {
+            Ok((all, floor, head)) => {
+                notes = all
+                    .iter()
+                    .rev()
+                    .filter(|e| e.kind == "note")
+                    .take(5)
+                    .map(|e| format!("{} {}", e.ts, e.data["text"].as_str().unwrap_or_default()))
+                    .collect();
+                notes.reverse();
+                super::task::handoff(&log, &all, &floor, head)
+                    .unwrap_or_else(|e| json!({"unavailable":e.1}))
+            }
+            Err(e) => json!({"unavailable":e.to_string()}),
+        };
+    }
     let (watch, sign) = if is_log {
         (
             format!(
-                "确认外环值守已注册(日志有新事件时它往本窗格发一句短句):octoscode olp keepalive list 里应有 …-watch 任务(由 olp outer install 注册),有就不要自己再启动;没有时告诉 operator,临时可跑 octoscode olp outer watch {quoted} --pane <本窗格>"
+                "运行 octoloop watch list 确认外环值守正在运行。用 octoloop keepalive list 核对已注册的 …-watch 任务，避免重复启动。若未注册，告知 operator，临时可跑 octoloop outer watch {quoted} --pane <本窗格>"
             ),
             "接班不用另记一行:采认、打回、搁置各自写进事件日志".to_string(),
         )
     } else {
         (
             format!(
-                "重新挂正哨(基线从现在起):octoscode olp board watch {quoted} 'ACK(' --skip-signature '{sig}'"
+                "重新挂正哨(基线从现在起):octoloop board watch {quoted} 'ACK(' --skip-signature {}",
+                quote(sig)
             ),
             format!("在黑板上署名记一行接班:> 外环({sig})·接班:<时间>,收件箱 N 张已处理"),
         )
     };
-    let brief = json!({
+    let mut brief = json!({
         "time": stamp(),
         "board": board,
         "project": project,
@@ -971,15 +1114,21 @@ fn resume(c: Common) -> Result<i32, Fail> {
         "restarts": restarts,
         "summary": summary,
         "checklist": [
-            format!("处理收件箱(停机期间到的回执都在这里):octoscode olp inbox {quoted};逐张写采认/打回/搁置"),
-            "回答积压的提问:octoscode olp ask list <单元> → octoscode olp ask answer <单元> <id>",
+            format!("处理收件箱(停机期间到的回执都在这里):octoloop board inbox {quoted}，逐张写采认/打回/搁置"),
+            "回答积压的提问:octoloop ask list <单元> → octoloop ask answer <单元> <id>",
             watch,
-            "负哨:单元上的守护各自在跑;hub 上看本简报的负哨与 octoscode olp summary",
+            format!("检查本简报的负哨，并运行 octoloop board summary --board {quoted}"),
             "恢复循环:/loop list 取 id,再 /loop resume <id>(用 /loop 时)",
             sign,
         ],
         "notes": notes,
     });
+    if is_log {
+        brief["task_handoff"] = handoff;
+        if let Some(items) = brief["checklist"].as_array_mut() {
+            items.insert(0,json!(format!("用 octoloop task status --log {quoted} 核对任务、批准和前置条件。用 octoloop session list --log {quoted} 查绑定，在原机器运行 octoloop resume <UUID> --check --json。结果未知的一次性授权请先人工核销")));
+        }
+    }
     if c.json {
         println!(
             "{}",
@@ -1114,7 +1263,7 @@ fn install(c: Common) -> Result<i32, Fail> {
 
 /// `argv` is what follows `olp outer`.
 pub fn run(argv: &[String]) -> i32 {
-    let usage = "用法: octoscode olp outer supervise --project P --signature S --duties D [--label olp-outer] [--cwd 目录] [--session 会话] [--board 黑板] [--max-restarts 3] [--window 1800] [--wait 20] [--settle 2] [--ready 90] [--prompt 话 | --no-prompt] [--reset] -- <外环命令…>\n      octoscode olp outer resume --board B --project P [--repo R] [--signature S] [--json]\n      octoscode olp outer watch <日志目录> --pane <窗格> | --label <工作区标签> [--once]   (外环值守,另见它的 --help)\n      octoscode olp outer install [--interval 60] [--name outer] [--no-load] [--dir 目录] <supervise 的参数> -- <外环命令…>   (--board 是事件日志时另注册 <name>-watch:外环值守)\n退出码:0 锁 HELD(resume:本会话持锁);1 出错;2 用法;3 外环窗格里还有程序在跑(resume:不是持锁者);4 重启过于频繁,已暂停";
+    let usage = "用法: octoscode olp outer supervise --project P --signature S --duties D [--label olp-outer] [--cwd 目录] [--session 会话] [--board 黑板] [--max-restarts 3] [--window 1800] [--wait 20] [--settle 2] [--ready 90] [--prompt 话 | --no-prompt] [--reset] -- <外环命令…>\n      octoscode olp outer resume --board B --project P [--repo R] [--signature S] [--json]\n      octoscode olp outer watch <日志目录> --pane <窗格> | --label <工作区标签> [--once]   (外环值守,另见它的 --help)\n      octoscode olp outer install [--interval 60] [--name outer] [--no-load] [--dir 目录] <supervise 的参数> -- <外环命令…>   (--board 是事件日志时另注册 <name>-watch:外环值守)\n退出码:0 锁 HELD(resume:本会话持锁);1 出错;2 用法;3 外环窗格里还有程序在跑(resume:不是持锁者);4 重启尝试过于频繁,已暂停;75 同一项目已有监督任务在运行";
     let (action, rest) = match argv.split_first() {
         Some((a, rest)) if !matches!(a.as_str(), "-h" | "--help") => (a.as_str(), rest),
         Some(_) => {

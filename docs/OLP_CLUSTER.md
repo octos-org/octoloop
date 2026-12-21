@@ -393,12 +393,12 @@ scripts/olp-summary.py --board <板> --repo <hub 仓库> --name <项目名> --js
 
 - **单元主持**。第 10 步里被唤醒的那个窗格就是它(免沙箱启动的一个 agent)。它按
   卡上的 `impl:`、`review:` 行组织实现方与复验方,全部复验通过后执行
-  `scripts/olp-task-push.sh <N> --verified-by m07-<复验方>+<复验方>` 推送,再向 hub
-  回执 `ACK(done)`。规程在 skill 的「模式 unit」。实现方自己 push 会被 hub 拒收。
+  `octoloop repo push <N> --verified-by m07-<复验方>+<复验方> --attempt-seq <S>` 推送，再按收件箱的 `next.ack` 向 hub
+  回执 `ACK(done)`。`S` 取本轮 `remote inbox` 的 `attempt_seq`，重试时保留原值。Markdown 通道省略轮次参数。规程在 skill 的「模式 unit」。实现方自己 push 会被 hub 拒收。
 - **实现方与复验方**。由单元主持按卡启动,一律免沙箱(在第 10 步的常设授权之内),各用独立的克隆;要推送的
   克隆必须接好 hub 远程(单机部署用 `connect-local`)。
 - **负哨守护**(§4c)。每张卡开工后,在内环旁边跑
-  `octoscode olp-runtime-watch … | scripts/olp-alert-forward.py`,内环挂掉、报错
+  `octoloop guard watch … | octoloop guard forward …`,内环挂掉、报错
   或空转时 hub 的黑板上才会有记录。它的参数(pid、ledger、turn)随每次会话
   变化,所以不注册成常驻任务。
 

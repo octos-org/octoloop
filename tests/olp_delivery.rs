@@ -115,6 +115,9 @@ exit 0
             title,
         ])
         .args(extra);
+        if extra.contains(&"--unit") {
+            cmd.args(["--skip-health", "--allow-busy"]);
+        }
         self.run(cmd, "卡的正文:机密细节不该出现在唤醒里\n")
     }
 
@@ -223,16 +226,18 @@ fn a_dispatched_card_waits_in_the_units_inbox_until_claimed() {
         report["items"][0],
         serde_json::json!({
             "number": 1,
+            "attempt_seq":1,
             "title": "给 m07 窗格 p1",
             "pane": "w1:p1",
             "impl": "octoscode",
             "review": ["codex"],
             "body": "卡的正文:机密细节不该出现在唤醒里",
             "next": {
-                "claim": "octoscode olp remote progress 1 claimed",
-                "ack": "octoscode olp remote ack 1 done|wontdo|blocked <说明>",
-                "usage": "octoscode olp remote usage 1 --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)",
-                "host": "这张卡指定了实现方 octoscode、复验方 codex:你是单元主持,不要自己实现。按 $(cat ~/.octos/outer/octoscode-home)/skills/octoloop/AGENTS.md 的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoscode olp repo push 1 --verified-by <单元号>-<复验方>+<复验方>,再回执"
+                "claim": "octoloop remote progress 1 claimed --attempt-seq 1",
+                "push":"octoloop repo push 1 --verified-by <复验署名> --attempt-seq 1",
+                "ack": "octoloop remote ack 1 done|wontdo|blocked <说明> --attempt-seq 1",
+                "usage": "octoloop remote usage 1 --in <输入 token> --out <输出 token> [--cost <美元>] [--model <模型>](可选:知道这张卡的用量才报,不要估)",
+                "host": "这张卡指定了实现方 octoscode、复验方 codex:你是单元主持,不要自己实现。按 OctoLoop 上岗卡（项目 AGENTS.md 或已安装的 OctoLoop 规程）的「模式 unit」组织实现与对抗复验;全部复验方通过后执行 octoloop repo push 1 --verified-by <单元号>-<复验方>+<复验方> --attempt-seq 1,再回执"
             }
         })
     );
@@ -331,7 +336,7 @@ fn the_watcher_wakes_an_idle_pane_with_one_fixed_sentence() {
         delivery_calls,
         [
             "agent wait w1:p1 --until idle --until done --timeout 5000",
-            "agent prompt w1:p1 有新派卡,请执行:octoscode olp remote inbox w1:p1,再按输出里的 next 领取、办理、回执 --wait --until working --until blocked --timeout 10000",
+            "agent prompt w1:p1 有新派卡,请执行:octoloop remote inbox w1:p1,再按输出里的 next 领取、办理、回执 --wait --until working --until blocked --timeout 10000",
         ],
         "one sentence for both cards, and nothing of theirs in it"
     );
@@ -569,7 +574,7 @@ fn an_agent_herdr_cannot_follow_is_typed_to_and_checked() {
     let screen = std::fs::read_to_string(file("screen")).unwrap();
     assert!(screen.contains("* 有新派卡"), "{screen}");
     assert!(
-        !screen.contains("octoscode olp remote ack"),
+        !screen.contains("octoloop remote ack"),
         "only the fixed sentence"
     );
     // Nudged once: the next round types nothing, and the pane is not called stuck.
@@ -705,12 +710,21 @@ fn a_returned_card_is_said_to_its_pane_at_once() {
             .status
             .success()
     );
-    let ack = |text: &str| {
+    let ack = |text: &str, a: &str| {
         let mut cmd = Command::new(BIN);
-        cmd.args(["olp", "remote", "ack", "1", "done", text])
-            .env("OLP_UNIT_CONF", site.dir.path().join("unit.conf"))
-            .env("OLP_UNIT_ID", "m07")
-            .env("HOME", site.dir.path());
+        cmd.args([
+            "olp",
+            "remote",
+            "ack",
+            "1",
+            "done",
+            text,
+            "--attempt-seq",
+            a,
+        ])
+        .env("OLP_UNIT_CONF", site.dir.path().join("unit.conf"))
+        .env("OLP_UNIT_ID", "m07")
+        .env("HOME", site.dir.path());
         let out = site.run(cmd, "");
         assert!(out.status.success(), "{}", stderr(&out));
     };
@@ -726,7 +740,7 @@ fn a_returned_card_is_said_to_its_pane_at_once() {
     };
     // Claimed and answered: nothing is in hand while the outer loop decides.
     assert!(site.unit(&["progress", "1", "claimed"]).status.success());
-    ack("第一版");
+    ack("第一版", "1");
     assert!(inbox()["items"].as_array().unwrap().is_empty());
     assert!(inbox()["held"].as_array().unwrap().is_empty());
     round(&[]);
@@ -765,9 +779,15 @@ fn a_returned_card_is_said_to_its_pane_at_once() {
         round(&["--follow-up", "0"]);
     }
     assert_eq!(site.prompts().len(), 2, "{:?}", site.herdr_calls());
+    assert_eq!(inbox()["held"][0]["last_seq"], 4);
+    assert_eq!(inbox()["held"][0]["returned"]["seq"], 4);
+    let alerts =
+        std::fs::read_to_string(std::path::Path::new(&site.log()).join("events-000001.jsonl"))
+            .unwrap();
+    assert_eq!(alerts.matches("已催办两次").count(), 1);
     // The unit moved: the return is no longer the last word.
     assert!(
-        site.unit(&["progress", "1", "review", "2"])
+        site.unit(&["progress", "1", "review", "2", "--attempt-seq", "4"])
             .status
             .success()
     );
@@ -775,7 +795,7 @@ fn a_returned_card_is_said_to_its_pane_at_once() {
     round(&[]);
     assert_eq!(site.prompts().len(), 2);
     // Answered again and returned again: a new return is said again.
-    ack("第二版");
+    ack("第二版", "4");
     assert!(site.outer(&["return", "1", "还差一处"]).status.success());
     let said = round(&[]);
     assert!(said.contains("被外环打回"), "{said}");
@@ -828,10 +848,7 @@ fn the_watcher_runs_a_command_to_notify_a_host_without_a_pane() {
         said[0].starts_with("new|1,2|m07|有新派卡 #1、#2"),
         "{said:?}"
     );
-    assert!(
-        said[0].contains("octoscode olp remote inbox 查看"),
-        "{said:?}"
-    );
+    assert!(said[0].contains("octoloop remote inbox 查看"), "{said:?}");
     assert!(!said[0].contains("机密细节"), "{said:?}");
     // No pane was given: nothing is typed anywhere.
     assert!(site.herdr_calls().is_empty(), "{:?}", site.herdr_calls());
@@ -908,4 +925,50 @@ fn remote_help_lists_the_actions_this_binary_has() {
     }
     // The actions a script still handles keep their own help below.
     assert!(text.contains("flush"), "{text}");
+}
+
+#[test]
+fn before_claim_each_return_refreshes_pane_and_notification_only_once() {
+    let site = Site::new();
+    assert!(
+        site.open("delivery", &["--unit", "m07", "--pane", "w1:p1"])
+            .status
+            .success()
+    );
+    let told = site.dir.path().join("told");
+    let command = format!(
+        r#"echo "$OLP_NOTIFY_KIND|$OLP_NOTIFY_CARDS|$(cat)" >> '{}'"#,
+        told.display()
+    );
+    let round = || {
+        let out = site.unit(&["watch", "w1:p1", "--once", "--notify", &command]);
+        assert!(out.status.success(), "{}", stderr(&out));
+    };
+    for i in 0..3 {
+        if i > 0 {
+            let out = site.outer(&["return", "1", &format!("confidential-{i}")]);
+            assert!(out.status.success(), "{}", stderr(&out));
+        }
+        round();
+        if i == 0 {
+            // Prior versions persisted the timer but not its attempt.
+            // Keep it for an ordinary delivery, never across a return.
+            let state = site.dir.path().join("watch.json");
+            let mut old: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+            old.as_object_mut().unwrap().remove("waiting_attempts");
+            std::fs::write(&state, serde_json::to_vec(&old).unwrap()).unwrap();
+        }
+        round();
+        let messages = std::fs::read_to_string(&told).unwrap();
+        let prompts = site.prompts();
+        assert_eq!(messages.lines().count(), i + 1, "{messages}");
+        assert_eq!(prompts.len(), i + 1, "{prompts:?}");
+        assert!(!messages.contains("confidential") && !prompts.join(" ").contains("confidential"));
+        if i > 0 {
+            let last = messages.lines().last().unwrap();
+            assert!(last.starts_with("returned|1|") && last.contains("items"));
+            assert!(prompts[i].contains("returned.text"));
+        }
+    }
 }

@@ -1,4 +1,4 @@
-//! `octoscode olp init [目录]` and `octoscode olp skill install` — lay the
+//! `octoloop init [目录]` and `octoloop skill install` — lay the
 //! two-loop scaffold in a project, and install the `/octoloop` entry.
 //!
 //! `init` is idempotent: what exists is left alone, nothing is overwritten.
@@ -51,11 +51,11 @@ const BOARD_MD: &str = "# 外环审查通道(Outer-Loop Review)
 
 ---
 
-### 1. 黑板启用(由 olp-init.sh 生成)
+### 1. 黑板启用(由 octoloop init 生成)
 
-本条无需执行,ACK 后即完成首次读写闭环验证。
+本条只用于检查新建黑板。
 
-ACK:
+ACK(done): octoloop init 已创建黑板
 ";
 
 fn home() -> PathBuf {
@@ -113,7 +113,7 @@ fn helper(name: &str, body: &str) {
     let path = dir.join(name);
     if path.is_file() {
         ok(&format!(
-            "{name} 已存在,跳过(如需更新:删掉 {} 后重跑 octoscode olp init)",
+            "{name} 已存在,跳过(如需更新:删掉 {} 后重跑 octoloop init)",
             path.display()
         ));
         return;
@@ -140,23 +140,23 @@ pub fn init(argv: &[String]) -> i32 {
         [] => None,
         [flag] if flag == "-h" || flag == "--help" => {
             println!(
-                "用法: octoscode olp init [目录]\n\n在项目目录铺设 OctoLoop 双环脚手架:依赖体检、.octos/loop.md、黑板、.gitignore、AGENTS.md 上岗卡、\n~/.octos/outer/ 下的单文件助手。幂等,不覆盖已有内容;不写 API key,不给免沙箱权限。\nOLP_INIT_LANG=zh 取中文上岗卡。退出码:0 成功;2 有缺失的依赖"
+                "用法: octoloop init [目录]\n\n在项目目录铺设 OctoLoop 双环脚手架:依赖体检、.octos/loop.md、黑板、.gitignore、AGENTS.md 上岗卡、\n~/.octos/outer/ 下的单文件助手。幂等,不覆盖已有内容;不写 API key,不给免沙箱权限。\nOLP_INIT_LANG=zh 取中文上岗卡。退出码:0 成功;2 有缺失的依赖"
             );
             return 0;
         }
         [dir] if !dir.starts_with('-') => Some(dir),
         _ => {
-            eprintln!("用法: octoscode olp init [目录]");
+            eprintln!("用法: octoloop init [目录]");
             return 2;
         }
     };
     if let Some(dir) = dir {
         if !Path::new(dir).is_dir() {
-            eprintln!("octoscode olp init: 目录不存在: {dir}");
+            eprintln!("octoloop init: 目录不存在: {dir}");
             return 2;
         }
         if let Err(e) = std::env::set_current_dir(dir) {
-            eprintln!("octoscode olp init: 进不了 {dir}: {e}");
+            eprintln!("octoloop init: 进不了 {dir}: {e}");
             return 2;
         }
     }
@@ -168,34 +168,14 @@ pub fn init(argv: &[String]) -> i32 {
         println!("  [!!] git 未安装——请先安装 git");
         missing = true;
     }
-    match on_path("octoscode") {
-        Some(path) => ok(&format!("octoscode ({})", path.display())),
-        None => {
-            println!(
-                "  [!!] octoscode 未安装:npm install -g @octos-org/octoscode(或 brew / shell installer,见 README)"
-            );
-            missing = true;
-        }
-    }
-    if on_path("octos").is_some() || home().join(".octos/bin/octos").is_file() {
-        ok("octos server(已装或已自动拉起过)");
-    } else {
-        println!(
-            "  [--] octos server 未见——首次运行 octoscode 会自动下载到 ~/.octos/bin(需网络);离线环境请手装:npm i -g @octos-org/octos"
-        );
-    }
-    let has_key = ["MOONSHOT_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"]
-        .iter()
-        .any(|k| std::env::var(k).is_ok_and(|v| !v.is_empty()));
-    if has_key {
-        ok("检测到模型 API key 环境变量");
-    } else {
-        println!("  [--] 未检测到常见 API key 环境变量——onboarding 向导里粘贴亦可");
+    match on_path("octoloop") {
+        Some(path) => ok(&format!("octoloop ({})", path.display())),
+        None => println!("  [--] PATH 中未找到 octoloop，运行辅助命令前请将当前二进制加入 PATH。"),
     }
 
     println!("\n== 铺设 .octos/ 脚手架 ==");
     if let Err(e) = std::fs::create_dir_all(".octos") {
-        eprintln!("octoscode olp init: 建不了 .octos: {e}");
+        eprintln!("octoloop init: 建不了 .octos: {e}");
         return 2;
     }
     for (path, body) in [
@@ -242,7 +222,7 @@ pub fn init(argv: &[String]) -> i32 {
     };
     if Path::new("AGENTS.md").is_file() {
         ok(&format!(
-            "AGENTS.md 已存在,跳过(如需上岗卡另存: curl -fsSL https://raw.githubusercontent.com/octos-org/octoscode/main/docs/{name} -o OCTOLOOP_AGENTS.md)"
+            "AGENTS.md 已存在,跳过。可通过 octoloop skill install --home-only 定位自带的 docs/{name}"
         ));
     } else if std::fs::write("AGENTS.md", card).is_ok() {
         ok(&format!("生成 AGENTS.md({name})"));
@@ -254,14 +234,10 @@ pub fn init(argv: &[String]) -> i32 {
     helper("watch-board.sh", SENTINEL);
     helper("board-append.sh", APPENDER);
 
-    println!("\n== 下一步(按序) ==");
-    println!("  1. 启动内环(标准命令;--solo 是单人盒子安全门):");
-    println!("       octoscode --stdio-command 'octos serve --stdio --solo'");
-    println!("     需要跑构建/工具链时,操作者显式追加 --danger-full-access");
-    println!("     (权限档 1-4 是 bwrap 沙箱,~/.cargo 不可见——见 QUICKSTART 0b 节)。");
-    println!("  2. 首次进入 TUI 完成 onboarding(选 provider、贴 key)。");
-    println!("  3. 外环接入:把本项目的 AGENTS.md 交给外环 agent(自包含上岗卡:");
-    println!("     身份选择、ACK 定式、派单/唤醒/观测/复验、红线全在卡内)。");
+    println!("\n== 下一步 ==");
+    println!("  1. 阅读项目的 AGENTS.md，确认内环、复验方和外环职责。");
+    println!("  2. 用 octoloop board inbox .octos/OUTER_LOOP_REVIEW.md --all 检查黑板。");
+    println!("  3. 按项目策略选择已授权的执行器，在官方客户端完成账户配置。");
     if missing {
         println!("\n  ⚠ 存在缺失依赖(上方 [!!] 行),先补齐再启动。");
         return 2;
@@ -269,7 +245,8 @@ pub fn init(argv: &[String]) -> i32 {
     0
 }
 
-const MARKER: &str =
+const MARKER: &str = "<!-- generated by octoloop skill install -->";
+const LEGACY_MARKER: &str =
     "<!-- generated by scripts/olp-install-skill.sh; do not edit, re-run the script -->";
 
 /// The thin card: no fixed path, only how to find the text at run time.
@@ -289,16 +266,15 @@ description: {description}。任意项目可用。
 
 # /octoloop(全局入口)
 
-本卡是薄封装,不含规程正文,也不含固定路径。正文对所有 agent 通用,始终以
-octoscode 仓库里的最新版为准。
+规程随 OctoLoop 二进制分发。用安装记录定位正在使用的版本。
 
-## 第一步:找到 octoscode 仓库(OCTOSCODE_HOME)
+## 定位规程目录 (OCTOSCODE_HOME)
 
 按顺序取第一个**含 `skills/octoloop/AGENTS.md`** 的目录:
 
 1. 环境变量 `OCTOSCODE_HOME`;
-2. 文件 `~/.octos/outer/octoscode-home` 的内容(安装时记录的仓库位置);
-3. 当前项目的根目录(当前项目就是 octoscode 时)。
+2. 文件 `~/.octos/outer/octoscode-home` 的内容(安装时记录的规程目录);
+3. 当前项目的根目录(开发 OctoLoop 本身时)。
 
 一条命令完成解析(输出仓库路径;找不到时无输出、退出码非 0):
 
@@ -306,30 +282,15 @@ octoscode 仓库里的最新版为准。
 for h in "${{OCTOSCODE_HOME:-}}" "$(cat ~/.octos/outer/octoscode-home 2>/dev/null)" "$(git rev-parse --show-toplevel 2>/dev/null)"; do [ -n "$h" ] && [ -f "$h/skills/octoloop/AGENTS.md" ] && {{ echo "$h"; break; }}; done | grep .
 ```
 
-三处都找不到:**停下告诉用户**,不要猜路径、不要凭记忆操作。让用户克隆
-octoscode 仓库后在其中执行 `scripts/olp-install-skill.sh`,或设置
-`OCTOSCODE_HOME`。
+找不到时运行 `octoloop skill install --home-only` 更新安装记录，再检查上述位置。
 
-## 第二步:加载规程正文
+## 加载规程
 
-完整读取 `$OCTOSCODE_HOME/skills/octoloop/AGENTS.md`,按其中规程执行。
+完整读取 `$OCTOSCODE_HOME/skills/octoloop/AGENTS.md`。文档路径相对该规程目录解析，
+`.octos/` 和命令参数中的仓库、日志及黑板路径均属于当前项目。
 
-## 路径解析规则(贯穿全程)
-
-| 正文写法 | 解析到 |
-|---|---|
-| `docs/…`、`knowledge/…` 等规程文档 | `$OCTOSCODE_HOME/…` |
-| `scripts/olp-*` | `$OCTOSCODE_HOME/scripts/…`(脚本自带定位,可从任意目录调用) |
-| `.octos/…`(黑板、loop.md、信箱) | **当前项目**根目录 |
-| 脚本参数 `<repo>`、`<板>` | **当前项目**(用绝对路径) |
-
-当前项目就是 octoscode 本身时,一切相对路径直接按当前目录解析。
-
-## 保持最新
-
-正文随 `git -C "$OCTOSCODE_HOME" pull` 更新,本卡不用重装。执行 init 或
-outer 前,若 `git -C "$OCTOSCODE_HOME" status -sb` 显示落后于 origin,先问
-用户是否拉取。仓库搬家后,在新位置重跑 `scripts/olp-install-skill.sh`。
+使用 `octoloop commands --json` 和 `octoloop <组> <动作> --help` 查看命令。
+升级二进制后可再次执行 `octoloop skill install` 来更新本卡。
 "#
     ))
 }
@@ -354,7 +315,7 @@ pub fn skill_install(argv: &[String], bundle: &Path) -> i32 {
             "--force" => force = true,
             "-h" | "--help" => {
                 println!(
-                    "用法: octoscode olp skill install [--to <文件> | --print | --home-only] [--force]\n\n记下规程正文的位置(~/.octos/outer/octoscode-home),并装一张不含固定路径的薄卡\n(默认 ~/.claude/skills/octoloop/SKILL.md)。\n退出码:0 成功;2 用法错误;3 目标已存在且不是本工具生成的(未加 --force)"
+                    "用法: octoloop skill install [--to <文件> | --print | --home-only] [--force]\n\n记下规程正文的位置(~/.octos/outer/octoscode-home),并装一张不含固定路径的薄卡\n(默认 ~/.claude/skills/octoloop/SKILL.md)。\n退出码:0 成功;2 用法错误;3 目标已存在且不是本工具生成的(未加 --force)"
                 );
                 return 0;
             }
@@ -403,10 +364,12 @@ pub fn skill_install(argv: &[String], bundle: &Path) -> i32 {
         return 0;
     }
     let target = target.unwrap_or_else(|| home().join(".claude/skills/octoloop/SKILL.md"));
-    if target.exists() && !std::fs::read_to_string(&target).is_ok_and(|text| text.contains(MARKER))
+    if target.exists()
+        && !std::fs::read_to_string(&target)
+            .is_ok_and(|text| text.contains(MARKER) || text.contains(LEGACY_MARKER))
     {
         if !force {
-            eprintln!("{prog}: {} 已存在,而且不是本脚本生成的。", target.display());
+            eprintln!("{prog}: {} 已存在,来源未知，未覆盖。", target.display());
             eprintln!(
                 "  看过它的内容后,加 --force 覆盖(原文件会备份为 {}.bak)。",
                 target.display()

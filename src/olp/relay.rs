@@ -39,7 +39,7 @@ const USAGE: &str = "用法: octoscode olp relay open <上级卡号> <单元号>
 
 下级集群的 hub 上用:上级派来的一张卡拆成本地的若干张卡,办完后合成一条分支交回上级。对应关系只记在
 下级自己的日志里(本地卡的 parent、交付时的 relayed 事件),上级不需要知道。
-open:派一张属于上级卡 #P 的本地卡;其余参数与 olp card dispatch 相同。
+open:用 --parent-attempt-seq S 绑定上级卡 #P 的派单代次。上级打回时，在本地 card return 携带新代次。
 status:每张上级卡下面有哪些本地卡、各自到哪一步;全部采认即可交付,有 blocked / wontdo 的等主持判断。
 deliver:本地卡全部采认后,在工作克隆里把它们的 task/<本地卡号>(远程 --from)依次合入上级的 task/<上级卡号>
   (从上级已有的同名分支接着合,没有就从 --base 起),不压缩提交,经 olp repo push 推到远程 --to。
@@ -564,6 +564,35 @@ fn deliver(args: &Args) -> i32 {
     let repo = PathBuf::from(args.repo.as_deref().unwrap_or("."));
     let branch = format!("task/{card}");
     let live: Vec<&Local> = parent.live().collect();
+    // Carry the upper activation captured when these local cards were
+    // dispatched, never the upper activation at delivery/retry time.
+    let since = parent.delivered.as_ref().map_or(0, |d| d.seq);
+    let attempts: BTreeSet<_> = live
+        .iter()
+        .filter_map(|l| {
+            let about = || events.iter().rev().filter(|e| e.card == Some(l.number));
+            let current = about().find(|e| matches!(e.kind.as_str(), "returned" | "dispatched"))?;
+            if current.seq <= since {
+                return None;
+            }
+            Some(about().find_map(|e| match e.kind.as_str() {
+                "returned" => e.data["parent_attempt_seq"].as_u64(),
+                "dispatched" => e.data["parent"]["attempt_seq"].as_u64(),
+                _ => None,
+            }))
+        })
+        .collect();
+    if attempts.len() > 1 {
+        return fail(1, "本地卡绑定了不同的上级轮次，拒绝混合交付");
+    }
+    let attempt = attempts.into_iter().next().flatten();
+    let scoped = |words: &[String]| {
+        let mut req = words.to_vec();
+        if let Some(seq) = attempt {
+            req.extend(["--attempt-seq".into(), seq.to_string()]);
+        }
+        req
+    };
     if args.dry_run {
         println!(
             "会交付上级 #{card}:合入本地卡 {} 的分支到 {branch},推到远程 {}{}",
@@ -682,7 +711,7 @@ fn deliver(args: &Args) -> i32 {
             to,
         ]
         .map(str::to_string);
-        if let Err((_, why)) = again(&repo, &words) {
+        if let Err((_, why)) = again(&repo, &scoped(&words)) {
             return fail(1, &format!("{branch} 没有推上去:{why}"));
         }
         println!("{branch} @ {} 已推到 {to}", &head[..head.len().min(12)]);
@@ -730,7 +759,7 @@ fn deliver(args: &Args) -> i32 {
             }
         }
         let words = ["remote", "ack", &card.to_string(), "done", &line].map(str::to_string);
-        if let Err((_, why)) = again(&repo, &words) {
+        if let Err((_, why)) = again(&repo, &scoped(&words)) {
             return fail(
                 5,
                 &format!("分支已推,但向上级的回执没有送出:{why}。原样重跑本命令即可"),
@@ -739,8 +768,11 @@ fn deliver(args: &Args) -> i32 {
         println!("已向上级回执 #{card} done");
     } else {
         println!(
-            "回执由主持发:octoscode olp remote ack {card} done \"{}\"",
-            line.replace('"', "'")
+            "回执由主持发:octoloop remote ack {card} done {}{}",
+            super::proc::quote(&line),
+            attempt
+                .map(|a| format!(" --attempt-seq {a}"))
+                .unwrap_or_default()
         );
     }
     let draft = Draft {
@@ -750,7 +782,7 @@ fn deliver(args: &Args) -> i32 {
         unit: None,
         key: Some(format!("relay:{card}:{}", parent.last_seq())),
         data: json!({
-            "parent": { "card": card },
+            "parent": { "card": card, "attempt_seq":attempt },
             "cards": live.iter().map(|l| l.number).collect::<Vec<_>>(),
             "sha": if pushed { head.as_str() } else { "" },
             "acked": args.ack,
@@ -807,10 +839,21 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
             args.log.trim_end_matches(['/', '\\'])
         )
     }));
-    let mut said: BTreeSet<String> = std::fs::read_to_string(&state_path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
+    let (_lock, state_path, mut said) = match super::watcher::claim::<BTreeSet<String>>(&state_path)
+    {
+        Ok(v) => v,
+        Err(e) => return super::watcher::report_error(e),
+    };
+    let lease = match super::watcher::Lease::start(
+        "relay",
+        &super::watcher::target(Path::new(&args.log)),
+        None,
+        &super::watcher::target(&state_path),
+        args.once,
+    ) {
+        Ok(v) => v,
+        Err(e) => return super::watcher::report_error(e),
+    };
     // What `deliver` takes, as it was given here.
     let mut passed = Vec::new();
     let mut words = argv.iter();
@@ -847,8 +890,10 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
                     continue;
                 }
                 let sentence = format!(
-                    "上级卡 #{} 的本地卡 #{held} 回执了 blocked 或 wontdo:执行 octoscode olp relay status {} --log {} 查看,由你判断是打回、改派,还是向上级回执办不了",
-                    parent.card, parent.card, args.log
+                    "上级卡 #{} 的本地卡 #{held} 回执了 blocked 或 wontdo:执行 octoloop relay status {} --log {} 查看,由你判断是打回、改派,还是向上级回执办不了",
+                    parent.card,
+                    parent.card,
+                    super::proc::quote(&args.log)
                 );
                 match &args.notify {
                     Some(command) if !notify(command, "held", parent.card, &sentence) => {}
@@ -892,8 +937,10 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
                     ),
                     Err((_, why)) => {
                         let sentence = format!(
-                            "上级卡 #{} 自动交付没有成功,需要你处理:执行 octoscode olp relay deliver {} --ack --log {} 看原因",
-                            parent.card, parent.card, args.log
+                            "上级卡 #{} 自动交付没有成功,需要你处理:执行 octoloop relay deliver {} --ack --log {} 看原因",
+                            parent.card,
+                            parent.card,
+                            super::proc::quote(&args.log)
                         );
                         eprintln!("{prog}: 上级 #{} 自动交付失败:{why}", parent.card);
                         let told = match &args.notify {
@@ -908,8 +955,10 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
                 continue;
             }
             let sentence = format!(
-                "上级卡 #{} 的本地卡都已采认,可以交付:执行 octoscode olp relay deliver {} --ack --log {}",
-                parent.card, parent.card, args.log
+                "上级卡 #{} 的本地卡都已采认,可以交付:执行 octoloop relay deliver {} --ack --log {}",
+                parent.card,
+                parent.card,
+                super::proc::quote(&args.log)
             );
             if let Some(command) = &args.notify {
                 if notify(command, "ready", parent.card, &sentence) {
@@ -921,15 +970,15 @@ fn watch(args: &Args, argv: &[String]) -> i32 {
         // What is no longer due is forgotten, so it can be said again
         // when it comes back.
         said.retain(|key| due.contains(key));
-        if let Ok(text) = serde_json::to_string(&said) {
-            if let Err(e) = super::proc::write_atomic(&state_path, text.as_bytes()) {
-                eprintln!("{prog}: 记不下已通知的卡 {}: {e}", state_path.display());
-            }
+        if let Err(e) = super::watcher::checkpoint(&state_path, &said) {
+            return super::watcher::report_error(e);
         }
         if args.once {
             return 0;
         }
-        std::thread::sleep(Duration::from_secs(args.interval));
+        if lease.wait(Duration::from_secs(args.interval.max(1))) {
+            return 0;
+        }
     }
 }
 

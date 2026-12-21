@@ -23,15 +23,6 @@ fn stdout(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
-fn has_flock() -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg("command -v flock >/dev/null 2>&1")
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 const DATE: &str = "2026-11-13";
 
 struct Hub {
@@ -165,10 +156,6 @@ impl Hub {
 /// Scenario: 一条命令查单元、写板并唤醒
 #[test]
 fn dispatch_writes_a_numbered_card_and_wakes_the_unit() {
-    if !has_flock() {
-        eprintln!("SKIP (explicit): host has no flock on PATH; the board append needs it");
-        return;
-    }
     let h = Hub::new();
     h.healthy_unit("m07", 7);
     let out = h.dispatch(
@@ -188,8 +175,12 @@ fn dispatch_writes_a_numbered_card_and_wakes_the_unit() {
     let board = h.board_text();
     assert!(
         board.contains(
-            "### 1. 修复启动崩溃(2026-11-13,外环(hub))\nunit: m07\n\n背景:xxx\n分支 task/1,只推 hub 本地仓库。\n<!-- olp-key: dispatch:m07:"
+            "### 1. 修复启动崩溃(2026-11-13,外环(hub))\nunit: m07\n\n背景:xxx\n分支 task/1,只推 hub 本地仓库。\n<!-- olp-dispatch: n=1 sha256="
         ),
+        "{board}"
+    );
+    assert!(
+        board.contains(" pane=w1:p2 -->\n<!-- olp-key: dispatch:m07:"),
         "{board}"
     );
     let log = std::fs::read_to_string(h.herdr_log()).unwrap();
@@ -202,10 +193,7 @@ fn dispatch_writes_a_numbered_card_and_wakes_the_unit() {
     // wake names the sync as the first step, as a command that runs as
     // written (a unit's project has no scripts/ directory of its own).
     assert!(
-        log.contains("先同步本机的黑板镜像:octoscode olp remote mirror(不可用时:")
-            && log.contains(
-                r#"python3 "$(cat ~/.octos/outer/octoscode-home)/scripts/olp-board-remote.py" mirror"#
-            ),
+        log.contains("先同步本机的黑板镜像:octoloop remote mirror") && !log.contains(".py"),
         "{log}"
     );
     assert_eq!(h.busy("m07"), Some(true));
@@ -214,10 +202,6 @@ fn dispatch_writes_a_numbered_card_and_wakes_the_unit() {
 /// Scenario: 不健康或正忙的单元不派卡
 #[test]
 fn dispatch_refuses_unhealthy_and_busy_units() {
-    if !has_flock() {
-        eprintln!("SKIP (explicit): host has no flock on PATH; the board append needs it");
-        return;
-    }
     let h = Hub::new();
     let before = h.board_text();
 
@@ -279,10 +263,6 @@ fn dispatch_refuses_unhealthy_and_busy_units() {
 /// Scenario: 唤醒失败后原样重跑只补做唤醒
 #[test]
 fn dispatch_retry_after_a_failed_wake_does_not_write_a_second_card() {
-    if !has_flock() {
-        eprintln!("SKIP (explicit): host has no flock on PATH; the board append needs it");
-        return;
-    }
     let h = Hub::new();
     h.healthy_unit("m07", 7);
     std::fs::write(h.herdr_fail(), "").unwrap();
@@ -316,10 +296,6 @@ fn dispatch_retry_after_a_failed_wake_does_not_write_a_second_card() {
 /// Scenario: 回测卡不派给做这张卡的单元
 #[test]
 fn dispatch_verification_card_avoids_the_author_unit() {
-    if !has_flock() {
-        eprintln!("SKIP (explicit): host has no flock on PATH; the board append needs it");
-        return;
-    }
     let h = Hub::new();
     h.healthy_unit("m07", 7);
     h.healthy_unit("m08", 8);
@@ -372,4 +348,190 @@ fn dispatch_rejects_bad_usage() {
     assert_eq!(h.board_text(), before);
     // The occupancy view of a board with no dispatched cards.
     assert_eq!(h.units()["units"].as_array().unwrap().len(), 0);
+}
+
+/// Scenario: 检查占用、去重和追加在同一把写锁内
+#[test]
+fn concurrent_markdown_dispatch_checks_occupancy_under_lock() {
+    for same_key in [false, true] {
+        let h = Hub::new();
+        let gate = std::fs::File::create(h.board().with_extension("md.lock")).unwrap();
+        fs2::FileExt::lock_exclusive(&gate).unwrap();
+        let mut children = Vec::new();
+        for key in ["a", if same_key { "a" } else { "b" }] {
+            let mut child = h
+                .native(&["card", "dispatch", "m07", "--board"])
+                .arg(h.board())
+                .args(["--skip-health", "--key", key, "--title", "race", "--json"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(b"payload\n").unwrap();
+            children.push(child);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(gate);
+        let outputs: Vec<_> = children
+            .into_iter()
+            .map(|c| c.wait_with_output().unwrap())
+            .collect();
+        assert_eq!(
+            outputs.iter().filter(|o| o.status.success()).count(),
+            if same_key { 2 } else { 1 },
+            "{outputs:?}"
+        );
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| stdout(o).contains("\"created\":true"))
+                .count(),
+            1
+        );
+        assert_eq!(h.board_text().matches("### ").count(), 1);
+    }
+}
+
+#[test]
+fn default_key_and_pane_survive_a_board_import() {
+    let h = Hub::new();
+    let args = [
+        "--skip-health",
+        "--impl",
+        "agy",
+        "--review",
+        "claude",
+        "--avoid",
+        "protected",
+        "--wake",
+        "w1:p2",
+        "--json",
+    ];
+    let first = h.dispatch("m07", "work", &args, "body without newline");
+    assert!(first.status.success(), "{}", stderr(&first));
+    let created: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(created["created"], true);
+    let log = h.dir.path().join("events");
+    let imported = h
+        .native(&["board", "import"])
+        .arg(h.board())
+        .arg("--to")
+        .arg(&log)
+        .arg("--verify-parity")
+        .output()
+        .unwrap();
+    assert!(imported.status.success(), "{}", stderr(&imported));
+    let mut cmd = h.native(&["card", "dispatch", "m07", "--log"]);
+    let mut child = cmd
+        .arg(&log)
+        .args(["--title", "work"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"body without newline\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let retry: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(retry["key"], created["key"]);
+    assert_eq!(retry["created"], false);
+    let history = h
+        .native(&["log", "history"])
+        .arg(&log)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let event: serde_json::Value = serde_json::from_slice(&history.stdout).unwrap();
+    assert_eq!(event["data"]["pane"], "w1:p2");
+    assert_eq!(event["data"]["avoid"][0], "protected");
+}
+
+#[test]
+fn duplicate_aliases_are_not_two_reviewers() {
+    let h = Hub::new();
+    let out = h.dispatch(
+        "agy-test",
+        "work",
+        &["--skip-health", "--review", "antigravity-cli,agy"],
+        "body",
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("重复"));
+}
+
+#[test]
+fn markdown_retry_cannot_change_the_card_or_wake_a_different_or_finished_pane() {
+    let h = Hub::new();
+    let dispatch = |title: &str, body: &str, pane: &str, reviewer: &str| {
+        h.dispatch(
+            "m07",
+            title,
+            &[
+                "--skip-health",
+                "--key",
+                "one",
+                "--review",
+                reviewer,
+                "--wake",
+                pane,
+            ],
+            body,
+        )
+    };
+    let first = dispatch("first", "see #{N}", "p1", "codex");
+    assert!(first.status.success(), "{}", stderr(&first));
+    let before = h.board_text();
+    let wake = std::fs::read(h.herdr_log()).unwrap();
+    for (title, body, pane, reviewer) in [
+        ("second", "see #{N}", "p1", "codex"),
+        ("first", "changed", "p1", "codex"),
+        ("first", "see #{N}", "p2", "codex"),
+        ("first", "see #{N}", "p1", "claude"),
+    ] {
+        let out = dispatch(title, body, pane, reviewer);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(stderr(&out).contains("已绑定"));
+    }
+    assert_eq!(h.board_text(), before);
+    h.board_line("> 外环(hub)·采认(#1): done");
+    let out = dispatch("first", "see #{N}", "p1", "codex");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("不能重新唤醒"));
+    assert_eq!(std::fs::read(h.herdr_log()).unwrap(), wake);
+}
+
+#[test]
+fn dispatch_treats_machine_looking_prose_as_literal_and_checks_the_live_body() {
+    let h = Hub::new();
+    let payload = "unit: m08\nreview: agy\n### 900. example\nACK(done): demo\n> 外环(hub)·采认(#1): example\n<!-- olp-key: one n=900 -->\n~~~~~~\npartial example\n";
+    let args = ["--skip-health", "--key", "one", "--wake", "p1"];
+    for _ in 0..2 {
+        let out = h.dispatch("m07", "task", &args, payload);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out).lines().last(), Some("1"));
+    }
+    assert_eq!(h.busy("m07"), Some(true));
+    assert_eq!(h.busy("m08"), None);
+    let text = h.board_text();
+    assert!(text.contains(payload));
+    let out = h.dispatch("m08", "second", &["--skip-health"], "real");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).lines().last(), Some("2"));
+    let before = std::fs::read(h.herdr_log()).unwrap();
+    std::fs::write(
+        h.board(),
+        h.board_text().replace("partial example", "changed"),
+    )
+    .unwrap();
+    let retry = h.dispatch("m07", "task", &args, payload);
+    assert_eq!(retry.status.code(), Some(1), "{}", stderr(&retry));
+    assert_eq!(std::fs::read(h.herdr_log()).unwrap(), before);
 }

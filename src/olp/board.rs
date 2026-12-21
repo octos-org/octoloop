@@ -13,32 +13,89 @@ pub fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
         .map(|(i, raw)| (i + 1, raw.trim_end_matches(['\r', '\n'])))
 }
 
-/// Lines outside code fences. A fence closes only on a line made of its own
-/// character, at least as long as the opening run: a `~~~` inside a ```
-/// example is example text.
+/// Track fences even when the caller only needs the state at EOF.
+#[derive(Default)]
+pub(super) struct Fence<'a>(Option<&'a str>);
+
+impl<'a> Fence<'a> {
+    pub fn open(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// A fence closes only on a line made of its own character, at
+    /// least as long as the opening run.
+    pub fn visible(&mut self, line: &'a str) -> bool {
+        let stripped = line.trim_start();
+        if let Some(open) = self.0 {
+            if stripped.starts_with(open)
+                && stripped.trim_end().bytes().all(|b| b == open.as_bytes()[0])
+            {
+                self.0 = None;
+            }
+            return false;
+        }
+        let run = |mark: char| stripped.len() - stripped.trim_start_matches(mark).len();
+        if let Some(n) = [run('`'), run('~')].into_iter().find(|n| *n >= 3) {
+            self.0 = Some(&stripped[..n]);
+            return false;
+        }
+        true
+    }
+}
+
+/// Lines outside code fences.
 pub fn markdown_lines<'a>(
     numbered: impl Iterator<Item = (usize, &'a str)>,
 ) -> Vec<(usize, &'a str)> {
-    let mut out = Vec::new();
-    let mut fence: Option<&str> = None;
-    for (no, line) in numbered {
-        let stripped = line.trim_start();
-        if let Some(open) = fence {
-            let mark = open.chars().next().unwrap_or('`');
-            if stripped.starts_with(open) && stripped.trim_end().chars().all(|c| c == mark) {
-                fence = None;
-            }
-            continue;
+    let mut fence = Fence::default();
+    numbered.filter(|&(_, line)| fence.visible(line)).collect()
+}
+
+/// Fence a literal payload with a delimiter longer than every possible
+/// closing line in that payload.
+pub(super) fn literal(text: &str) -> String {
+    let width = text
+        .lines()
+        .map(|line| line.trim_start().chars().take_while(|&c| c == '~').count())
+        .max()
+        .unwrap_or(0);
+    let fence = "~".repeat(3.max(width + 1));
+    format!("{fence}text\n{text}\n{fence}")
+}
+
+/// Native card bodies are prose. Keep ordinary Markdown readable, but
+/// stop examples from defining another card, changing the unit or closing
+/// a task. An unclosed fence must not hide later protocol records.
+pub(super) fn push_body(out: &mut String, body: &str) {
+    let mut fence = Fence::default();
+    let control = lines(body).any(|(_, line)| {
+        if !fence.visible(line) {
+            return false;
         }
-        let run = |mark: char| stripped.len() - stripped.trim_start_matches(mark).len();
-        let opening = [run('`'), run('~')].into_iter().find(|n| *n >= 3);
-        if let Some(n) = opening {
-            fence = Some(&stripped[..n]);
-            continue;
-        }
-        out.push((no, line));
+        let signed = strip_quote(line);
+        [
+            "## ",
+            "### ",
+            "unit:",
+            "impl:",
+            "review:",
+            "verify-of:",
+            "avoid:",
+            "resource:",
+            "ACK(",
+            "<!-- olp-",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+            || is_signed_form(signed)
+            || mcp_audit(signed).is_some()
+    });
+    if control || fence.open() {
+        out.push_str(&literal(body.strip_suffix('\n').unwrap_or(body)));
+        out.push('\n');
+    } else {
+        out.push_str(body);
     }
-    out
 }
 
 /// Lines that are live: a `## Historical record` section that is closed by
@@ -93,7 +150,7 @@ fn number(s: &str) -> Option<(u64, &str)> {
 }
 
 /// `<who>(<name>)·` at the start: the name and what follows.
-fn signature<'a>(s: &'a str, who: &str) -> Option<(&'a str, &'a str)> {
+pub(super) fn signature<'a>(s: &'a str, who: &str) -> Option<(&'a str, &'a str)> {
     let rest = s.strip_prefix(who)?.strip_prefix('(')?;
     let end = rest.find(')')?;
     if end == 0 {
@@ -206,10 +263,9 @@ pub fn is_signed_form(signed: &str) -> bool {
         return verdict || voided;
     }
     if let Some((_, rest)) = signature(signed, "单元") {
-        return rest
-            .strip_prefix("本地复验通过")
-            .and_then(card_ref)
-            .is_some();
+        return ["本地复验通过", "进度"]
+            .iter()
+            .any(|prefix| rest.strip_prefix(prefix).and_then(card_ref).is_some());
     }
     if let Some((_, rest)) = signature(signed, "内环") {
         let rest = match rest.strip_prefix('#').and_then(number) {
@@ -461,21 +517,28 @@ pub fn entry_bodies(text: &str) -> BTreeMap<usize, String> {
 /// Inner-loop questions (`ask_outer`) that reached the board and were
 /// neither answered nor timed out.
 pub fn pending_questions(text: &str) -> Vec<Question> {
-    let mut asked: Vec<Question> = Vec::new();
-    let mut closed: Vec<String> = Vec::new();
-    for line in question_lines(text) {
+    unresolved(question_lines(text))
+}
+
+/// Question ids belong to a unit. A receipt from another unit must
+/// neither replace a question nor close it.
+pub(super) fn unresolved(lines: impl IntoIterator<Item = QuestionLine>) -> Vec<Question> {
+    let mut asked = Vec::new();
+    let mut positions = BTreeMap::new();
+    let mut closed = std::collections::BTreeSet::new();
+    for line in lines {
         let record = line.question;
+        let key = (record.unit.clone(), record.id.clone());
         if line.closes.is_some() {
-            closed.push(record.id);
-            continue;
-        }
-        // A repeated id keeps its first position and takes the newer text.
-        match asked.iter_mut().find(|q| q.id == record.id) {
-            Some(existing) => *existing = record,
-            None => asked.push(record),
+            closed.insert(key);
+        } else if let Some(&i) = positions.get(&key) {
+            asked[i] = record;
+        } else {
+            positions.insert(key, asked.len());
+            asked.push(record);
         }
     }
-    asked.retain(|q| !closed.contains(&q.id));
+    asked.retain(|q| !closed.contains(&(q.unit.clone(), q.id.clone())));
     asked
 }
 

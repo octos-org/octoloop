@@ -21,6 +21,8 @@
 //!   guard saw (`olp guard forward`), recorded once per key;
 //! - `inbox [<窗格>]` — this unit's cards that were dispatched to a pane and
 //!   not claimed yet (`progress <N> claimed` claims one);
+//! - `reconcile` is read-only. `session-bind` / `session-close` only
+//!   affect the authenticated unit's own attempts. No remote approval API.
 //! - `events [<之后的序号>]` — the events about this unit's cards, as JSON
 //!   Lines. Other units' cards are not shown.
 //!
@@ -33,7 +35,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::cards;
-use super::log::{AppendError, Draft, Event, Log};
+use super::log::{AppendError, Draft, Event, Floor, Log};
 use super::unit::is_unit;
 
 /// A unit's text travels over ssh on stdin; this is plenty for one line.
@@ -144,8 +146,18 @@ fn own_card(events: &[Event], n: u64, unit: &str) -> Result<(), String> {
 
 /// `Ok(true)`: `key` already stands for this very thing (a retry).
 /// `Err`: it stands for something else, which a retry never is.
-fn said_before(events: &[Event], key: &str, kind: &str, card: Option<u64>) -> Result<bool, String> {
-    match events.iter().find(|e| e.key.as_deref() == Some(key)) {
+fn said_before(
+    log: &Log,
+    events: &[Event],
+    floor: &Floor,
+    key: &str,
+    kind: &str,
+    card: Option<u64>,
+) -> Result<bool, String> {
+    match log
+        .event_for_key(events, floor, key)
+        .map_err(|e| e.to_string())?
+    {
         None => Ok(false),
         Some(first) if first.kind == kind && first.card == card => Ok(true),
         Some(first) => Err(format!(
@@ -155,27 +167,30 @@ fn said_before(events: &[Event], key: &str, kind: &str, card: Option<u64>) -> Re
     }
 }
 
-/// Append `draft` about the unit's card `n`. `per_round`: the key counts
-/// within one round of the card — after the outer loop returned the card,
-/// the same words are a new answer, not a retry of the old one.
-fn write(log: &Log, unit: &str, n: u64, mut draft: Draft, per_round: bool) -> i32 {
+/// Compare the captured attempt under the same lock as the write.
+fn write(log: &Log, unit: &str, n: u64, mut draft: Draft, attempt: Option<u64>) -> i32 {
     let result = log.append_with_floor(|events, floor| {
         // Nothing more is written about a card that is only in the archive.
         if floor.gone.contains_key(&n) {
             return Err(format!("#{n} 已了结并归档,不再接受写入"));
         }
         own_card(events, n, unit)?;
-        if per_round {
-            let returns = events
-                .iter()
-                .filter(|e| e.card == Some(n) && e.kind == "returned")
-                .count();
-            if returns > 0 {
-                draft.key = draft.key.take().map(|key| format!("{key}:r{returns}"));
-            }
+        if matches!(draft.kind.as_str(), "ack" | "progress") {
+            cards::bind_attempt(events, n, attempt, &mut draft)?;
         }
         if let Some(key) = &draft.key {
-            if said_before(events, key, &draft.kind, draft.card)? {
+            if let Some(first) = log
+                .event_for_key(events, floor, key)
+                .map_err(|e| e.to_string())?
+            {
+                if first.kind != draft.kind
+                    || first.card != draft.card
+                    || (draft.kind == "ack"
+                        && (first.data["text"] != draft.data["text"]
+                            || first.data["result"] != draft.data["result"]))
+                {
+                    return Err(format!("键 {key} 已用于其他请求，与这次要写的不是同一件事"));
+                }
                 return Ok(Vec::new());
             }
         }
@@ -201,6 +216,69 @@ fn write(log: &Log, unit: &str, n: u64, mut draft: Draft, per_round: bool) -> i3
     }
 }
 
+/// A delivery marker and a request for work are different facts. Old
+/// pane deliveries still need a late pickup to release archival protection,
+/// but after the receipt they must never carry instructions to run again.
+fn delivery_inbox(events: &[Event], unit: &str, pane: Option<&str>) -> serde_json::Value {
+    use std::collections::BTreeSet;
+    let now = chrono::Utc::now();
+    let held: Vec<cards::Held> = cards::held_by(events, unit, now)
+        .into_iter()
+        .filter(|card| pane.is_none_or(|p| p == card.pane))
+        .collect();
+    let in_hand: BTreeSet<_> = held.iter().map(|card| card.number).collect();
+    let snoozed = cards::snoozed(events, now.with_timezone(&chrono::Local).date_naive());
+    let mut deferred = Vec::new();
+    for event in events.iter().filter(|e| {
+        e.kind == "dispatched"
+            && e.unit.as_deref() == Some(unit)
+            && pane.is_none_or(|p| e.data["pane"] == p)
+    }) {
+        let Some(n) = event.card else { continue };
+        if let Some(until) = snoozed.get(&n) {
+            let seq = cards::activation(events, n).map_or(event.seq, |e| e.seq);
+            deferred.push(json!({"number":n,"attempt_seq":seq,"until":until}));
+        }
+    }
+    let mut items = Vec::new();
+    let mut pickup = Vec::new();
+    for item in cards::pending_for(events, unit) {
+        let n = item.number;
+        if pane.is_some_and(|p| p != item.pane) || in_hand.contains(&n) || snoozed.contains_key(&n)
+        {
+            continue;
+        }
+        let attempt = item.attempt_seq;
+        if events
+            .iter()
+            .rev()
+            .take_while(|e| e.seq > attempt)
+            .any(|e| {
+                e.card == Some(n) && matches!(e.kind.as_str(), "ack" | "accepted" | "archived")
+            })
+        {
+            pickup.push(json!({"number":n,"attempt_seq":attempt}));
+            continue;
+        }
+        let mut row = json!(item);
+        if let Some(start) = cards::activation(events, n).filter(|e| e.kind == "returned") {
+            row["returned"] = json!({"seq":attempt,"text":start.data["text"]});
+        }
+        items.push(row);
+    }
+    let tuning = json!({
+        "follow_up_after": super::tune::value_for(events,"follow_up_after",unit),
+    });
+    let mut report = json!({"unit":unit,"items":items,"held":held,"tuning":tuning});
+    if !pickup.is_empty() {
+        report["pickup_only"] = pickup.into();
+    }
+    if !deferred.is_empty() {
+        report["snoozed"] = deferred.into();
+    }
+    report
+}
+
 /// `argv` is everything after `olp remote serve-log`.
 pub fn run(argv: &[String]) -> i32 {
     let (mut unit, mut dir) = (None, None);
@@ -211,7 +289,7 @@ pub fn run(argv: &[String]) -> i32 {
             "--log" => dir = words.next().cloned(),
             "-h" | "--help" => {
                 println!(
-                    "用法(ssh 强制命令): octoscode olp remote serve-log --unit <单元号> --log <日志目录>\n\n单元的请求来自 SSH_ORIGINAL_COMMAND:ack <N> <结果>、progress <N> <节点> [轮次]、question <ask|answer|timeout> <提问id>、alert <键> <任务标签>、inbox [窗格]、events [序号]。\n写入的请求前面可以有一个词 who=<human|agent|tool>[,<agent>[,<模型>]],说明事件是谁写的。"
+                    "用法(ssh 强制命令): octoscode olp remote serve-log --unit <单元号> --log <日志目录>\n\n单元的请求来自 SSH_ORIGINAL_COMMAND:ack <N> <结果>、progress <N> <节点> [轮次]、question <ask|answer|timeout> <提问id>、alert <键> <任务标签>、inbox [窗格]、events [序号]。\nack 和 progress 请求须保留原派单或返工通知的 attempt=<序号> 前缀，放在可选的 who 之后。写入的请求前面可以有一个词 who=<human|agent|tool>[,<agent>[,<模型>]],说明事件是谁写的。"
                 );
                 return 0;
             }
@@ -247,9 +325,42 @@ pub fn run(argv: &[String]) -> i32 {
     if claimed.is_some() {
         request.remove(0);
     }
+    let attempt = if let Some(word) = request.first().and_then(|s| s.strip_prefix("attempt=")) {
+        let Ok(seq) = cards::parse_attempt(word) else {
+            return refuse("attempt_seq 不合法");
+        };
+        request.remove(0);
+        if !matches!(request.first(), Some(&"ack" | &"progress" | &"alert")) {
+            return refuse("此操作不支持 attempt_seq");
+        }
+        Some(seq)
+    } else {
+        None
+    };
     let log = Log::at(&dir);
     let card = |word: &str| word.parse::<u64>().ok().filter(|n| *n > 0);
     match request.as_slice() {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        [cmd @ ("reconcile" | "session-bind" | "session-close")] => {
+            let body = match one_line() {
+                Ok(text) => text,
+                Err(e) => return refuse(&e),
+            };
+            match super::session::remote(std::path::Path::new(&dir), &unit, cmd, &body) {
+                Ok(value) => {
+                    println!("{value}");
+                    0
+                }
+                Err(super::ops::Fault(code, why)) => {
+                    if code == 4 || code == 75 {
+                        eprintln!("olp-hub: 会话状态不可读取");
+                        LOG_FAILED
+                    } else {
+                        refuse(&why)
+                    }
+                }
+            }
+        }
         ["ack", n, result, key @ ..] if key.len() <= 1 => {
             // A key lets a retried ACK be recorded once. It is the unit's
             // own: `<unit>:…`.
@@ -277,7 +388,7 @@ pub fn run(argv: &[String]) -> i32 {
                 key,
                 data: json!({ "result": result, "text": text }),
             };
-            write(&log, &unit, n, draft, true)
+            write(&log, &unit, n, draft, attempt)
         }
         ["progress", n, rest @ ..] => {
             let Some(n) = card(n) else {
@@ -310,7 +421,7 @@ pub fn run(argv: &[String]) -> i32 {
                 key: Some(format!("{unit}:progress:{n}:{node}:{round}")),
                 data: json!({ "node": node, "round": round, "text": text }),
             };
-            write(&log, &unit, n, draft, false)
+            write(&log, &unit, n, draft, attempt)
         }
         ["usage", n, key @ ..] if key.len() <= 1 => {
             // What the work on a card cost, as the unit says it: tokens,
@@ -345,7 +456,7 @@ pub fn run(argv: &[String]) -> i32 {
                 key: Some(key),
                 data,
             };
-            write(&log, &unit, n, draft, false)
+            write(&log, &unit, n, draft, attempt)
         }
         ["usage-batch", n] => {
             // Multiple usage reports for one card in one request, each with
@@ -389,7 +500,7 @@ pub fn run(argv: &[String]) -> i32 {
                     if !seen_in_batch.insert(key.as_str()) {
                         continue;
                     }
-                    if said_before(events, key, "usage", Some(n))? {
+                    if said_before(&log, events, floor, key, "usage", Some(n))? {
                         continue;
                     }
                     drafts.push(Draft {
@@ -439,9 +550,13 @@ pub fn run(argv: &[String]) -> i32 {
                 Err(why) => return refuse(&why),
             };
             let named = label.strip_prefix('#').and_then(card);
-            let result = log.append_with(|events| {
+            let result = log.append_with_floor(|events, floor| {
                 let card = named.filter(|n| own_card(events, *n, &unit).is_ok());
-                if said_before(events, key, "alert", card)? {
+                if let Some(a) = attempt {
+                    let n = card.ok_or("告警未绑定本单元的卡")?;
+                    cards::check_attempt(events, n, Some(a))?;
+                }
+                if said_before(&log, events, floor, key, "alert", card)? {
                     return Ok(Vec::new());
                 }
                 Ok::<_, String>(vec![Draft {
@@ -450,7 +565,7 @@ pub fn run(argv: &[String]) -> i32 {
                     actor: format!("单元({unit})·负哨({label})"),
                     unit: Some(unit.clone()),
                     key: Some(key.to_string()),
-                    data: json!({ "text": text }),
+                    data: json!({ "text": text, "attempt_seq":attempt }),
                 }])
             });
             match result {
@@ -497,13 +612,13 @@ pub fn run(argv: &[String]) -> i32 {
                 key: Some(format!("{unit}:question:{id}:{kind}")),
                 data,
             };
-            let result = log.append_with(|events| {
+            let result = log.append_with_floor(|events, floor| {
                 let about = |e: &&Event| {
                     e.unit.as_deref() == Some(unit.as_str())
                         && e.data.get("id").and_then(|v| v.as_str()) == Some(*id)
                 };
                 if let Some(key) = &draft.key {
-                    if said_before(events, key, &draft.kind, None)? {
+                    if said_before(&log, events, floor, key, &draft.kind, None)? {
                         return Ok(Vec::new());
                     }
                 }
@@ -570,29 +685,25 @@ pub fn run(argv: &[String]) -> i32 {
             if pane.is_some_and(|p| !super::card::is_pane(p)) {
                 return refuse("窗格标识不合法");
             }
-            let events = match log.read() {
+            let (events, floor, _) = match log.snapshot() {
                 Ok(events) => events,
                 Err(e) => {
                     eprintln!("olp-hub: {e}");
                     return LOG_FAILED;
                 }
             };
-            let items: Vec<cards::Pending> = cards::pending_for(&events, &unit)
-                .into_iter()
-                .filter(|item| pane.is_none_or(|p| p == item.pane))
-                .collect();
-            let held: Vec<cards::Held> = cards::held_by(&events, &unit, chrono::Utc::now())
-                .into_iter()
-                .filter(|card| pane.is_none_or(|p| p == card.pane))
-                .collect();
-            // The thresholds the unit's watcher works by are the hub's to set.
-            let tuning = json!({
-                "follow_up_after": super::tune::value_for(&events, "follow_up_after", &unit),
-            });
-            println!(
-                "{}",
-                json!({ "unit": unit, "items": items, "held": held, "tuning": tuning })
-            );
+            let mut report = delivery_inbox(&events, &unit, pane);
+            if let Err(e) = super::task::notifications::hub(
+                &log,
+                std::path::Path::new(&dir),
+                &events,
+                &floor,
+                &mut report,
+            ) {
+                eprintln!("olp-hub: 无法核对已派任务 {}", e.1);
+                return LOG_FAILED;
+            }
+            println!("{report}");
             0
         }
         _ => refuse(

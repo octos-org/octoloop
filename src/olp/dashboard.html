@@ -409,6 +409,18 @@ td.wrap { white-space: normal; max-width: 320px; }
     if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
     return String(n);
   }
+  function fmtBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return "—";
+    let size = bytes;
+    const labels = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let unit = 0;
+    while (size >= 1024 && unit < labels.length - 1) { size /= 1024; unit++; }
+    return size.toFixed(unit ? 1 : 0) + " " + labels[unit];
+  }
+  function utcStamp(ts) {
+    if (!ts || !Number.isFinite(Date.parse(ts))) return "—";
+    return new Date(ts).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  }
   function fmtCost(v) { return "$" + (Number.isFinite(v) ? v : 0).toFixed(2); }
   function fmtTime(ts) {
     if (!ts) return "-";
@@ -656,16 +668,16 @@ td.wrap { white-space: normal; max-width: 320px; }
 
       // Inner-loop agent pills
       const agentPills = agents.length ? agents.map((a) => {
-        const isDis = a.permission === "disallowed" || /^agy$|^antigravity(-cli)?$/i.test(String(a.kind || ""));
+        const isDis = a.permission === "disallowed";
         const cls = isDis ? "disallowed" : a.status === "working" ? "working" : a.status === "blocked" ? "blocked" : a.status === "done" ? "done" : "";
-        const label = isDis ? `${a.kind || "agy"} · disallowed` : `${a.kind || "?"}${a.status ? ":" + a.status : ""}`;
+        const label = isDis ? `${a.kind || "?"} · disallowed` : `${a.kind || "?"}${a.status ? ":" + a.status : ""}`;
         return `<span class="agent-pill ${cls}"><span class="dot"></span>${esc(label)}</span>`;
       }).join("") : `<span class="meta-txt">无内环</span>`;
 
       // Peer review ("互审") detection: >=2 distinct non-disallowed agents OR active card with impl_by + review
       const validKinds = [...new Set(agents
-        .filter((a) => a && a.permission !== "disallowed" && !/^agy$|^antigravity(-cli)?$/i.test(String(a.kind || "")))
-        .map((a) => a.kind).filter(Boolean))];
+        .filter((a) => a && a.permission !== "disallowed")
+        .map((a) => /^(agy|antigravity|antigravity-cli)$/i.test(a.kind) ? "agy" : a.kind).filter(Boolean))];
       const peerCard = uCards.find((card) => card.impl_by && Array.isArray(card.review) && card.review.length > 0);
       let peerHtml = "";
       if (validKinds.length >= 2 || peerCard) {
@@ -961,6 +973,13 @@ td.wrap { white-space: normal; max-width: 320px; }
 
   function renderMetrics(d) {
     const m = d.metrics || {};
+    const storage = d.storage || {};
+    const readers = storage.readers || {};
+    const subs = storage.subscriptions || {};
+    const attempts = storage.compactions || {};
+    const retained = attempts.retained_by || {};
+    const outstanding = storage.outstanding || {};
+    const reasons = {within_window:"Recent", unknown_time:"Time unknown", keep_recent:"Last N", manifest_cards:"Protected cards", manifest_keys:"Protected keys", pending_delivery:"Delivery", pending_relay:"Relay", verify_of:"Retest", pending_questions:"Open questions"};
     const s = m.summary || {};
     const u = s.usage || {};
     const fpRate = (s.accepted || 0) > 0 ? Math.round((s.first_pass || 0) * 100 / s.accepted) + "%" : "-";
@@ -975,6 +994,56 @@ td.wrap { white-space: normal; max-width: 320px; }
       ["等外环裁决 (outer_wait)", s.outer_wait]
     ];
     $("metrics-body").innerHTML = `
+      <div class="metric-kpis">
+        <div class="mkpi">
+          <div class="mkpi-label">Active Log</div>
+          <div class="mkpi-val">${esc(fmtBytes(storage.active_bytes))}</div>
+          <div class="mkpi-sub">${esc(storage.active_events ?? "—")} events · base ${esc(fmtBytes(storage.base_bytes))}</div>
+        </div>
+        <div class="mkpi">
+          <div class="mkpi-label">Archived Through</div>
+          <div class="mkpi-val">#${esc(storage.archive_upto ?? "—")}</div>
+          <div class="mkpi-sub">Last compact · ${esc(utcStamp(storage.last_compaction_at))}</div>
+        </div>
+        <div class="mkpi">
+          <div class="mkpi-label">Local Watchers</div>
+          <div class="mkpi-val">${esc(storage.local_watchers ?? "—")}</div>
+          <div class="mkpi-sub">Oldest inbox activity · ${esc(utcStamp(d.oldest_inbox_activity_at))}</div>
+        </div>
+      </div>
+      <div class="metric-kpis">
+        <div class="mkpi">
+          <div class="mkpi-label">Reader lag · events</div>
+          <div class="mkpi-val">${esc(readers.valid === false ? "Check cursors" : readers.max_lag ?? "—")}</div>
+          <div class="mkpi-sub">${Object.entries(readers.lag || {}).map(([id,lag]) => `${esc(id)} ${esc(lag)}`).join(" · ") || (readers.valid ? "No readers" : "Unavailable")}</div>
+        </div>
+        <div class="mkpi">
+          <div class="mkpi-label">Subscriptions</div>
+          <div class="mkpi-val">${esc(subs.active ?? "—")}</div>
+          <div class="mkpi-sub">${esc(subs.pending ?? "—")} queued · ${esc(subs.blocked ?? "—")} full · ${esc(utcStamp(subs.last_check))}</div>
+        </div>
+        <div class="mkpi">
+          <div class="mkpi-label">Pending events</div>
+          <div class="mkpi-val">${esc(outstanding.events ?? "—")}</div>
+          <div class="mkpi-sub">Oldest · ${esc(utcStamp(outstanding.oldest_at))} · ${esc(outstanding.unknown_timestamps ?? "—")} undated</div>
+        </div>
+      </div>
+      <div class="metric-kpis">
+        <div class="mkpi">
+          <div class="mkpi-label">Local compactions</div>
+          <div class="mkpi-val">${esc(attempts.compacted ?? "—")}</div>
+          <div class="mkpi-sub">${esc(attempts.skipped ?? "—")} skipped · ${esc(attempts.failed ?? "—")} failed · ${esc(attempts.trigger ?? "—")} ${esc(attempts.result ?? "")}</div>
+        </div>
+        <div class="mkpi">
+          <div class="mkpi-label">Last retention check · ${esc(utcStamp(attempts.last_plan_at))}</div>
+          <div class="mkpi-sub">${Object.entries(reasons).filter(([key]) => retained[key] > 0).map(([key,label]) => `${label} ${esc(retained[key])}`).join(" · ") || "—"}</div>
+        </div>
+        <div class="mkpi">
+          <div class="mkpi-label">Live generation</div>
+          <div class="mkpi-val">${esc(storage.active_generation ?? "—")}</div>
+          <div class="mkpi-sub">${esc(retained.messages_rolled ?? "—")} messages archived at last check</div>
+        </div>
+      </div>
       <div class="metric-kpis">
         <div class="mkpi">
           <div class="mkpi-label">First-Pass Rate</div>

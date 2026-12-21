@@ -228,3 +228,50 @@ fn native_id_alloc_is_stable_per_key_and_unique_under_load() {
     }
     assert!(!fresh.exists() && !dir.path().join("fresh.tsv.lock").exists());
 }
+
+#[test]
+fn examples_and_incomplete_markers_cannot_consume_real_numbers_or_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let prefix = "### 11. old\r\n~~~~md\r\n### 999. sample\r\n~~~\r\n<!-- olp-key: work n=999 -->\r\n~~~~\r\n<!-- olp-key: work n=13\r\n";
+    std::fs::write(&board, prefix).unwrap();
+    for _ in 0..2 {
+        let out = append(&board, &["--key", "work"], "### {N}. work\n");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out).trim(), "12");
+    }
+    assert_eq!(
+        std::fs::read_to_string(&board)
+            .unwrap()
+            .matches("### 12. work")
+            .count(),
+        1
+    );
+    for (base, content) in [("~~~\n", "### {N}. hidden\n"), ("", "message\n~~~\n")] {
+        std::fs::write(&board, base).unwrap();
+        let out = append(&board, &["--key", "hidden"], content);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(stderr(&out).contains("围栏"), "{}", stderr(&out));
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), base);
+    }
+}
+
+#[test]
+fn exhausted_ids_and_card_numbers_never_wrap_or_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = dir.path().join("board.md");
+    let highest = format!("### {}. last\n", u64::MAX);
+    std::fs::write(&board, &highest).unwrap();
+    assert_eq!(
+        append(&board, &[], "### {N}. next\n").status.code(),
+        Some(2)
+    );
+    assert_eq!(std::fs::read_to_string(&board).unwrap(), highest);
+    let ids = dir.path().join("ids");
+    let row = format!("a{}\ta\tused\n", u64::MAX);
+    std::fs::write(&ids, &row).unwrap();
+    let out = id_alloc(&[ids.to_str().unwrap(), "a", "3", "new"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("已用尽"));
+    assert_eq!(std::fs::read_to_string(ids).unwrap(), row);
+}

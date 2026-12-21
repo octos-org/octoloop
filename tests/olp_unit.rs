@@ -98,6 +98,11 @@ impl Hub {
         cmd.args(["olp", "unit"])
             .env("OLP_UNITS_DIR", self.units_dir())
             .env("OLP_UNIT_CHECKS_DIR", self.checks_dir())
+            // The explicit login-status tests replace these with fixtures.
+            // Ordinary heartbeats must not query real provider accounts.
+            .env("OLP_CLAUDE", self.dir.path().join("no-claude"))
+            .env("OLP_CODEX", self.dir.path().join("no-codex"))
+            .env("OLP_AGY", self.dir.path().join("no-agy"))
             .env("OLP_PI_AGENT_DIR", self.dir.path().join("pi-agent"))
             .env("OLP_HERDR", self.dir.path().join("herdr"));
         cmd
@@ -912,7 +917,13 @@ fn unit_heartbeat_reports_reviewer_logins_without_judging_health() {
         "#!/bin/sh\necho '{\"loggedIn\": false, \"authMethod\": \"none\", \"email\": \"someone@example.com\"}'\nexit 1\n",
     );
     let codex = tool("codex", "#!/bin/sh\necho 'Logged in using ChatGPT'\n");
-    let beat_with = |claude: &Path, codex: &Path| {
+    let agy = tool(
+        "agy",
+        "#!/bin/sh\n[ \"$*\" = 'login --status' ] || exit 2\necho someone@example.com\n",
+    );
+    // Use the normal probe budget except for the deliberately hung stub.
+    // Other tests start many concurrent processes on a loaded host.
+    let beat_with = |claude: &Path, codex: &Path, agy: &Path, timeout_ms: &str| {
         let out = hub
             .cmd()
             // The check itself is not under test: a zero threshold passes on
@@ -928,12 +939,14 @@ fn unit_heartbeat_reports_reviewer_logins_without_judging_health() {
             ])
             .env("OLP_CLAUDE", claude)
             .env("OLP_CODEX", codex)
+            .env("OLP_CMD_TIMEOUT_MS", timeout_ms)
+            .env("OLP_AGY", agy)
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
         stdout(&out)
     };
-    let raw = beat_with(&claude, &codex);
+    let raw = beat_with(&claude, &codex, &agy, "20000");
     assert!(
         !raw.contains("someone@example.com"),
         "the account never leaves the unit: {raw}"
@@ -944,6 +957,7 @@ fn unit_heartbeat_reports_reviewer_logins_without_judging_health() {
         serde_json::json!([
             {"kind": "claude", "installed": true, "logged_in": false},
             {"kind": "codex", "installed": true, "logged_in": true},
+            {"kind": "agy", "installed": true, "logged_in": true},
         ])
     );
 
@@ -967,8 +981,23 @@ fn unit_heartbeat_reports_reviewer_logins_without_judging_health() {
 
     // Not installed (or not where the job can find it).
     let missing = hub.dir.path().join("nowhere");
-    let hb: serde_json::Value = serde_json::from_str(&beat_with(&missing, &missing)).unwrap();
+    let hb: serde_json::Value =
+        serde_json::from_str(&beat_with(&missing, &missing, &missing, "20000")).unwrap();
     assert_eq!(hb["reviewers"][0]["installed"], false, "{hb}");
+    assert_eq!(hb["reviewers"][2]["installed"], false, "{hb}");
+    for (code, expected) in [(1, serde_json::json!(false)), (2, serde_json::Value::Null)] {
+        let stub = tool("agy", &format!("#!/bin/sh\nexit {code}\n"));
+        let beat: serde_json::Value =
+            serde_json::from_str(&beat_with(&missing, &missing, &stub, "20000")).unwrap();
+        assert_eq!(beat["reviewers"][2]["logged_in"], expected);
+    }
+    let slow = tool("agy", "#!/bin/sh\nsleep 8\nexit 0\n");
+    let beat: serde_json::Value =
+        serde_json::from_str(&beat_with(&missing, &missing, &slow, "750")).unwrap();
+    assert_eq!(
+        beat["reviewers"][2],
+        serde_json::json!({"kind":"agy","installed":true,"logged_in":null})
+    );
 }
 
 /// Scenario: 下级集群的 hub 以集群的身份上报,没有可派的本地单元或主持不在时上级不派卡
@@ -1672,14 +1701,16 @@ fn unit_heartbeat_enforces_codex_conflicts_and_strict_mode() {
     );
 }
 
-/// Scenario: 禁止将 agy 作为内环(心跳拒收 agy-only、混跑排除 agy、hub 拒收旧节点 agy 心跳、panes 标 disallowed)
+/// Scenario: agy 与其他执行器使用同一套心跳、权限和项目准入检查
 #[test]
-fn unit_prohibits_agy_in_heartbeat_health_and_panes() {
+fn unit_allows_agy_unless_excluded_by_project() {
+    assert!(!octoloop::olp::unit::is_disallowed_inner_agent(
+        "antigravity-cli"
+    ));
     let hub = Hub::new();
     let ps = hub.dir.path().join("ps.txt");
     std::fs::write(&ps, "").unwrap();
 
-    // 1. agy-only unit: agent check fails with ToS prohibition, permission is none, agents list is empty.
     for (kind, bin) in [
         ("agy", "agy"),
         ("antigravity", "/usr/local/bin/antigravity"),
@@ -1702,22 +1733,30 @@ fn unit_prohibits_agy_in_heartbeat_health_and_panes() {
         ]);
         assert!(out.status.success(), "{kind}: {}", stderr(&out));
         let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-        assert_eq!(doc["permission"], "none", "{kind}: {doc}");
-        assert_eq!(doc["agents"], serde_json::json!([]), "{kind}: {doc}");
-        assert_eq!(doc["checks"][0]["name"], "agent");
-        assert_eq!(doc["checks"][0]["ok"], false, "{kind}: {doc}");
-        assert!(
-            doc["checks"][0]["detail"]
-                .as_str()
-                .unwrap()
-                .contains("禁止将 agy 作为内环使用"),
-            "{kind}: {doc}"
-        );
-        assert_eq!(doc["checks"][1]["name"], "full");
-        assert_eq!(doc["checks"][1]["ok"], false, "{kind}: {doc}");
+        assert_eq!(doc["permission"], "full", "{kind}: {doc}");
+        assert_eq!(doc["agents"][0]["kind"], kind);
+        assert_eq!(doc["checks"][0]["ok"], true, "{kind}: {doc}");
+        assert_eq!(doc["checks"][1]["ok"], true, "{kind}: {doc}");
+        let denied = hub
+            .cmd()
+            .env("OLP_DENY_AGENTS", "AGY")
+            .args([
+                "heartbeat",
+                "--unit",
+                "m01",
+                "--require",
+                "agent,full",
+                "--ps-output",
+                ps.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let denied: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
+        assert_eq!(denied["agents"], serde_json::json!([]));
+        assert_eq!(denied["checks"][0]["ok"], false);
+        assert_eq!(denied["permission"], "none");
     }
 
-    // 2. agy alongside a legitimate inner loop (codex): agy is excluded, codex passes cleanly.
     hub.set_agents(
         &[
             ("ag", "agy", "working", "w3:p1"),
@@ -1749,7 +1788,7 @@ fn unit_prohibits_agy_in_heartbeat_health_and_panes() {
     assert_eq!(doc["checks"][1]["ok"], true, "{doc}");
     assert_eq!(
         doc["agents"],
-        serde_json::json!([{"kind": "codex", "status": "idle", "pane": "w3:p2"}]),
+        serde_json::json!([{"kind":"agy","status":"working","pane":"w3:p1"},{"kind": "codex", "status": "idle", "pane": "w3:p2"}]),
         "{doc}"
     );
 
@@ -1765,18 +1804,17 @@ fn unit_prohibits_agy_in_heartbeat_health_and_panes() {
     legacy_agy_beat["agents"] =
         serde_json::json!([{"kind": "agy", "status": "idle", "pane": "w3:p1"}]);
     assert!(hub.receive(&legacy_agy_beat).status.success());
-    let (state, why) = hub.state_of("m01", &[]);
-    assert_eq!(state, "degraded", "{why}");
-    assert!(why.contains("禁止将 agy 作为内环使用"), "{why}");
-    let chk = hub.run(&["check", "m01"]);
+    assert_eq!(hub.state_of("m01", &[]).0, "healthy");
+    assert!(hub.run(&["check", "m01"]).status.success());
+    let chk = hub
+        .cmd()
+        .env("OLP_DENY_AGENTS", "antigravity-cli")
+        .args(["check", "m01"])
+        .output()
+        .unwrap();
     assert_eq!(chk.status.code(), Some(1), "{}", stderr(&chk));
-    assert!(
-        stderr(&chk).contains("禁止将 agy 作为内环使用"),
-        "{}",
-        stderr(&chk)
-    );
+    assert!(stderr(&chk).contains("OLP_DENY_AGENTS"), "{}", stderr(&chk));
 
-    // 4. `olp unit panes` still lists agy panes with permission="disallowed" and attention=true even when working.
     let panes_out = hub.run(&["panes", "--json", "--ps-output", ps.to_str().unwrap()]);
     assert_eq!(panes_out.status.code(), Some(0), "{}", stderr(&panes_out));
     let panes_doc: serde_json::Value = serde_json::from_str(&stdout(&panes_out)).unwrap();
@@ -1786,8 +1824,8 @@ fn unit_prohibits_agy_in_heartbeat_health_and_panes() {
             "pane": "w3:p1",
             "kind": "agy",
             "status": "working",
-            "permission": "disallowed",
-            "attention": true,
+            "permission": "full",
+            "attention": false,
         })
     );
     assert_eq!(
@@ -1881,7 +1919,7 @@ fn unit_panes_inspects_hygiene_read_only() {
         serde_json::json!([
             {"pane": "w1:p1", "kind": "claude", "status": "working", "permission": "full", "attention": false},
             {"pane": "w1:p2", "kind": "codex", "status": "idle", "permission": "sandboxed", "attention": true},
-            {"pane": "w1:p3", "kind": "agy", "status": "done", "permission": "disallowed", "attention": true},
+            {"pane": "w1:p3", "kind": "agy", "status": "done", "permission": "full", "attention": true},
             {"pane": "w1:p4", "kind": "claude", "status": "blocked", "permission": "unknown", "attention": true},
             {"pane": "w1:p5", "kind": "octoscode", "status": "starting", "permission": "full", "attention": false},
         ])
@@ -1911,10 +1949,7 @@ fn unit_panes_inspects_hygiene_read_only() {
         txt.contains("w1:p2\tcodex\tidle\tsandboxed\tattention"),
         "{txt}"
     );
-    assert!(
-        txt.contains("w1:p3\tagy\tdone\tdisallowed\tattention"),
-        "{txt}"
-    );
+    assert!(txt.contains("w1:p3\tagy\tdone\tfull\tattention"), "{txt}");
     assert!(
         txt.contains("w1:p4\tclaude\tblocked\tunknown\tattention"),
         "{txt}"

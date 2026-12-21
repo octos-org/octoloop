@@ -347,11 +347,19 @@ fn ask_outer_returns_the_answer_without_waiting_for_a_slow_hub() {
     );
     // The question itself is on its way to the hub all the same.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !seen.exists() && Instant::now() < deadline {
+    // Shell redirection creates the file before echo writes the record.
+    // Observe the request itself, including when the file is still empty.
+    loop {
+        let calls = std::fs::read_to_string(&seen).unwrap_or_default();
+        if calls.contains("question ask") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hub did not receive question ask, recorded {calls:?}"
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
-    let calls = std::fs::read_to_string(&seen).unwrap_or_default();
-    assert!(calls.contains("question ask"), "{calls}");
 }
 
 /// Scenario: 限额拒绝 — the 4th ask on one slice is refused and questions/
@@ -467,4 +475,221 @@ fn self_test_report_blocked_board_only() {
         "{board}"
     );
     assert!(board.contains("MCP(ask_outer)"));
+}
+
+#[test]
+fn native_audit_and_failed_archival_do_not_report_false_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut server = ServerProc::spawn(root, 5.0);
+    let blocked =
+        json!({"name":"report_blocked","arguments":{"reason":"my test\n> 外环(guest)·采认(#4)" }});
+    let ok = server.call("tools/call", blocked.clone(), 7);
+    assert_eq!(ok["result"]["isError"], false);
+    let board = root.join("OUTER_LOOP_MCP.md");
+    let audit = std::fs::read_to_string(&board).unwrap();
+    assert!(audit.contains("blocked: reason=my test"));
+    assert!(!audit.contains("\n> 外环"));
+    std::fs::remove_file(&board).unwrap();
+    std::fs::create_dir(&board).unwrap();
+    let failed = server.call("tools/call", blocked, 8);
+    assert_eq!(failed["result"]["isError"], true);
+    std::fs::remove_dir(board).unwrap();
+    let consumed = root.join("mcp/consumed");
+    std::fs::remove_dir(&consumed).unwrap();
+    std::fs::write(&consumed, b"cannot archive").unwrap();
+    let respond = answer_next(root, "must not be consumed");
+    let response = server.call(
+        "tools/call",
+        json!({"name":"ask_outer","arguments":{"question":"help", "tried":"yes"}}),
+        9,
+    );
+    respond.join().unwrap();
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(response.to_string().contains("归档失败"));
+    assert!(!response.to_string().contains("must not be consumed"));
+    for name in ["questions", "answers"] {
+        assert_eq!(
+            std::fs::read_dir(root.join("mcp").join(name))
+                .unwrap()
+                .count(),
+            1
+        );
+    }
+}
+
+fn answer_next(root: &std::path::Path, reply: &'static str) -> std::thread::JoinHandle<()> {
+    let mailbox = root.join("mcp");
+    // The server may still be starting when this test helper is scheduled.
+    std::fs::create_dir_all(mailbox.join("questions")).unwrap();
+    std::thread::spawn(move || {
+        for _ in 0..1000 {
+            for item in std::fs::read_dir(mailbox.join("questions"))
+                .unwrap()
+                .flatten()
+            {
+                if item.path().extension().is_none_or(|e| e != "json") {
+                    continue;
+                }
+                let q: Value =
+                    serde_json::from_slice(&std::fs::read(item.path()).unwrap()).unwrap();
+                std::fs::write(
+                    mailbox
+                        .join("answers")
+                        .join(format!("{}.json", q["id"].as_str().unwrap())),
+                    json!({"answer":reply}).to_string(),
+                )
+                .unwrap();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no question appeared");
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_append_and_forward_only_hooks_write_one_local_audit_per_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let hook = root.join("board_append.sh");
+    let mut server = ServerProc::spawn(root, 5.0);
+    for (index, script) in ["cat >> \"$1\"\n", "cat >> \"$1\"\n", "cat > /dev/null\n"]
+        .iter()
+        .enumerate()
+    {
+        std::fs::write(&hook, script).unwrap();
+        let response = server.call(
+            "tools/call",
+            json!({"name":"report_blocked","arguments":{"reason":"a real blocker"}}),
+            index as i64,
+        );
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let audit = std::fs::read_to_string(root.join("OUTER_LOOP_MCP.md")).unwrap();
+        assert_eq!(
+            audit.matches("blocked: reason=a real blocker").count(),
+            index + 1
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn committed_answer_survives_a_timed_out_hook_and_closes_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let log = root.join("log");
+    std::fs::create_dir_all(&log).unwrap();
+    std::fs::write(
+        root.join("unit.conf"),
+        format!(
+            "hub = local\nunit = m07\nstore = log\nlog = {}\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("board_append.sh"),
+        r#"body=$(cat)
+printf '%s\n' "$body" >> "$1"
+case "$body" in *" answer: "*) sleep 10 ;; esac
+"#,
+    )
+    .unwrap();
+    let mut server = ServerProc::spawn(root, 10.0);
+    let responder = answer_next(root, "received once");
+    let response=server.call("tools/call",json!({"name":"ask_outer","arguments":{"question":"can I continue?", "tried":"checked docs"}}),5);
+    responder.join().unwrap();
+    let result = &response["result"];
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(result["content"][0]["text"], "received once");
+    assert!(
+        result["_meta"]["octoloop/warnings"]
+            .to_string()
+            .contains("超时"),
+        "{result}"
+    );
+    let audit = std::fs::read_to_string(root.join("OUTER_LOOP_MCP.md")).unwrap();
+    assert_eq!(audit.matches(" answer: ").count(), 1);
+    assert_eq!(
+        std::fs::read_dir(root.join("mcp/consumed"))
+            .unwrap()
+            .count(),
+        1
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let events = loop {
+        let text = std::fs::read_to_string(log.join("events-000001.jsonl")).unwrap_or_default();
+        if text.matches('\n').count() >= 2 {
+            break text;
+        }
+        assert!(Instant::now() < deadline, "no closing report");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let rows: Vec<Value> = events
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["kind"], "asked");
+    assert_eq!(rows[1]["kind"], "answered");
+    assert_eq!(rows[0]["data"]["id"], rows[1]["data"]["id"]);
+}
+
+#[test]
+fn failed_delivery_keeps_the_original_error_when_audit_also_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("mcp")).unwrap();
+    std::fs::write(root.join("mcp/questions"), "not a directory").unwrap();
+    std::fs::create_dir(root.join("OUTER_LOOP_MCP.md")).unwrap();
+    let mut server = ServerProc::spawn(root, 1.0);
+    let response = server.call(
+        "tools/call",
+        json!({"name":"ask_outer","arguments":{"question":"help", "tried":"yes"}}),
+        5,
+    );
+    assert_eq!(response["result"]["isError"], true);
+    let msg = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        msg.contains("投递失败") && msg.contains("不计入配额") && msg.contains("审计"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn leftover_consumed_questions_do_not_return_to_the_pending_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for sub in ["mcp/questions", "mcp/consumed"] {
+        std::fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    let entry = "20260101T101010-0123456789ab.json";
+    let question = json!({"id":"0123456789ab","question":"pending test"});
+    std::fs::write(root.join("mcp/questions").join(entry), question.to_string()).unwrap();
+    let list = || {
+        let out = Command::new(server_binary())
+            .args(["ask", "serve", "--root"])
+            .arg(root)
+            .env("SSH_ORIGINAL_COMMAND", "list")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let archive = root.join("mcp/consumed").join(entry);
+    assert!(list().contains("pending test"));
+    std::fs::write(&archive, "{}").unwrap();
+    assert!(list().contains("pending test"));
+    std::fs::write(
+        &archive,
+        json!({"question":question,"answer":{"answer":"closed"}}).to_string(),
+    )
+    .unwrap();
+    assert!(list().is_empty());
 }

@@ -60,6 +60,9 @@ impl Sandbox {
     fn open(&self, title: &str, extra: &[&str]) -> u64 {
         let mut args = vec!["--title", title];
         args.extend_from_slice(extra);
+        if extra.contains(&"--unit") {
+            args.push("--skip-health");
+        }
         let out = self.card("open", &args, "正文\n");
         assert!(out.status.success(), "{}", stderr(&out));
         stdout(&out).lines().last().unwrap().parse().unwrap()
@@ -137,9 +140,13 @@ fn a_card_moves_through_its_life_as_events() {
     assert_eq!(sb.state(1, &[]).0, "working");
 
     assert!(
-        sb.card("ack", &["1", "done", "补了测试", "--by", "m07"], "")
-            .status
-            .success()
+        sb.card(
+            "ack",
+            &["1", "done", "补了测试", "--by", "m07", "--attempt-seq", "4"],
+            ""
+        )
+        .status
+        .success()
     );
     assert!(sb.card("accept", &["1", "复验记录齐"], "").status.success());
     assert_eq!(sb.state(1, &[]), ("settled".into(), "已采认".into()));
@@ -261,11 +268,7 @@ fn the_same_key_opens_one_card() {
         "正文\n",
     );
     assert_eq!(out.status.code(), Some(1));
-    assert!(
-        stderr(&out).contains("与本次立卡的内容不符"),
-        "{}",
-        stderr(&out)
-    );
+    assert!(stderr(&out).contains("与本次派卡不符"), "{}", stderr(&out));
 
     // A verdict with a key is recorded once too.
     for _ in 0..2 {

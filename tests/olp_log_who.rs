@@ -84,7 +84,16 @@ fn a_decision_records_who_made_it_and_metrics_split_them() {
         hub.run(
             NOBODY,
             &[
-                "card", "open", "--log", &log, "--title", title, "--unit", "m07",
+                "card",
+                "open",
+                "--skip-health",
+                "--allow-busy",
+                "--log",
+                &log,
+                "--title",
+                title,
+                "--unit",
+                "m07",
             ],
             "正文\n",
         );
@@ -148,7 +157,16 @@ fn a_kind_that_is_not_one_of_the_three_is_not_recorded() {
     hub.run(
         &[("OLP_ACTOR_KIND", "root"), ("OLP_ACTOR_AGENT", "codex")],
         &[
-            "card", "open", "--log", &log, "--title", "甲", "--unit", "m07",
+            "card",
+            "open",
+            "--skip-health",
+            "--allow-busy",
+            "--log",
+            &log,
+            "--title",
+            "甲",
+            "--unit",
+            "m07",
         ],
         "正文\n",
     );

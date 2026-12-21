@@ -161,7 +161,7 @@ fn events_for_the_outer_loop_wake_its_pane_once() {
     assert_eq!(prompts.len(), 1, "{prompts:?}");
     let log = hub.log();
     assert!(
-        prompts[0].contains(&format!("octoscode olp inbox {log}")),
+        prompts[0].contains(&format!("octoloop board inbox {log}")),
         "{prompts:?}"
     );
     for secret in ["第一张", "正文", "abc1234", "#1"] {
@@ -341,7 +341,7 @@ fn a_stall_wakes_the_outer_loop_and_is_not_repeated() {
     let said = hub.watch("0");
     assert!(said.contains("1 条静默提醒"), "{said}");
     assert_eq!(hub.prompts().len(), 1);
-    assert!(hub.prompts()[0].contains("olp board stall"));
+    assert!(hub.prompts()[0].contains("octoloop board stall"));
     // The same silence, the next two rounds: nothing.
     assert_eq!(hub.watch("0"), "");
     assert_eq!(hub.watch("0"), "");
@@ -405,4 +405,153 @@ fn a_units_state_change_is_written_once() {
     // The metrics read them.
     let report = hub.ok(&["log", "metrics", &hub.log()], "");
     assert!(report.contains("单元 m07:"), "{report}");
+}
+
+fn one_round(hub: &Hub) -> Command {
+    hub.cmd(&[
+        "outer",
+        "watch",
+        &hub.log(),
+        "--pane",
+        "w9:p1",
+        "--once",
+        "--quiet",
+        "999999",
+        "--idle-wait",
+        "0",
+    ])
+}
+
+#[test]
+fn outer_cursor_is_exclusive_and_corruption_does_not_replay_notifications() {
+    let hub = Hub::new();
+    hub.card("pending");
+    hub.ok(&["remote", "ack", "1", "done", "first"], "");
+    let path = hub.dir.path().join("cursor.json");
+    let lock = std::fs::File::create(hub.dir.path().join("cursor.json.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let busy = one_round(&hub).output().unwrap();
+    assert_eq!(busy.status.code(), Some(75), "{}", stderr(&busy));
+    assert!(hub.prompts().is_empty());
+    drop(lock);
+    std::fs::write(&path, "{broken").unwrap();
+    let bad = one_round(&hub).output().unwrap();
+    assert_eq!(bad.status.code(), Some(4), "{}", stderr(&bad));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+    assert!(hub.prompts().is_empty());
+    std::fs::remove_file(&path).unwrap();
+    assert!(hub.watch("99999").contains("1 条新事件"));
+    assert_eq!(hub.prompts().len(), 1);
+}
+
+#[test]
+fn equal_sequence_in_another_log_cannot_consume_the_outer_cursor() {
+    let hub = Hub::new();
+    hub.card("source");
+    hub.ok(&["remote", "ack", "1", "done", "first"], "");
+    hub.watch("99999");
+    let path = hub.dir.path().join("cursor.json");
+    let cursor = std::fs::read(&path).unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&cursor).unwrap();
+    assert_eq!(saved["anchor"].as_str().unwrap().len(), 64);
+    let other = Hub::new();
+    other.card("unrelated");
+    other.ok(&["remote", "ack", "1", "done", "second"], "");
+    let out = one_round(&other)
+        .env("OLP_OUTER_WATCH_STATE", &path)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(4), "{}", stderr(&out));
+    assert_eq!(std::fs::read(&path).unwrap(), cursor);
+    assert!(other.prompts().is_empty());
+}
+
+#[test]
+fn renewed_protection_is_retried_without_extra_growth() {
+    let hub = Hub::new();
+    hub.ok(
+        &["log", "note", &hub.log(), "--key", "test:note"],
+        "small log",
+    );
+    let manifest = hub.dir.path().join("retention.json");
+    let run = || {
+        one_round(&hub)
+            .env("OLP_LOG_COMPACT_MAX_EVENTS", "1")
+            .env("OLP_LOG_COMPACT_KEEP_HOURS", "0")
+            .env("OLP_PROTECT_MANIFEST", &manifest)
+            .output()
+            .unwrap()
+    };
+    let blocked = run();
+    assert!(
+        blocked.status.success() && stderr(&blocked).contains("保护清单"),
+        "{}",
+        stderr(&blocked)
+    );
+    let base = hub.dir.path().join("log/base.jsonl");
+    assert!(!base.exists());
+    std::fs::write(
+        &manifest,
+        r#"{"version":1,"expires_at":"2099-01-01T00:00:00Z","cards":[]}"#,
+    )
+    .unwrap();
+    assert!(stdout(&run()).contains("已压缩日志"));
+    assert!(base.is_file());
+    assert!(!stdout(&run()).contains("已压缩日志"));
+}
+
+#[test]
+fn timed_compaction_and_hour_window_are_independent_of_log_bytes() {
+    let hub = Hub::new();
+    hub.ok(&["log", "note", &hub.log(), "--key", "old"], "already old");
+    let segment = hub.dir.path().join("log/events-000001.jsonl");
+    let mut row: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&segment).unwrap()).unwrap();
+    row["ts"] = serde_json::json!("2020-01-01T12:00:00Z");
+    std::fs::write(&segment, format!("{row}\n")).unwrap();
+    hub.ok(&["log", "note", &hub.log(), "--key", "new"], "still new");
+    let run = |hours: &str, mib: &str| {
+        one_round(&hub)
+            .env("OLP_LOG_COMPACT_MIB", mib)
+            .env("OLP_LOG_COMPACT_KEEP_HOURS", hours)
+            .env("OLP_LOG_COMPACT_INTERVAL_SECS", "3600")
+            .output()
+            .unwrap()
+    };
+    assert!(!stdout(&run("72", "0")).contains("已压缩日志"));
+    let invalid = run("bad", "32");
+    assert!(stderr(&invalid).contains("OLP_LOG_COMPACT_KEEP_HOURS"));
+    let base = hub.dir.path().join("log/base.jsonl");
+    assert!(!base.exists());
+    let ok = run("72", "32");
+    assert!(stdout(&ok).contains("已压缩日志"), "{}", stderr(&ok));
+    let current = std::fs::read(&base).unwrap();
+    let text = String::from_utf8(current.clone()).unwrap();
+    assert!(text.contains("still new") && !text.contains("already old"));
+    assert!(!stdout(&run("0", "32")).contains("已压缩日志"));
+    assert_eq!(std::fs::read(base).unwrap(), current);
+}
+
+#[test]
+fn a_cursor_alias_keeps_the_same_lock_and_checkpoint_destination() {
+    let hub = Hub::new();
+    hub.card("pending");
+    hub.watch("99999");
+    let root = hub.dir.path();
+    let original = root.join("cursor.json");
+    let live = root.join("active.json");
+    std::fs::rename(&original, &live).unwrap();
+    std::os::unix::fs::symlink("active.json", &original).unwrap();
+    let prior = std::fs::read(&live).unwrap();
+    hub.ok(&["remote", "ack", "1", "done", "finished"], "");
+    let lock = std::fs::File::create(root.join("active.json.lock")).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    let out = one_round(&hub).output().unwrap();
+    assert_eq!(out.status.code(), Some(75), "{}", stderr(&out));
+    assert_eq!(prior, std::fs::read(&live).unwrap());
+    drop(lock);
+    assert!(hub.watch("99999").contains("1 条新事件"));
+    assert!(original.is_symlink());
+    assert_ne!(prior, std::fs::read(&live).unwrap());
+    assert_eq!(hub.prompts().len(), 1);
 }

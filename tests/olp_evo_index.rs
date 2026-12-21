@@ -13,7 +13,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn fixture_repo() -> PathBuf {
-    // copy fixtures/evolution/index → temp so INDEX.md writes stay sandboxed
+    // Use the local archive if present. A clean clone creates all inputs in its test sandbox.
     // 44-r1: per-TEST temp dir (parallel-safe), cleaned by the caller
     let dst = std::env::temp_dir().join(format!(
         "olp-evo-index-{}-{}",
@@ -21,7 +21,31 @@ fn fixture_repo() -> PathBuf {
         std::thread::current().name().unwrap_or("t")
     ));
     let _ = std::fs::remove_dir_all(&dst);
-    copy_dir(&repo_root().join(".fixtures/evolution/index"), &dst);
+    let archived = repo_root().join(".fixtures/evolution/index");
+    if archived.try_exists().unwrap() {
+        copy_dir(&archived, &dst);
+    } else {
+        let knowledge = dst.join("knowledge/context/evolution");
+        std::fs::create_dir_all(&knowledge).unwrap();
+        std::fs::create_dir_all(dst.join("docs")).unwrap();
+        std::fs::write(
+            dst.join("docs/OUTER_LOOP_PROTOCOL.md"),
+            "## 预算硬约束\n\n> 已记录:FLAW-001\n",
+        )
+        .unwrap();
+        for (id, status, refs) in [
+            (
+                "FLAW-001",
+                "closed",
+                "issue: https://example/1\npr: https://example/pr1\n",
+            ),
+            ("FLAW-002", "open", ""),
+        ] {
+            std::fs::write(knowledge.join(format!("{id}.md")), format!(
+                "---\nkind: context\nid: {id}\nstatus: {status}\nlayers: [Lifecycle]\n{refs}---\n"
+            )).unwrap();
+        }
+    }
     dst
 }
 

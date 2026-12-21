@@ -36,7 +36,7 @@ use super::proc;
 use super::unit;
 
 const PROG: &str = "olp dashboard";
-const DEFAULT_BIND: &str = "127.0.0.1:7788";
+pub(super) const DEFAULT_PORT: u16 = 7788;
 const DEFAULT_INTERVAL_SECS: u64 = 2;
 const MIN_INTERVAL_SECS: u64 = 1;
 const MAX_INTERVAL_SECS: u64 = 60;
@@ -184,6 +184,9 @@ pub struct Snapshot {
     pub cards: Vec<CardView>,
     pub events: Vec<EventEntry>,
     pub metrics: DashboardMetrics,
+    pub storage: super::log::Storage,
+    /// Last activity of the inbox card that has been quiet the longest.
+    pub oldest_inbox_activity_at: Option<String>,
 }
 
 #[derive(Clone)]
@@ -320,7 +323,7 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 
 // --- CLI parsing ----------------------------------------------------------
 
-fn validate_auth(raw: &str) -> Result<String, String> {
+pub(super) fn validate_auth(raw: &str) -> Result<String, String> {
     if raw.contains(['\r', '\n']) {
         return Err("--auth / OLP_DASHBOARD_AUTH 不能包含换行符".to_string());
     }
@@ -354,7 +357,7 @@ fn parse_args(
 ) -> Result<ParseOutcome, String> {
     let mut log_dir: Option<PathBuf> = None;
     let mut units_dir: Option<PathBuf> = None;
-    let mut bind = DEFAULT_BIND.to_string();
+    let mut bind = format!("127.0.0.1:{DEFAULT_PORT}");
     let mut interval_secs = DEFAULT_INTERVAL_SECS;
     let mut stale_after = unit::DEFAULT_STALE;
     let mut duty_project: Option<String> = None;
@@ -419,7 +422,10 @@ fn parse_args(
                 }
                 outer_agent_arg = Some(trimmed);
             }
-            "--auth" => auth_arg = Some(take_val("--auth")?),
+            "--auth" => {
+                eprintln!("{PROG}: --auth 会在进程参数中暴露凭据，请改用 OLP_DASHBOARD_AUTH");
+                auth_arg = Some(take_val("--auth")?);
+            }
             other => return Err(format!("不认识的参数: {other}")),
         }
     }
@@ -666,11 +672,12 @@ fn card_parent(card_events: &[&Event]) -> Option<u64> {
 
 /// Build the full panoramic snapshot without writing anything to disk.
 pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
-    let events = Log::at(&cfg.log_dir)
-        .history_readonly()
+    let (events, storage) = Log::at(&cfg.log_dir)
+        .monitored(true)
         .map_err(|e| format!("读取事件日志失败: {e}"))?;
 
-    let head_seq = events.last().map(|e| e.seq).unwrap_or(0);
+    let head_seq = storage.head_seq;
+    let mut oldest_inbox_activity = None;
 
     // Group events by card number for timeline & per-card metadata.
     let mut by_card: BTreeMap<u64, Vec<&Event>> = BTreeMap::new();
@@ -767,7 +774,15 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
 
         counts.total_cards += 1;
         match state.partition {
-            Partition::Inbox => counts.inbox += 1,
+            Partition::Inbox => {
+                counts.inbox += 1;
+                if let Some(at) = last.and_then(|e| e.occurred_at()) {
+                    oldest_inbox_activity = Some(
+                        oldest_inbox_activity
+                            .map_or(at, |prior: chrono::DateTime<Utc>| prior.min(at)),
+                    );
+                }
+            }
             Partition::Working => counts.working += 1,
             Partition::Snoozed => counts.snoozed += 1,
             Partition::Settled => counts.settled += 1,
@@ -892,6 +907,9 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
         units,
         cards: cards_out,
         events: recent_events,
+        storage,
+        oldest_inbox_activity_at: oldest_inbox_activity
+            .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Millis, true)),
         metrics: DashboardMetrics {
             summary,
             by_unit,
@@ -1428,26 +1446,24 @@ async fn handle_connection(
     }
 }
 
-async fn wait_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
+/// Arm handlers before announcing readiness. Only Ctrl+C intentionally
+/// ends a registered foreground service. A terminal shutdown preserves it.
+#[cfg(unix)]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = bool>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(s) = sigterm.as_mut() {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+            biased;
+            _=terminate.recv()=>false,
+            received=interrupt.recv()=>received.is_some(),
         }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+    })
+}
+#[cfg(not(unix))]
+fn shutdown_signal() -> std::io::Result<impl std::future::Future<Output = bool>> {
+    Ok(async { tokio::signal::ctrl_c().await.is_ok() })
 }
 
 fn format_url(addr: SocketAddr) -> String {
@@ -1457,7 +1473,7 @@ fn format_url(addr: SocketAddr) -> String {
     }
 }
 
-async fn serve(cfg: Config) -> Result<(), String> {
+async fn serve(cfg: Config, ready: impl FnOnce()) -> Result<bool, String> {
     let listener = TcpListener::bind(&cfg.bind)
         .await
         .map_err(|e| format!("无法监听 {}: {e}", cfg.bind))?;
@@ -1485,6 +1501,8 @@ async fn serve(cfg: Config) -> Result<(), String> {
     let (snap_tx, _snap_rx_keep) = watch::channel(initial);
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+    let signal = shutdown_signal().map_err(|e| format!("无法监听停止信号 {e}"))?;
+    ready();
     // Announce bound URL on stdout and flush immediately.
     println!("{}", format_url(local_addr));
     let _ = std::io::stdout().flush();
@@ -1526,9 +1544,10 @@ async fn serve(cfg: Config) -> Result<(), String> {
 
     // Signal watcher triggers graceful shutdown.
     let sig_tx = shutdown_tx.clone();
-    tokio::spawn(async move {
-        wait_shutdown_signal().await;
+    let stopping = tokio::spawn(async move {
+        let deliberate = signal.await;
         let _ = sig_tx.send(true);
+        deliberate
     });
 
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
@@ -1574,11 +1593,15 @@ async fn serve(cfg: Config) -> Result<(), String> {
     }
 
     let _ = refresher.await;
-    Ok(())
+    stopping.await.map_err(|e| format!("等待停止信号失败 {e}"))
 }
 
 /// Entry point for `octoscode olp dashboard`.
 pub fn run(argv: &[String]) -> i32 {
+    run_registered(argv, || {}, &mut false)
+}
+
+pub(super) fn run_registered(argv: &[String], ready: impl FnOnce(), deliberate: &mut bool) -> i32 {
     let env_auth = std::env::var("OLP_DASHBOARD_AUTH").ok();
     let env_outer_agent = std::env::var("OLP_OUTER_AGENT").ok();
     let cfg = match parse_args(argv, env_auth, env_outer_agent) {
@@ -1593,6 +1616,11 @@ pub fn run(argv: &[String]) -> i32 {
         }
     };
 
+    if let Err(why) = super::unit::validate_agent_policy() {
+        eprintln!("{PROG}: {why}");
+        return 2;
+    }
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1604,8 +1632,11 @@ pub fn run(argv: &[String]) -> i32 {
         }
     };
 
-    match rt.block_on(serve(cfg)) {
-        Ok(()) => 0,
+    match rt.block_on(serve(cfg, ready)) {
+        Ok(stopped) => {
+            *deliberate = stopped;
+            0
+        }
         Err(why) => {
             eprintln!("{PROG}: {why}");
             1
@@ -1916,6 +1947,13 @@ mod tests {
             "build_snapshot must never create events.lock"
         );
         assert_eq!(snap.head_seq, 3);
+        assert_eq!(snap.storage.head_seq, 3);
+        assert_eq!(snap.storage.active_events, 3);
+        assert_eq!(snap.storage.active_bytes, snap.storage.segment_bytes);
+        assert!(snap.storage.active_bytes > 0);
+        assert_eq!(snap.storage.base_bytes, 0);
+        assert_eq!(snap.storage.last_compaction_at, None);
+        assert!(snap.oldest_inbox_activity_at.is_some());
         assert_eq!(snap.outer.agent, "hub");
         assert_eq!(snap.outer.source, "log");
         assert_eq!(snap.outer.pid, None);

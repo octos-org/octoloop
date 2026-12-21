@@ -72,7 +72,7 @@
 1. **上级派卡。** 上级外环 `olp card dispatch city-b …`。派卡前照常查这台单元的心跳(现有)。
 2. **下级得到通知。** 下级 hub 上的值守看到收件箱里有新卡。主持是 agent 时往它的窗格发固定短句
    (现有);主持是人时发通知(新增,见下)。
-3. **下级认领。** 主持 `olp remote progress N claimed`。
+3. **下级认领。** 主持保留上级 `remote inbox` 里的 `attempt_seq` 为 `S`，执行 `octoloop remote progress N claimed --attempt-seq S`。
 4. **下级拆卡。** 主持在下级自己的日志里派出若干张本地卡,每张记下它属于上级的哪一张卡(新增)。
 5. **下级内部办理。** 完全是下级集群自己的一轮:它的单元实现、复验,它的外环采认或打回。
    上级看不到这些,只在下级愿意时收到 `progress` 节点。
@@ -84,7 +84,7 @@
 
 下级的"采认"只是下级的内部结论。**对一张卡的最终裁决只有上级能做。**
 
-被上级打回时,卡回到下级的"在手"列表,附上级的说明。下级决定是重开哪几张本地卡,还是新派一张。
+被上级打回时，读取 `returned.text` 和新的 `attempt_seq`。重开的本地卡用 `card return … --parent-attempt-seq S` 绑定新轮次，新卡用 `relay open` 记录它。不得将断线前的结果改标为新轮次交付。
 
 下级办不了时回执 `blocked`(附原因)或 `wontdo`(附理由);要问上级时用 `olp remote question`,
 答复回到收件箱(现有)。
@@ -134,7 +134,7 @@
 
 下级 hub 上的两条命令:
 
-- `olp relay open <上级卡号> <单元> …`:派一张本地卡,并在事件里记下 `parent`(上级卡号)。
+- `octoloop relay open <上级卡号> <单元> --parent-attempt-seq S …` 派一张本地卡，记录上级卡号和上级执行轮次。
   其余参数与 `olp card dispatch` 相同。
 - `olp relay status [<上级卡号>]`:每张上级卡下面有哪些本地卡、各自到哪一步。
 
