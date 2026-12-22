@@ -1,8 +1,7 @@
 #![cfg(unix)]
 
-//! Contract tests for `octoscode olp init` and `olp skill install` in Rust
-//! (SDD spec: `specs/task-olp-init-rust.spec.md`): the same scaffold and
-//! the same thin card as the scripts they replace.
+//! Contract tests for native project setup and skill installation.
+//! Local contract: `.spec/task-olp-init-rust.spec.md`.
 
 #[path = "support/olp_env.rs"]
 mod olp_env;
@@ -200,6 +199,145 @@ fn native_skill_card_uses_the_bundled_protocol() {
         "别人写的文件\n"
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), stdout(&native));
+}
+
+#[test]
+fn shared_skill_installs_pinned_guides_without_touching_other_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let skill = home.join(".agents/skills/octoloop");
+    let claude = home.join(".claude/skills/octoloop/SKILL.md");
+    let old = home.join(".octos/outer/octoscode-home");
+    for path in [&claude, &old] {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "other installation\n").unwrap();
+    }
+    let install = || olp(&home, dir.path(), &["skill", "install", "--agents"], &[]);
+    let first = install();
+    assert!(first.status.success(), "{}", stderr(&first));
+    let entry = skill.join("SKILL.md");
+    let card = std::fs::read_to_string(&entry).unwrap();
+    assert!(card.starts_with("---\nname: octoloop\n"));
+    assert!(!card.contains("octoscode-home"));
+    let refs = skill.join("references");
+    let version = std::fs::read_dir(&refs).unwrap().next().unwrap().unwrap();
+    let path = version.path();
+    let prefix = format!("references/{}", version.file_name().to_str().unwrap());
+    for rel in [
+        "skills/octoloop/AGENTS.md",
+        "docs/OLP_CLI.md",
+        "docs/OLP_GOVERNANCE.md",
+        "docs/OLP_SESSION.md",
+        "docs/OLP_SCHEDULING.md",
+    ] {
+        assert!(card.contains(&format!("]({prefix}/{rel})")), "{rel}");
+        assert_eq!(
+            std::fs::read(path.join(rel)).unwrap(),
+            std::fs::read(repo_root().join(rel)).unwrap(),
+            "{rel}"
+        );
+    }
+    let second = install();
+    assert!(second.status.success(), "{}", stderr(&second));
+    assert_eq!(std::fs::read_dir(&refs).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(&entry).unwrap(), card);
+    // A stale completion marker must not certify a truncated reference set.
+    std::fs::remove_file(path.join("docs/OLP_SESSION.md")).unwrap();
+    assert!(!install().status.success());
+    assert_eq!(std::fs::read_to_string(&entry).unwrap(), card);
+    assert!(!home.join("bundle").exists());
+    for path in [&claude, &old] {
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "other installation\n"
+        );
+    }
+}
+
+#[test]
+fn doctor_checks_the_shared_skill_without_installing_or_repairing_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let skill = home.join(".agents/skills/octoloop");
+    let entry = skill.join("SKILL.md");
+    let check = || {
+        let out = olp(home, home, &["doctor", "--json"], &[]);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "shared-skill")
+            .map(|item| item["status"].as_str().unwrap().to_owned())
+    };
+    assert_eq!(check(), None);
+    assert!(!skill.exists());
+    let install = || olp(home, home, &["skill", "install", "--agents"], &[]);
+    assert!(install().status.success());
+    assert_eq!(check().as_deref(), Some("ok"));
+    let original = std::fs::read_to_string(&entry).unwrap();
+    let stale = format!("{original}\nold entry\n");
+    std::fs::write(&entry, &stale).unwrap();
+    assert_eq!(check().as_deref(), Some("warn"));
+    assert_eq!(std::fs::read_to_string(&entry).unwrap(), stale);
+    assert!(install().status.success());
+    assert_eq!(std::fs::read_to_string(&entry).unwrap(), original);
+    let doc = std::fs::read_dir(skill.join("references"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("docs/OLP_GOVERNANCE.md");
+    std::fs::write(&doc, "damaged").unwrap();
+    assert_eq!(check().as_deref(), Some("fail"));
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), "damaged");
+    assert!(!home.join("bundle").exists());
+}
+
+#[test]
+fn shared_skill_refuses_foreign_or_redirected_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let skill = home.join(".agents/skills/octoloop");
+    let entry = skill.join("SKILL.md");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(&entry, "custom").unwrap();
+    let install = || olp(home, home, &["skill", "install", "--agents"], &[]);
+    assert_eq!(install().status.code(), Some(3));
+    assert_eq!(std::fs::read_to_string(&entry).unwrap(), "custom");
+    assert!(!skill.join("references").exists());
+    let other = home.join("other");
+    std::fs::rename(&skill, &other).unwrap();
+    std::os::unix::fs::symlink(&other, &skill).unwrap();
+    assert!(!install().status.success());
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1);
+    assert!(skill.is_symlink());
+    assert!(!home.join("bundle").exists());
+    assert!(!home.join(".octos").exists());
+}
+
+#[test]
+fn skill_help_print_and_conflicting_agents_options_do_not_unpack() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    for args in [
+        &["skill", "install", "--help"][..],
+        &["skill", "install", "--print"],
+        &["skill", "install", "--agents", "--to", "SKILL.md"],
+        &["skill", "install", "--to", "--agents"],
+        &["skill", "install", "--agents", "--force"],
+        &["skill", "install", "--home-only", "--agents"],
+        &["skill", "install", "--agents", "--print"],
+    ] {
+        let out = olp(home, home, args, &[]);
+        let code = if args.contains(&"--agents") { 2 } else { 0 };
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        if args.contains(&"--help") {
+            assert!(stdout(&out).contains("--agents"));
+        }
+        assert_eq!(std::fs::read_dir(home).unwrap().count(), 0, "{args:?}");
+    }
 }
 
 #[test]

@@ -251,9 +251,8 @@ scripts/olp-summary.py --board <板> --repo <hub 仓库> --name <项目名> --js
 **顺序有讲究**:单元连 hub 的每条信道都靠 hub 上的一行 `authorized_keys`,心跳
 还要求单元已登记。所以生成密钥之后先做 hub 一侧(B),再回单元继续(C)。
 
-下面的 `scripts/…` 指 octoscode 仓库里的脚本。单元的项目目录里没有 `scripts/`,
-在那里执行时写全路径,第 4 步之后可以写成
-`"$(cat ~/.octos/outer/octoscode-home)/scripts/…"`。
+独立版使用 `octoloop` 二进制。下文仍有历史脚本示例，执行前用
+`octoloop commands --json` 和相应子命令的 `--help` 核对当前用法。
 
 ### 前提
 
@@ -310,10 +309,10 @@ scripts/olp-summary.py --board <板> --repo <hub 仓库> --name <项目名> --js
 
 ### C. 回到单元上
 
-4. 记下 octoscode 仓库的位置,内环靠它找到脚本:
+4. 在需要 Codex 和 agy 共享规程的单元上安装入口。
 
    ```bash
-   scripts/olp-install-skill.sh --home-only
+   octoloop skill install --agents
    ```
 5. 取得项目并接上 hub 的本地仓库(`docs/OLP_LOCAL_GIT.md`)。项目从哪里克隆
    都可以(GitHub,或直接从 hub 的本地仓库);要紧的是有一个名为 `hub` 的
@@ -326,7 +325,7 @@ scripts/olp-summary.py --board <板> --repo <hub 仓库> --name <项目名> --js
    生成一块本地黑板,下一步的镜像会替换它:
 
    ```bash
-   bash "$(cat ~/.octos/outer/octoscode-home)/scripts/olp-init.sh"
+   octoloop init .
    ```
 7. 写单元配置,并同步一次镜像,确认写板信道通了(`docs/OLP_REMOTE_BOARD.md`):
 

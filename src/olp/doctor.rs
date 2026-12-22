@@ -731,6 +731,52 @@ fn check_heartbeats(report: &mut Report) {
     }
 }
 
+/// Compare with this binary's embedded skill. Do not unpack or follow an
+/// arbitrary reference path from an installed Markdown file.
+fn check_shared_skill(report: &mut Report) {
+    let base = home();
+    let dir = base.join(super::init::SHARED_SKILL);
+    if !base.is_absolute() || (!dir.exists() && !dir.is_symlink()) {
+        return;
+    }
+    let entry = dir.join("SKILL.md");
+    let refs = dir.join("references");
+    let place = entry.to_string_lossy();
+    let tag = crate::cmd::olp::bundle_tag();
+    let (status, detail, fix) = if dir
+        .ancestors()
+        .take_while(|p| *p != base)
+        .any(Path::is_symlink)
+        || entry.is_symlink()
+        || refs.is_symlink()
+    {
+        ("warn", "请核对共享入口的目录或文件链接".to_string(), None)
+    } else if !entry.is_file()
+        || !std::fs::read_to_string(&entry).is_ok_and(|card| card == super::init::agents_card(&tag))
+    {
+        (
+            "warn",
+            "共享入口与本机 octoloop 不一致".to_string(),
+            Some("核对入口来源后运行 octoloop skill install --agents".to_string()),
+        )
+    } else if let Err(e) = crate::cmd::olp::verify_bundle(&refs.join(&tag)) {
+        (
+            "fail",
+            e.to_string(),
+            Some(format!(
+                "核对并移走损坏的 references/{tag} 后运行 octoloop skill install --agents"
+            )),
+        )
+    } else {
+        (
+            "ok",
+            format!("Codex 和 agy 共享入口及规程 {tag} 与本机 octoloop 一致"),
+            None,
+        )
+    };
+    report.add("shared-skill", &place, status, &detail, fix);
+}
+
 /// Inspect only the known, locally installed entry points. Never run a
 /// user-provided shell script or recursively scan arbitrary project files.
 fn check_installed_entries(report: &mut Report) {
@@ -853,6 +899,7 @@ pub fn run(argv: &[String]) -> i32 {
     }
     check_keepalive(&mut report);
     check_octoscode_home(&mut report);
+    check_shared_skill(&mut report);
     check_installed_entries(&mut report);
     check_heartbeats(&mut report);
     check_running_versions(&mut report);
