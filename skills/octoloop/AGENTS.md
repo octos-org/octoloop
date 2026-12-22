@@ -9,15 +9,12 @@ OctoLoop = OLP(Outer-Loop Protocol,协议名,当前 olp/v3)之上的产品化封
 用户装这一个 skill 即可上手双环全能力。四个模式,先选身份再动手;权威规程
 在仓库文档,**先读再动**,不要凭记忆操作。
 
-**本文件对任何 agent 通用**(Claude Code、Codex、octos 内环等):它是纯
-Markdown,没有哪个 agent 专有的指令。Claude Code 经
-`.claude/skills/octoloop/SKILL.md` 这张薄卡加载它;其他 agent 直接读本
-文件,或用 `octoloop skill install` 装一张指向它的薄卡。
-
-**路径解析** 规程和 `docs/` 随二进制分发。依次从 `OCTOSCODE_HOME`、
-`~/.octos/outer/octoscode-home` 中的路径、当前仓库根目录查找 `skills/octoloop/AGENTS.md`。
-若都找不到，运行 `octoloop skill install --home-only` 更新记录。项目的 `.octos/`、
-`knowledge/` 和命令参数里的工作目录都相对当前项目解析。
+**入口与文档位置**　Codex 和 agy 用 `octoloop skill install --agents` 安装或更新共享入口。
+从该入口进入时，以 `SKILL.md` 链接的 `references/<版本>/` 为规程根目录。
+直接阅读本文件时，规程根目录是包含 `skills/octoloop/AGENTS.md` 的目录。
+文档路径均相对规程根目录。项目的 `.octos/`、`knowledge/` 和命令参数里的工作目录仍属于当前项目。
+兼容入口的定位规则见 `docs/OLP_CLI.md` §5。旧文档中的脚本示例请用独立版
+`octoloop commands --json` 和相应子命令的 `--help` 核对。
 
 ## 文档地图(遇到什么事,读哪一份)
 
@@ -27,10 +24,13 @@ Markdown,没有哪个 agent 专有的指令。Claude Code 经
 | 要做的事 | 读 | 主要命令 |
 |---|---|---|
 | 用统一入口跑任何 OctoLoop 工具(不用找 `scripts/`) | `docs/OLP_CLI.md` | `octoloop <组> <动作>`,如 `octoloop dispatch`、`octoloop remote mirror` |
+| 核对派单、返工轮次与签批 | `docs/OLP_GOVERNANCE.md` | `octoloop remote inbox`、`octoloop approval` |
+| 检查任务依赖、验收证据与待人工核对项 | `docs/OLP_SCHEDULING.md` | `octoloop task status` |
+| 续接已登记的会话或核对 Rex 恢复条件 | `docs/OLP_SESSION.md` | `octoloop resume <UUID> --check --json` |
 | 单机第一次上手、装依赖、冒烟 | `docs/OLP_QUICKSTART.md`(英文 `docs/OLP_QUICKSTART.en.md`) | `octoloop init` |
 | 单机当外环:派单、观测、复验、代推 | `docs/OLP_OUTER_BOOT.md`,纪律与定式见 `docs/OUTER_LOOP_PROTOCOL.md` | `octoloop duty`、`octoloop board watch`、`octoloop board append` |
 | 在单元上组织实现与对抗复验 | 本文件 unit 模式;协议附录 C | `herdr agent start`、`octoloop repo push` |
-| 把一台机器接成 hub 或单元(多机部署) | `docs/OLP_CLUSTER.md` §7 上线清单,规则见协议附录 C | `octoloop unit`、`octoloop skill install --home-only` |
+| 把一台机器接成 hub 或单元(多机部署) | `docs/OLP_CLUSTER.md` §7 上线清单,规则见协议附录 C | `octoloop unit`、`octoloop skill install --agents` |
 | 集群当大外环:从全景台目标规划、派卡(指定实现方与复验方)、汇总进展 | 本文件 outer 模式"集群里的大外环";`docs/OLP_CLUSTER.md` §4b | `octoloop dispatch --impl --review`、`octoloop summary` |
 | hub 上给单元派卡、看单元健康与占用 | `docs/OLP_CLUSTER.md` §4、§4b | `octoloop dispatch`、`octoloop unit status`、`octoloop inbox --units` |
 | 单元上写板、同步镜像、断网排队;回答单元的提问 | `docs/OLP_REMOTE_BOARD.md` | `octoloop remote`、`octoloop ask` |
@@ -140,7 +140,7 @@ macOS 与 Linux 各自的前提也在那里。步骤在单元和 hub 之间来�
    写)。不知道就问用户,不要自己发明一个。从全景台读项目目标与当前进展。
 2. **规划成卡**:把目标拆成单元能独立完成的卡,每张卡写清背景、精确文件、验收
    标准,并**指定单元里的分工**:实现方一个、复验方至少一个且与实现方不同,
-   按任务挑 agent(例如 `--impl octoscode --review codex,claude`)。复验方只在
+   按任务挑 agent（例如 `--impl codex --review agy`）。复验方只在
    operator 给的范围内挑(哪台单元上有哪些可用的 agent、什么样的卡用几个);
    operator 直接点名时照写;没给范围就先问,不自己猜。卡是单元拿到的全部信息:
    它不许碰的东西(别的卡在改的文件、公开接口)用 `--avoid` 逐条写上(事件日志上的派卡)。
@@ -218,7 +218,7 @@ R2 诚实验证声明(verified/partially/unverified)。
 
 ## 模式 unit — 单元主持(组织实现与对抗复验)
 
-使用 Antigravity 时只向本人授权的官方客户端派完整任务，凭据留在客户端。遵守项目的
+使用 Antigravity（`agy`）时只向本人授权的官方客户端派完整任务，凭据留在客户端。遵守项目的
 `OLP_DENY_AGENTS` 设置、审批和权限检查。收到账号受限通知后停止派给该执行器，保留任务进度并交给操作者核查。
 
 

@@ -66,25 +66,22 @@ octoscode --stdio-command 'octos serve --stdio --solo'
 ## 3. 三模式上手
 
 OctoLoop 的一键入口是 `skills/octoloop/AGENTS.md`:一份纯 Markdown 的规程,
-对任何 agent 通用。三个模式,**先选身份再动手**;权威规程在仓库文档,先读
+对任何 agent 通用。四个模式,**先选身份再动手**;权威规程在仓库文档,先读
 再动,不要凭记忆操作。
 
 怎么用上它:
 
 | 场景 | 做法 |
 |---|---|
-| 在 octoscode 仓库里用 Claude Code | 不用装,`/octoloop` 直接可用(`.claude/skills/octoloop/SKILL.md` 是指向正文的薄卡) |
-| 在别的项目里用 Claude Code | 在 octoscode 仓库里执行一次 `scripts/olp-install-skill.sh`,之后任何项目都有 `/octoloop` |
-| 其他 agent(Codex、octos 内环等) | 让它读 `skills/octoloop/AGENTS.md`;或用 `scripts/olp-install-skill.sh --to <该 agent 读取指令的文件>` 装一张薄卡 |
+| Codex 和 agy | `octoloop skill install --agents` 共享一个入口和一套规程 |
+| Claude Code | 仓库内可直接用 `/octoloop`，跨项目用 `octoloop skill install` |
+| 其他 agent | 直接读取 `skills/octoloop/AGENTS.md`，或用 `octoloop skill install --to <目标文件>` |
 
-装出来的薄卡**不含固定路径**:它按"环境变量 `OCTOSCODE_HOME` → 文件
-`~/.octos/outer/octoscode-home` → 当前项目"的顺序找到 octoscode 仓库,再去读
-正文。正文随 `git pull` 更新,薄卡不用重装;仓库搬家后在新位置重跑一次安装
-脚本即可。
+更新二进制后重新运行对应的安装命令。入口与规程定位见[命令指南](OLP_CLI.md#5-规程分发)。
 
 ### 3.1 模式 init — 铺脚手架(首次/新机器)
 
-引导运行 `bash scripts/olp-init.sh`,完成后逐项核对 `docs/OLP_QUICKSTART.md`
+引导运行 `octoloop init .`,完成后逐项核对 `docs/OLP_QUICKSTART.md`
 §1 依赖清单;缺口按 §6 故障速查处理,再跑 QUICKSTART §5 冒烟验证(两分钟:
 发个 hello、黑板首条 ACK 掉、`herdr agent list` 显示 octoscode 窗格)。
 

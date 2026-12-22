@@ -223,7 +223,8 @@ Markdown 只归档已结案的卡，并保留最近 `--keep` 张。给出 `--kee
 | 新命令 | 现在的入口 | 在哪运行 |
 |---|---|---|
 | `olp init [目录]` | Rust(`src/olp/init.rs`),原 `scripts/olp-init.sh` | 任意 |
-| `olp skill install [--to F \| --print \| --home-only] [--force]` | Rust(`src/olp/init.rs`),原 `scripts/olp-install-skill.sh` | 任意 |
+| `octoloop skill install --agents` | Codex 与 agy 共享的入口和规程 | 任意 |
+| `octoloop skill install [--to F \| --print \| --home-only] [--force]` | 兼容入口 | 任意 |
 | `olp doctor [--repo R]… [--work W]… [--remote hub] [--json]` | Rust(`src/olp/doctor.rs`),原 `scripts/olp-doctor.py` | 任意 |
 
 ### 2.2 黑板(board)——一块黑板文件上的操作
@@ -516,6 +517,26 @@ MCP 原生写入 `OUTER_LOOP_MCP.md`。若仍有旧的 `board_append.sh`，传�
 
 ## 5. 规程分发
 
-`octoloop skill install` 安装规程入口，`--home-only` 只记录规程位置。
-二进制自带规程正文和上岗卡，按内容摘要解包到 `~/.octos/outer/olp-bundle/`，
-可由 `OCTOSCODE_OLP_BUNDLE` 指定目录。`current` 指向最近使用的版本。
+### Codex 和 agy 共享入口
+
+安装或升级独立二进制后运行一次 `octoloop skill install --agents`。
+它把 `SKILL.md` 放入 `~/.agents/skills/octoloop/`，先核对同目录下
+`references/<内容摘要>/` 中的规程和文档，再原子替换入口。
+共享模式独立使用，不写 `~/.claude/`、`octoscode-home` 或旧版 `current` 链接。
+它会拒绝覆盖其他来源的入口和重定向安装目录的符号链接。
+
+`octoloop doctor --json` 的 `shared-skill` 项会对照当前二进制逐一检查入口和文档。
+`ok` 表示本机内容一致，`warn` 提示入口版本或路径需要核对，`fail` 表示引用的规程包不完整或内容异常。
+该检查离线运行，不查询远端版本，也不会改写安装目录。
+
+升级时检查各客户端原有的同名入口，避免旧入口优先加载。新会话里可用
+Codex 的 `$octoloop` 或 agy 的 `/octoloop`。安装 Skill 不会启动客户端、授予权限或登记会话。
+会话恢复范围见[会话接续](OLP_SESSION.md)。
+
+### 兼容入口
+
+不带选项的 `octoloop skill install` 仍安装到 `~/.claude/skills/octoloop/SKILL.md`。
+`--to <文件>` 可指定目标，`--home-only` 只记录规程位置，`--print` 只打印入口。
+兼容安装解包到 `~/.octos/outer/olp-bundle/`，可由 `OCTOSCODE_OLP_BUNDLE` 指定目录。
+`current` 指向最近安装的版本。兼容入口按顺序查找 `OCTOSCODE_HOME`、
+`~/.octos/outer/octoscode-home` 中的路径和当前仓库根目录。

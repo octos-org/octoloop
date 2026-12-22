@@ -244,7 +244,13 @@ fn olp_bundle_matches_the_repository_and_is_reused() {
     let out = sb.olp(&["skill", "install", "--to", to], "");
     assert!(out.status.success(), "{}", stderr(&out));
     let bundle = sb.bundle();
-    for rel in ["docs/OCTOLOOP_AGENTS.zh-CN.md", "skills/octoloop/AGENTS.md"] {
+    for rel in [
+        "docs/OCTOLOOP_AGENTS.zh-CN.md",
+        "docs/OLP_GOVERNANCE.md",
+        "docs/OLP_SCHEDULING.md",
+        "docs/OLP_SESSION.md",
+        "skills/octoloop/AGENTS.md",
+    ] {
         assert_eq!(
             std::fs::read(bundle.join(rel)).unwrap(),
             std::fs::read(repo_root().join(rel)).unwrap(),

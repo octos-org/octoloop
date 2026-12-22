@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// Everything the scripts read, at the path they read it from.
+/// Agent instructions and their reference documents, with repository-relative paths.
 const BUNDLE: &[(&str, &[u8])] = &[
     (
         "docs/OCTOLOOP_AGENTS.md",
@@ -25,6 +25,18 @@ const BUNDLE: &[(&str, &[u8])] = &[
         include_bytes!("../../docs/OCTOLOOP_GUIDE.md"),
     ),
     ("docs/OLP_CLI.md", include_bytes!("../../docs/OLP_CLI.md")),
+    (
+        "docs/OLP_GOVERNANCE.md",
+        include_bytes!("../../docs/OLP_GOVERNANCE.md"),
+    ),
+    (
+        "docs/OLP_SCHEDULING.md",
+        include_bytes!("../../docs/OLP_SCHEDULING.md"),
+    ),
+    (
+        "docs/OLP_SESSION.md",
+        include_bytes!("../../docs/OLP_SESSION.md"),
+    ),
     (
         "docs/OLP_RELIABILITY.md",
         include_bytes!("../../docs/OLP_RELIABILITY.md"),
@@ -114,17 +126,8 @@ const COMMANDS: &[Entry] = &[
     Entry {
         group: "skill",
         action: Some("install"),
-        target: Target::Rust(|argv| {
-            // The protocol text lives in this binary's tool directory.
-            match bundle_dir() {
-                Ok(dir) => crate::olp::init::skill_install(argv, &dir),
-                Err(e) => {
-                    eprintln!("octoscode olp skill install: 无法准备工具目录: {e}");
-                    1
-                }
-            }
-        }),
-        help: "安装 /octoloop 全局入口",
+        target: Target::Rust(|argv| crate::olp::init::skill_install_with(argv, bundle_dir)),
+        help: "安装 OctoLoop 全局入口，--agents 供 Codex 和 agy 共享",
     },
     Entry {
         group: "doctor",
@@ -838,6 +841,12 @@ fn bundle_dir() -> std::io::Result<PathBuf> {
                 .join("olp-bundle")
         }
     };
+    let tag = unpack_bundle(&root)?;
+    point_current(&root, &tag);
+    Ok(root.join(tag))
+}
+
+pub(crate) fn bundle_tag() -> String {
     let mut hasher = Sha256::new();
     for (name, bytes) in BUNDLE {
         hasher.update(name.as_bytes());
@@ -845,37 +854,69 @@ fn bundle_dir() -> std::io::Result<PathBuf> {
         hasher.update(bytes);
     }
     let digest = hasher.finalize();
-    let tag: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The shared skill pins the returned directory name in its card. Only the
+/// compatibility installer above updates the user's `current` symlink.
+pub(crate) fn unpack_bundle(root: &Path) -> std::io::Result<String> {
+    let tag = bundle_tag();
     let dir = root.join(&tag);
-    if dir.join(".complete").is_file() {
-        point_current(&root, &tag);
-        return Ok(dir);
-    }
-    // Write to a private directory, then rename into place: two first runs
-    // at the same time never see a half-written bundle.
-    std::fs::create_dir_all(&root)?;
-    let staging = tempfile::Builder::new()
-        .prefix(&format!(".{tag}-"))
-        .tempdir_in(&root)?;
-    for (name, bytes) in BUNDLE {
-        let path = staging.path().join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+    if !dir.try_exists()? {
+        std::fs::create_dir_all(root)?;
+        let staging = tempfile::Builder::new()
+            .prefix(&format!(".{tag}-"))
+            .tempdir_in(root)?;
+        for (name, bytes) in BUNDLE {
+            let path = staging.path().join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, bytes)?;
         }
-        std::fs::write(&path, bytes)?;
+        std::fs::write(staging.path().join(".complete"), b"")?;
+        // Another installer can win the rename. Verify the winner below.
+        if let Err(e) = std::fs::rename(staging.path(), &dir) {
+            if !dir.try_exists()? {
+                return Err(e);
+            }
+        } else {
+            let _ = staging.keep();
+        }
     }
-    std::fs::write(staging.path().join(".complete"), b"")?;
-    let staged = staging.keep();
-    if std::fs::rename(&staged, &dir).is_err() {
-        // Another process got there first; its copy is identical.
-        let _ = std::fs::remove_dir_all(&staged);
+    verify_bundle(&dir)?;
+    Ok(tag)
+}
+
+/// A completion marker alone cannot prove a cached install is intact.
+pub(crate) fn verify_bundle(dir: &Path) -> std::io::Result<()> {
+    if dir.is_symlink()
+        || !dir
+            .join(".complete")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    {
+        return Err(std::io::Error::other(format!(
+            "规程包不完整 {}",
+            dir.display()
+        )));
     }
-    if dir.join(".complete").is_file() {
-        point_current(&root, &tag);
-        Ok(dir)
-    } else {
-        Err(std::io::Error::other(format!("无法写入 {}", dir.display())))
+    for (name, bytes) in BUNDLE {
+        let path = dir.join(name);
+        if path
+            .ancestors()
+            .take_while(|p| *p != dir)
+            .any(Path::is_symlink)
+            || !path.is_file()
+            || std::fs::read(&path)? != *bytes
+        {
+            return Err(std::io::Error::other(format!(
+                "规程内容不符 {}",
+                path.display()
+            )));
+        }
     }
+    Ok(())
 }
 
 /// Keep `<root>/current` pointing at this binary's directory: a path that
@@ -1029,7 +1070,7 @@ mod tests {
 
     /// Retrospective #05: the skill read from the bundle (`olp skill install`
     /// records `olp-bundle/current`) pointed at docs that were not there.
-    /// Every `docs/*.md` a bundled text names must be bundled too.
+    /// Check literal docs/*.md paths and relative Markdown links with anchors.
     #[test]
     fn every_doc_a_bundled_text_names_is_bundled() {
         let bundled: Vec<&str> = BUNDLE.iter().map(|(path, _)| *path).collect();
@@ -1039,6 +1080,21 @@ mod tests {
                 continue;
             }
             let text = String::from_utf8_lossy(bytes);
+            if path.starts_with("docs/") {
+                for link in text.split("](").skip(1) {
+                    let name = link.split([')', '#', '?']).next().unwrap_or_default();
+                    let name = name.strip_prefix("./").unwrap_or(name);
+                    if name.ends_with(".md") && !name.contains(':') {
+                        let doc = match name.strip_prefix("../") {
+                            Some(root_path) => root_path.to_string(),
+                            None => format!("docs/{name}"),
+                        };
+                        if !bundled.contains(&doc.as_str()) {
+                            missing.push((doc, *path));
+                        }
+                    }
+                }
+            }
             let mut rest = text.as_ref();
             while let Some(at) = rest.find("docs/") {
                 let tail = &rest[at..];
