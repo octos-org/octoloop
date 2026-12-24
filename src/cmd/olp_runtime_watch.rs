@@ -325,7 +325,18 @@ fn parse_ps_listing(line: &str, want: u32) -> Option<ProbeState> {
     if !matches!(first, 'R' | 'S' | 'U' | 'I' | 'Z' | 'T' | 'W' | 'X') {
         return None;
     }
-    if !stat_chars.all(|c| matches!(c, '+' | 's' | 'l' | 'N' | 'L' | 'J')) {
+    // Darwin ps prints '<' directly after the state for a negative nice
+    // value (e.g. S< on hosted runners). It is mutually exclusive with N.
+    let modifiers = stat_chars.as_str();
+    let modifiers = match modifiers.strip_prefix('<') {
+        Some(rest) if rest.contains('N') => return None,
+        Some(rest) => rest,
+        None => modifiers,
+    };
+    if !modifiers
+        .chars()
+        .all(|c| matches!(c, '+' | 's' | 'l' | 'N' | 'L' | 'J'))
+    {
         return None;
     }
     // lstart is five fixed-width C-locale fields; validate the shape of the
@@ -1011,6 +1022,24 @@ mod tests {
         let err = br#"{"error":{"code":"agent_not_found"},"id":"cli:agent:get"}"#;
         let v3: serde_json::Value = serde_json::from_slice(err).unwrap();
         assert!(v3.get("result").and_then(|r| r.get("agent")).is_none());
+    }
+
+    #[test]
+    fn high_priority_ps_state_preserves_process_identity() {
+        let row = |state| {
+            parse_ps_listing(
+                &format!("1255 Thu Dec 24 05:30:28 2026     {state}  "),
+                1255,
+            )
+        };
+        let alive = row("S");
+        assert!(matches!(alive, Some(ProbeState::Alive(_))));
+        assert_eq!(row("S<"), alive);
+        assert_eq!(row("R<s+"), alive);
+        assert_eq!(row("Z<"), Some(ProbeState::Zombie));
+        for invalid in ["<", "S<?", "S<<", "S<N", "SN<"] {
+            assert_eq!(row(invalid), None, "{invalid}");
+        }
     }
 
     #[test]
