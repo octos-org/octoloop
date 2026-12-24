@@ -881,3 +881,22 @@ fn receive_hook_rejects_duplicate_local_board_bindings() {
         update("--replace-all", &c.board());
     }
 }
+
+#[test]
+fn markdown_freeze_respects_card_boundaries_and_ignores_fenced_examples() {
+    let c = Cluster::new();
+    let board = format!(
+        "{}\n### 10. frozen path\nunit: m07\navoid: task10.txt\n\n### 11. other\nunit: m07\n\n```text\navoid: task11.txt\n```\n",
+        c.board_text()
+    );
+    std::fs::write(c.board(), board).unwrap();
+    c.task_branch(10);
+    let bad = c.task_push("10", &["--verified-by", "m07-octos-kimi"], Some("m07"));
+    assert!(!bad.status.success());
+    assert!(stderr(&bad).contains("冻结路径"), "{}", stderr(&bad));
+    assert_eq!(c.hub_ref("refs/heads/task/10"), None);
+    let sha = c.task_branch(11);
+    let ok = c.task_push("11", &["--verified-by", "m07-octos-kimi"], Some("m07"));
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    assert_eq!(c.hub_ref("refs/heads/task/11"), Some(sha));
+}

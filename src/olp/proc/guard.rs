@@ -78,6 +78,21 @@ impl Group {
         if !self.alive() {
             return Err(io::Error::other("执行守护进程已退出"));
         }
+        #[cfg(target_os = "linux")]
+        {
+            // A failed exec via posix_spawn can be indistinguishable from
+            // a program that actually ran and exited 127. Join the guard
+            // from the fork child so Rust reports exec errors to the parent.
+            let group = self.id;
+            // SAFETY: capture only a copied PID. setpgid is async-signal-safe,
+            // and converting its errno to io::Error neither allocates nor locks.
+            unsafe {
+                cmd.pre_exec(move || {
+                    rustix::process::setpgid(None, Some(group)).map_err(io::Error::from)
+                });
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         cmd.process_group(self.id.as_raw_pid());
         Ok(())
     }

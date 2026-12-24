@@ -1005,6 +1005,44 @@ fn olp_doctor_flags_old_format_heartbeats() {
     assert_eq!(of("m08")["status"], "ok", "{report}");
 }
 
+#[test]
+fn doctor_recognizes_cluster_and_serve_heartbeats_without_confusing_health_with_schema() {
+    let sb = Sb::new();
+    let dir = sb.p("units/heartbeat");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, data) in [
+        (
+            "edge",
+            r#"{"agents":[],"cluster":{"units":1,"dispatchable":0},"checks":[{"name":"disk","ok":true}]}"#,
+        ),
+        (
+            "w01",
+            r#"{"agents":[],"checks":[{"name":"serve","ok":false},{"name":"full","ok":false},{"name":"disk","ok":true}]}"#,
+        ),
+        (
+            "bad",
+            r#"{"agents":[],"cluster":{"units":1},"checks":[{"name":"disk","ok":true}]}"#,
+        ),
+        (
+            "bad2",
+            r#"{"agents":[],"checks":[{"name":"serve","ok":true}]}"#,
+        ),
+    ] {
+        std::fs::write(dir.join(format!("{name}.json")), data).unwrap();
+    }
+    let report = doctor_json(&sb, &[]);
+    let beats = items_of(&report, "单元心跳");
+    for (name, expected) in [
+        ("edge", "ok"),
+        ("w01", "ok"),
+        ("bad", "warn"),
+        ("bad2", "warn"),
+    ] {
+        let row = beats.iter().find(|c| c["where"] == name).unwrap();
+        assert_eq!(row["status"], expected, "{report}");
+    }
+}
+
 /// Scenario: 输出被读的一方提前关掉时安静结束,不报 panic
 #[test]
 fn a_reader_that_stops_early_does_not_make_a_command_panic() {

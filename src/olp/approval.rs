@@ -3,6 +3,7 @@
 //! Never offer signing or an approval mutation on the remote unit protocol.
 
 pub(super) mod evidence;
+pub(super) mod paired;
 use super::log::{Draft, Event, Floor, Log};
 use super::ops::{self, Fault, Result, fail};
 use super::task::{Task, graph::Graph};
@@ -31,6 +32,8 @@ struct Policy {
     allowed_signers: PathBuf,
     signers_sha256: String,
     require: Require,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scorer: Option<String>,
 }
 
 #[derive(Parser)]
@@ -55,6 +58,9 @@ enum Action {
         allowed_signers: PathBuf,
         #[arg(long, value_enum, default_value = "marked")]
         require: Require,
+        /// 独立评测签署人，只能签署计划声明的配对评测报告
+        #[arg(long)]
+        scorer: Option<String>,
     },
     /// 生成要签名的规范 JSON，保留末尾换行
     Challenge {
@@ -101,6 +107,8 @@ enum Purpose {
         environment: String,
         artifact_sha256: String,
         delivery: evidence::Delivery,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired: Option<paired::Score>,
     },
     Promote {
         card: u64,
@@ -165,6 +173,19 @@ impl Request {
         {
             return fail(5, "审批与项目、计划、签署人或撤销代次不符，或已过期");
         }
+        let scored = matches!(
+            &self.operation,
+            Purpose::Evidence {
+                paired: Some(_),
+                ..
+            }
+        );
+        if (policy.scorer.as_deref() == Some(&self.principal)) != scored {
+            return fail(
+                5,
+                "配对评测仅允许本站独立判分人签署，判分人不能签发其他批准",
+            );
+        }
         evidence::validate(events, task, &self.operation)?;
         if let Purpose::Promote {
             card,
@@ -204,6 +225,13 @@ impl Require {
             }
     }
 }
+pub(super) fn require_scorer(events: &[Event]) -> Result<()> {
+    if policy(events)?.scorer.is_none() {
+        return fail(5, "配对评测需要先在可信 Hub 固定独立判分人");
+    }
+    Ok(())
+}
+
 pub(super) fn requirement(events: &[Event]) -> Result<Require> {
     Ok(pinned(events)?.map_or(Require::Marked, |p| p.require))
 }
@@ -225,6 +253,53 @@ fn signers(policy: &Policy) -> Result<Vec<u8>> {
         return fail(5, "Hub 受信签署人文件已变动，拒绝审批");
     }
     Ok(bytes)
+}
+
+/// Opting into paired decisions narrows the allowed_signers syntax. A
+/// wildcard identity or reused key would defeat separation of duties.
+fn distinct_scorer(bytes: &[u8], scorer: &str) -> Result<()> {
+    let invalid = || {
+        Fault(
+            2,
+            "独立判分要求每行一个具名身份、一个独立公钥，且同时列出判分人和审批人".into(),
+        )
+    };
+    let mut keys = std::collections::BTreeSet::new();
+    let mut names = std::collections::BTreeSet::new();
+    for line in std::str::from_utf8(bytes)
+        .map_err(|_| invalid())?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
+        let mut fields = line.split_ascii_whitespace();
+        let id = fields.next().ok_or_else(invalid)?;
+        let mut kind = fields.next().ok_or_else(invalid)?;
+        if kind == r#"namespaces="octoloop-v1""# {
+            kind = fields.next().ok_or_else(invalid)?;
+        }
+        let data = fields.next().ok_or_else(invalid)?;
+        if !ops::valid_name(id)
+            || !matches!(
+                kind,
+                "ssh-ed25519"
+                    | "ecdsa-sha2-nistp256"
+                    | "ecdsa-sha2-nistp384"
+                    | "ecdsa-sha2-nistp521"
+                    | "ssh-rsa"
+                    | "sk-ssh-ed25519@openssh.com"
+                    | "sk-ecdsa-sha2-nistp256@openssh.com"
+            )
+            || !keys.insert(data.trim_end_matches('='))
+            || !names.insert(id)
+        {
+            return Err(invalid());
+        }
+    }
+    if names.len() < 2 || !names.contains(scorer) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 /// Use the OS verifier with a clean environment, exact bytes and a bounded
@@ -270,6 +345,9 @@ fn candidate<'a>(events: &'a [Event], task: &Task) -> Result<(u64, u64, &'a str,
         .next()
         .filter(|e| e.kind == "accepted")
         .ok_or_else(no)?;
+    if !evidence::eligible_for_promotion(events, task, accepted)? {
+        return fail(5, "配对实验未达标，不得作为候选发布");
+    }
     let push = verdicts
         .find(|e| e.kind != "accepted")
         .filter(|e| e.kind == "pushed" && e.data["attempt_seq"] == seq)
@@ -441,6 +519,8 @@ pub(super) fn promote(
     remote: &str,
 ) -> Result<Option<super::system::Readback>> {
     if !log.is_dir() {
+        let paths = super::repo::markdown_avoid(log, n).map_err(|s| Fault(5, s))?;
+        super::frozen::check(Some(repo), head, &paths).map_err(|s| Fault(5, s))?;
         return Ok(None);
     }
     let events = history(&Log::at(log))?;
@@ -450,6 +530,8 @@ pub(super) fn promote(
     else {
         return fail(5, "无法核对派单的审批范围，拒绝发布");
     };
+    let paths = super::repo::frozen_paths(sent).map_err(|s| Fault(5, s))?;
+    super::frozen::check(Some(repo), head, &paths).map_err(|s| Fault(5, s))?;
     let task = sent.data["task"]["id"]
         .as_str()
         .map(|id| Task::get(&events, id))
@@ -481,11 +563,18 @@ pub(crate) fn run(argv: &[String]) -> i32 {
             Action::Init {
                 allowed_signers,
                 require,
+                scorer,
             } => {
                 ops::gate()?;
+                if scorer.as_deref().is_some_and(|name| !ops::valid_name(name)) {
+                    return fail(2, "无效的独立判分人");
+                }
                 let bytes = ops::limited(&allowed_signers, 1024 * 1024)?;
                 if bytes.is_empty() {
                     return fail(2, "签署人列表为空");
+                }
+                if let Some(name) = &scorer {
+                    distinct_scorer(&bytes, name)?;
                 }
                 let project = ops::uuid()?;
                 let signers_sha256 = ops::digest(&bytes);
@@ -499,6 +588,7 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                         allowed_signers: allowed_signers.canonicalize()?,
                         signers_sha256: signers_sha256.clone(),
                         require,
+                        scorer: scorer.clone(),
                     };
                     signers(&policy)?;
                     Ok(vec![Draft {

@@ -1,0 +1,63 @@
+#!/usr/bin/python3 -I
+"""OctoLoop and Git subprocess transport. No shell, TCP, file or secret transfer."""
+
+import contextlib
+import json
+import os
+import pwd
+import socket
+import struct
+import sys
+import threading
+
+args = sys.argv[1:]
+while args[:1] == ["-o"] and len(args) > 1:
+    del args[:2]
+if args[:1] == ["--"]:
+    args.pop(0)
+if len(args) != 2 or args[0] not in ("olp-log", "olp-repo", "olp-beat"):
+    sys.exit("expected local OctoLoop log, repo or heartbeat request")
+bus = os.environ.get("EDGEPOD_CHANNEL")
+if not bus or bus == "-":
+    sys.exit(75)
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+sock.connect("\0" + bus)
+peer = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+if pwd.getpwuid(peer).pw_name != os.environ["EDGEPOD_PEER"]:
+    sys.exit(75)
+# Never pass our real file descriptors to the peer. Copy data through fresh pipes.
+pipes = [os.pipe() for _ in range(3)]
+remote = [pipes[0][0], pipes[1][1], pipes[2][1]]
+packet = json.dumps(args).encode()
+if len(packet) > 8192:
+    sys.exit(2)
+socket.send_fds(sock, [packet], remote)
+for d in remote:
+    os.close(d)
+
+
+def pump(src, dst, own):
+    try:
+        while data := os.read(src, 65536):
+            b = memoryview(data)
+            while b:
+                b = b[os.write(dst, b) :]
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(own)
+
+
+streams = [
+    (0, pipes[0][1], pipes[0][1]),
+    (pipes[1][0], 1, pipes[1][0]),
+    (pipes[2][0], 2, pipes[2][0]),
+]
+threads = [threading.Thread(target=pump, args=io, daemon=True) for io in streams]
+for thread in threads:
+    thread.start()
+code = sock.recv(16)
+for thread in threads[1:]:
+    thread.join()
+sys.exit(int(code) if code.isdigit() else 75)

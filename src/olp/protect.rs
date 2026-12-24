@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use super::ops;
 
-#[derive(Deserialize)]
+#[cfg(unix)]
+pub(crate) mod handoff;
+
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     version: u32,
@@ -45,7 +48,7 @@ enum GrantState {
     Revoked,
 }
 
-#[derive(PartialEq, Eq, Deserialize)]
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Observation {
     source: String,
@@ -56,7 +59,7 @@ struct Observation {
     evidence_sha256: String,
 }
 
-#[derive(PartialEq, Eq, Deserialize)]
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Resource {
     id: String,
@@ -75,6 +78,18 @@ struct Resource {
     grants: BTreeMap<String, GrantState>,
     #[serde(default)]
     capabilities: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed: Option<Reservation>,
+}
+
+#[derive(PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Reservation {
+    ledger: PathBuf,
+    plan_sha256: String,
+    task: String,
+    attempt_seq: u64,
+    since: DateTime<Utc>,
 }
 
 pub(super) fn valid_hash(s: &str) -> bool {
@@ -149,7 +164,24 @@ pub(super) struct Authorization {
 }
 
 impl Protection {
-    pub fn authorize(&self, request: Option<&Authorization>, grant: &str) -> Result<(), String> {
+    pub fn check_ledger(&self, request: Option<&Authorization>, ledger: &Path) -> ops::Result<()> {
+        if let Some(lock) = request
+            .and_then(|a| self.resources.get(&a.id))
+            .and_then(|r| r.managed.as_ref())
+        {
+            if ledger != lock.ledger {
+                return ops::fail(5, "托管资源的执行账本不可改绑");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn authorize(
+        &self,
+        request: Option<&Authorization>,
+        grant: &str,
+        plan_sha256: &str,
+    ) -> Result<(), String> {
         let Some(a) = request else {
             return if self.sources.is_empty() {
                 Ok(())
@@ -161,6 +193,23 @@ impl Protection {
             .resources
             .get(&a.id)
             .ok_or("保护清单中找不到授权资源")?;
+        if let Some(lock) = &r.managed {
+            let path = lock
+                .ledger
+                .parent()
+                .ok_or("托管账本路径无效")?
+                .join("manifest.json");
+            if !lock.ledger.is_absolute()
+                || lock.ledger.file_name() != Some(std::ffi::OsStr::new("ledger"))
+                || !self.sources.contains_key(&path)
+                || r.grants.len() != 1
+                || r.cards.len() != 1
+                || r.units.len() != 1
+                || lock.plan_sha256 != plan_sha256
+            {
+                return Err("托管授权与站点清单、执行计划或独占槽不符".into());
+            }
+        }
         if r.generation != a.generation
             || r.evidence_sha256 != a.evidence_sha256
             || r.mode != Mode::Write
@@ -168,8 +217,13 @@ impl Protection {
             || !r.cards.contains(&a.card)
             || !r.units.contains(&a.unit)
             || r.grants.get(grant) != Some(&GrantState::Pending)
+            || r.grants.iter().any(|(id, state)| {
+                id != grant && !matches!(state, GrantState::Revoked | GrantState::Completed)
+            })
         {
-            return Err("执行要求 HELD 写锁、相同代次、证据、卡、单元及待消费授权".into());
+            return Err(
+                "执行要求 HELD 写锁、相同代次、证据、卡、单元及唯一未结的待消费授权".into(),
+            );
         }
         let now = Utc::now();
         if r.observations.iter().any(|o| {

@@ -41,7 +41,29 @@ octoloop resume "$id" --check --json
 
 比较基准始终是登记时的提交。它无法识别两次核对之间先推进又退回到某个后代的操作，也不验证提交作者。需要固定代码版本的会话请保留默认设置。这个选项不会更新存根、改派任务、放宽签批或重放一次性授权。
 
-支持 Codex 的 `$CODEX_HOME/sessions/**/rollout-…-<UUID>.jsonl` 和 Claude 的 `$CLAUDE_CONFIG_DIR/projects/**/<UUID>.jsonl`。默认目录分别是 `~/.codex` 和 `~/.claude`。在开头 2 MiB 内核对完整元数据行中的 ID 与工作目录。程序从 PATH 的绝对目录解析，拒绝工作树内、组或其他用户可改写的 Agent 可执行文件。重新构造的参数仅有 `codex --no-daemon resume <UUID>` 或 `claude --resume <UUID>`。不会补发提示词、恢复危险参数或猜测最近的对话。未知格式、暂不支持的 Agent、已改变的授权或未保存的会话，使用 `outer resume` 和 `remote inbox` 人工交接。
+支持 Codex 的 `$CODEX_HOME/sessions/**/rollout-…-<UUID>.jsonl` 和 Claude 的 `$CLAUDE_CONFIG_DIR/projects/**/<UUID>.jsonl`。默认目录分别是 `~/.codex` 和 `~/.claude`。在开头 2 MiB 内核对完整元数据行中的 ID 与工作目录。程序从 PATH 的绝对目录解析，拒绝工作树内、组或其他用户可改写的 Agent 可执行文件。上述两类 Agent 的恢复参数分别为 `codex --no-daemon resume <UUID>` 或 `claude --resume <UUID>`。不会补发提示词、恢复危险参数或猜测最近的对话。未知格式、暂不支持的 Agent、已改变的授权或未保存的会话，使用 `outer resume` 和 `remote inbox` 人工交接。
+
+### Octos 工作树会话
+
+`octos-kimi` 和 `octos-deepseek` 走本地 Octos UI Protocol。需要 PATH 上受信的 `octoscode` 和 `octos`，兼容本地 `serve --stdio --solo`、`appui.sessions_in_cwd` 及第 2 版会话元数据。`octos chat` 没有精确线程入口，`--goals` 的目标不能替代已保存的聊天线程。不会新开空白 chat 作为恢复结果。
+
+每个提供方使用独立的 `$HOME/.octos/olp/<提供方>` 数据目录。设置前先在测试目录建立目标配置。
+
+- `client.json` 只含 `{}`。`config.json` 至少包含 `{"appui":{"sessions_in_cwd":true}}`。控制套接字路径过长时，选一个当前用户独占的短 `TMPDIR`。程序与数据目录使用绝对路径，只含英文字母、数字、斜线、点、下划线、加号或连字符。
+- `profiles/<提供方>.json` 为 Octos 导出的独立启用配置。`id` 等于提供方，`config.llm.primary.family_id` 分别为 `moonshot` 和 `deepseek`，`model_id` 须明确。关闭模型回退，使用默认数据位置，移除父配置、`profile-defaults.json` 和 `OCTOS_INSTANCE_DATA_DIR` 的影响。两类配置的模型路由与账号由站点验证。
+- 登记前已有 `<提供方>:local:<小写 UUID>` 会话，且至少一条可回放消息。只支持工作树下的独立账本。旧平铺账本和新账本并存、提供方变化、程序或配置变化时暂停。正常写入允许原子替换文件，以父目录身份、会话键和创建时间核验同一会话。
+
+```sh
+name=octos-deepseek
+file=".octos/$name/users/${name}%3Alocal%3A${thread}/sessions/default.jsonl"
+flat=".octos/$name/sessions/${name}%3Alocal%3A${thread}.jsonl"
+if [ ! -e "$file" ] && [ -f "$flat" ]; then file="$flat"; fi
+octoloop session register --role inner-agent --agent "$name" \
+  --card "$card" --attempt-seq "$attempt" --session-id "$thread" --transcript "$file"
+octoloop resume "$id" --check --json
+```
+
+`id` 是登记输出的恢复 UUID。实际启动只向本机 stdio 后端传固定的配置、提供方、会话和工作树参数。不会补发提示词。`--check` 做本地和 Hub 对账，不能确认模型 API 可达或 UI 已成功回放。首次接入在隔离项目里核对一条已有消息。若使用不兼容的 Octos 版本或储存布局，请人工接班。
 
 ## 远端单元
 

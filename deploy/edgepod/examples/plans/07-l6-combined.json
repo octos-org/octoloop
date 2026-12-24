@@ -1,0 +1,28 @@
+{
+  "id": "l6-combined",
+  "unit": "sim-bench",
+  "title": "L6 组合及冷启动回归",
+  "body": "仅限隔离演练。仅对通过的候选组合做隔离冷启、长稳与清场复验。计划含单一试验，实际使用前应列出所有正收益候选。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "resource": {
+    "id": "fixture-bench-8",
+    "generation": 5
+  },
+  "go_once": [
+    "fixture-l6-combined"
+  ],
+  "depends_on": [
+    "l6-trial",
+    "l6-summary"
+  ],
+  "required_evidence": [
+    "combined",
+    "cold",
+    "cleanup"
+  ]
+}

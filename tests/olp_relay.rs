@@ -130,6 +130,10 @@ impl Site {
     /// The unit does local card `n`: a commit on `task/<n>`, pushed to the
     /// lower hub, with a usage report and an answer.
     fn b1_does(&self, n: &str, file: &str, tokens: &str) {
+        self.b1_delivers(n, file, tokens, "b1-self");
+    }
+
+    fn b1_delivers(&self, n: &str, file: &str, tokens: &str, signer: &str) {
         let attempt = self
             .events("low-log")
             .into_iter()
@@ -165,7 +169,7 @@ impl Site {
             "push",
             n,
             "--verified-by",
-            "b1-self",
+            signer,
             "--attempt-seq",
             &attempt,
         ]));
@@ -813,4 +817,53 @@ fn relay_deliver_usage_batch_falls_back_cleanly_on_older_hub() {
         .map(|e| e["data"]["input_tokens"].as_u64().unwrap())
         .collect();
     assert_eq!(tokens, [100, 250]);
+}
+
+#[test]
+fn octos_provider_review_is_local_to_the_lower_hub_and_only_the_result_flows_up() {
+    let site = Site::new();
+    let low = site.text("low-log");
+    site.ok(site.lower(&["remote", "progress", "2", "claimed"], ""));
+    site.ok(site.lower(
+        &[
+            "relay",
+            "open",
+            "2",
+            "b1",
+            "--log",
+            &low,
+            "--title",
+            "experiment",
+            "--impl",
+            "octos-deepseek",
+            "--review",
+            "octos-kimi",
+            "--avoid",
+            "frozen/",
+            "--skip-health",
+        ],
+        "offline fixture",
+    ));
+    site.b1_delivers("1", "report.txt", "60", "b1-octos-kimi");
+    site.verdict("accept", "1", "reviewed");
+    site.ok(site.lower(&["relay", "deliver", "2", "--log", &low, "--ack"], ""));
+    let branch = site.git(&site.path("up.git"), &["ls-tree", "--name-only", "task/2"]);
+    assert!(branch.contains("report.txt"));
+    let locals = site.events("low-log");
+    let delivery = locals.iter().find(|e| e["kind"] == "dispatched").unwrap();
+    assert_eq!(delivery["data"]["impl"], "octos-deepseek");
+    assert_eq!(
+        delivery["data"]["review"],
+        serde_json::json!(["octos-kimi"])
+    );
+    let upper = site.events("up-log");
+    let parent: Vec<_> = upper.iter().filter(|e| e["card"] == 2).collect();
+    assert_eq!(parent.iter().filter(|e| e["kind"] == "ack").count(), 1);
+    assert!(!parent.iter().any(|e| e["kind"] == "evidence_attested"));
+    assert!(
+        parent
+            .iter()
+            .filter(|e| e["kind"] == "dispatched")
+            .all(|e| e["data"]["impl"].is_null())
+    );
 }

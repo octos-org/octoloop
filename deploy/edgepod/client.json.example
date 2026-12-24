@@ -1,0 +1,8 @@
+{
+  "host": "agent.example.invalid",
+  "port": 22,
+  "user": "operator",
+  "identity_file": "~/REPLACE_WITH_SSH_IDENTITY_PATH",
+  "release": "example-release",
+  "octoloop_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+}

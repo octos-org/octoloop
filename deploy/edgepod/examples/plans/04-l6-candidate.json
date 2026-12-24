@@ -1,0 +1,22 @@
+{
+  "id": "l6-candidate",
+  "unit": "sim-dev",
+  "title": "选一个 L6 候选",
+  "body": "仅限隔离演练。按剖析选一个可独立回退的算子或通信改动，开关默认关闭。冻结网关、上游、判分器。保留精度分级和对照 SHA。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "depends_on": [
+    "l6-profile"
+  ],
+  "required_evidence": [
+    "review"
+  ],
+  "impl": "octos-deepseek",
+  "review": [
+    "octos-kimi"
+  ]
+}

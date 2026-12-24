@@ -45,12 +45,26 @@ impl Role {
 enum Provider {
     Codex,
     Claude,
+    #[serde(rename = "octos-kimi")]
+    #[value(name = "octos-kimi", alias = "octos-moonshot")]
+    OctosKimi,
+    #[serde(rename = "octos-deepseek")]
+    OctosDeepseek,
 }
 impl Provider {
     fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::OctosKimi => "octos-kimi",
+            Self::OctosDeepseek => "octos-deepseek",
+        }
+    }
+    fn family(self) -> Option<&'static str> {
+        match self {
+            Self::OctosKimi => Some("moonshot"),
+            Self::OctosDeepseek => Some("deepseek"),
+            _ => None,
         }
     }
 }
@@ -414,6 +428,11 @@ fn launch_agent(session: &Loaded, agent: &Agent, check: bool) -> Result<i32> {
     session.check()?;
     s.cwd.check()?;
     agent.confirm_checkout(&s.cwd.path, &tip)?;
+    if agent.provider.family().is_some()
+        && agent.command(&s.cwd.path)? != (command.clone(), tip.clone())
+    {
+        return fail(5, "Octos 会话或配置在对账期间变动");
+    }
     // The agent's own foreground process group receives terminal Ctrl+C.
     // A SIGINT directed at the wrapper alone must not abandon the agent.
     signal_hook::flag::register(

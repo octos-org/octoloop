@@ -1,0 +1,22 @@
+{
+  "id": "l6-summary",
+  "unit": "sim-dev",
+  "title": "写回实验结论",
+  "body": "仅限隔离演练。保留原始记录索引与负结论，注明适用范围、反例及反例重试前提。汇总卡不承担晋级。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "after_experiments": [
+    "l6-trial"
+  ],
+  "required_evidence": [
+    "index"
+  ],
+  "impl": "octos-deepseek",
+  "review": [
+    "octos-kimi"
+  ]
+}

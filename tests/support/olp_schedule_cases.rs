@@ -17,13 +17,13 @@ fn plan(id: &str, unit: &str, parents: &[&str], priority: u16) -> Value {
 }
 
 impl Site {
-    fn status(&self, id: &str) -> Value {
+    pub(super) fn status(&self, id: &str) -> Value {
         self.json(&["task", "status", id, "--log", "log"])["tasks"][0].clone()
     }
-    fn assign(&self, id: &str) -> String {
+    pub(super) fn assign(&self, id: &str) -> String {
         self.json(&["task", "dispatch", id, "--log", "log"])["attempt_seq"].to_string()
     }
-    fn done(&self, n: &str, a: &str) {
+    pub(super) fn done(&self, n: &str, a: &str) {
         self.ok(&[
             "card",
             "ack",
@@ -48,7 +48,7 @@ impl Site {
             "log",
         ])
     }
-    fn compact(&self) -> Value {
+    pub(super) fn compact(&self) -> Value {
         self.json(&[
             "log",
             "compact",

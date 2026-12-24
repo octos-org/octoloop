@@ -1,0 +1,22 @@
+{
+  "id": "l5-plan",
+  "unit": "sim-dev",
+  "title": "L5 推理引擎优化立项",
+  "body": "仅限隔离演练。只有 L6 固化后才进入 L5。优先核查 DP8 共享专家的 CUDA Graph 执行次数和数值一致性，后续每个候选独立验证。网关继续冻结。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "depends_on": [
+    "l6-freeze"
+  ],
+  "required_evidence": [
+    "design"
+  ],
+  "impl": "octos-deepseek",
+  "review": [
+    "octos-kimi"
+  ]
+}

@@ -321,12 +321,18 @@ fn connect_local(argv: &[String]) -> i32 {
 /// What the blackboard says about card `number`: `None` when there is no
 /// such card; else its unit and, when it has a `review:` line, the names on
 /// the last one.
-type Card = Option<(Option<String>, Option<Vec<String>>)>;
+struct Assignment {
+    unit: Option<String>,
+    review: Option<Vec<String>>,
+    avoid: Vec<String>,
+}
+type Card = Option<Assignment>;
 
 /// Fences are read by the board's one reader (`board::markdown_lines`),
 /// the same one the inbox uses.
 fn card_on_board(text: &str, number: u64) -> Card {
     let (mut found, mut unit, mut reviewers) = (false, None, None);
+    let mut avoid = Vec::new();
     let mut current: Option<u64> = None;
     for (_, line) in super::board::markdown_lines(super::board::lines(text)) {
         if line.starts_with("### ") || line.starts_with("## ") {
@@ -344,6 +350,9 @@ fn card_on_board(text: &str, number: u64) -> Card {
                 unit = Some(value.to_string());
             }
         }
+        if let Some(value) = line.strip_prefix("avoid:") {
+            avoid.push(value.trim().to_owned());
+        }
         if let Some(value) = line.strip_prefix("review:") {
             reviewers = Some(
                 value
@@ -354,7 +363,25 @@ fn card_on_board(text: &str, number: u64) -> Card {
             );
         }
     }
-    found.then_some((unit, reviewers))
+    found.then_some(Assignment {
+        unit,
+        review: reviewers,
+        avoid,
+    })
+}
+
+pub(super) fn markdown_avoid(board: &Path, n: u64) -> Result<Vec<String>, String> {
+    let text = std::fs::read_to_string(board).map_err(|e| e.to_string())?;
+    Ok(card_on_board(&text, n).map(|a| a.avoid).unwrap_or_default())
+}
+
+pub(super) fn frozen_paths(sent: &Event) -> Result<Vec<String>, String> {
+    sent.data
+        .get("avoid")
+        .map(|value| serde_json::from_value::<Vec<String>>(value.clone()))
+        .transpose()
+        .map(|items| items.unwrap_or_default())
+        .map_err(|_| "无法解析冻结路径".into())
 }
 
 /// One read of the blackboard for a card. `Err` when it cannot be read:
@@ -371,10 +398,20 @@ fn read_card(board: &Path, number: u64) -> Result<Card, String> {
         if super::cards::unit_of(&events, number).is_some() {
             super::cards::check_attempt(&events, number, push_attempt()?)?;
         }
+        let avoid = events
+            .iter()
+            .find(|e| e.card == Some(number) && e.kind == "dispatched")
+            .map(frozen_paths)
+            .transpose()?
+            .unwrap_or_default();
         let scan = super::cards::scan(&events);
         return Ok(scan.entries.get(&number).map(|entry| {
             let review = (!entry.review.is_empty()).then(|| entry.review.clone());
-            (entry.unit.clone(), review)
+            Assignment {
+                unit: entry.unit.clone(),
+                review,
+                avoid,
+            }
         }));
     }
     if push_attempt()?.is_some() {
@@ -543,7 +580,11 @@ fn pre_receive() -> i32 {
             continue;
         }
         let n: u64 = number.parse().unwrap_or(0);
-        let (assigned, required) = match read_card(&board, n) {
+        let Assignment {
+            unit: assigned,
+            review: required,
+            avoid,
+        } = match read_card(&board, n) {
             Err(why) => {
                 errors.push(format!(
                     "{reference}:读不了黑板 {}({why}),无法核对派单与复验方",
@@ -568,6 +609,10 @@ fn pre_receive() -> i32 {
             ));
             continue;
         };
+        if let Err(why) = super::frozen::check(None, new, &avoid) {
+            errors.push(format!("{reference}:#{n} {why}"));
+            continue;
+        }
         // The card names the reviewers; every one of them must have signed.
         let required = required.unwrap_or_default();
         let signed = signed_reviewers(&signer, &unit);

@@ -93,9 +93,17 @@ pub(super) fn canonical_agent(name: &str) -> &str {
         .any(|alias| name.eq_ignore_ascii_case(alias))
     {
         "agy"
+    } else if name.eq_ignore_ascii_case("octos-moonshot") {
+        "octos-kimi"
     } else {
         name
     }
+}
+
+/// Octos is the runtime. Only a typed provider name identifies a lane.
+/// A generic octos pane cannot attest to either provider.
+pub(super) fn octos_lane(name: &str) -> bool {
+    matches!(canonical_agent(name), "octos-kimi" | "octos-deepseek")
 }
 
 pub const DENIED_AGENT: &str = "项目策略 OLP_DENY_AGENTS 已禁用该内环";
@@ -135,8 +143,11 @@ pub fn validate_agent_policy() -> Result<(), String> {
 /// command boundary so a malformed list cannot authorize an operation.
 pub fn is_disallowed_inner_agent(kind: &str) -> bool {
     std::env::var("OLP_DENY_AGENTS").is_ok_and(|names| {
-        denied_names(&names)
-            .any(|name| canonical_agent(kind).eq_ignore_ascii_case(canonical_agent(name)))
+        let kind = kind.to_ascii_lowercase();
+        denied_names(&names).any(|name| {
+            canonical_agent(&kind).eq_ignore_ascii_case(canonical_agent(name))
+                || (name.eq_ignore_ascii_case("octos") && kind.starts_with("octos-"))
+        })
     })
 }
 
@@ -148,6 +159,17 @@ pub(super) fn check_roles(implementer: Option<&str>, review: &[String]) -> Resul
         .find(|kind| is_disallowed_inner_agent(kind))
     {
         return Err(format!("{kind}: {DENIED_AGENT}"));
+    }
+    if implementer == Some("octos") && review.iter().any(|name| octos_lane(name)) {
+        return Err("Octos 实现和复验需要不同的明确提供方".into());
+    }
+    if let Some(kind) = implementer.filter(|name| octos_lane(name)) {
+        if review
+            .iter()
+            .any(|name| canonical_agent(name) == canonical_agent(kind) || name == "octos")
+        {
+            return Err("Octos 实现和复验需要不同的明确提供方".into());
+        }
     }
     Ok(())
 }
@@ -585,7 +607,7 @@ fn find_tool(kind: &str, override_env: &str) -> Option<PathBuf> {
 /// Whether each reviewer CLI is installed and logged in. Reported, never a
 /// health check: the outer loop reads it when it picks a card's reviewers.
 fn reviewer_status() -> Vec<Value> {
-    REVIEWERS
+    let mut reviewers: Vec<_> = REVIEWERS
         .iter()
         .map(|(kind, override_env, args)| {
             let Some(exe) = find_tool(kind, override_env) else {
@@ -609,7 +631,49 @@ fn reviewer_status() -> Vec<Value> {
             }
             json!({"kind": kind, "installed": true, "logged_in": logged_in})
         })
-        .collect()
+        .collect();
+    // Only explicitly enabled sites probe Octos. No model call, profile
+    // contents, account details or credentials are sent to the hub.
+    if let Some(path) = env("OLP_OCTOS") {
+        let path = PathBuf::from(path);
+        let installed = path.is_absolute() && is_executable(&path);
+        let status = installed
+            .then(|| {
+                let mut cmd = Command::new(path);
+                cmd.args(["auth", "status"]).env("NO_COLOR", "1");
+                run_for(cmd, super::proc::cmd_limit(Duration::from_secs(10)))
+                    .ok()
+                    .filter(|out| out.code == Some(0))
+                    .map(|out| out.stdout)
+            })
+            .flatten();
+        for (kind, provider) in [("octos-kimi", "moonshot"), ("octos-deepseek", "deepseek")] {
+            if is_disallowed_inner_agent(kind) {
+                continue;
+            }
+            let logged_in = status.as_deref().and_then(|s| octos_login(s, provider));
+            reviewers.push(json!({"kind":kind,"installed":installed,"logged_in":logged_in}));
+        }
+    }
+    reviewers
+}
+
+// The CLI exits successfully even when the store is empty. Require one
+// unambiguous status for the provider, never an arbitrary substring match.
+fn octos_login(text: &str, provider: &str) -> Option<bool> {
+    let mut rows = text.lines().filter_map(|line| {
+        let (name, status) = line.trim().split_once(':')?;
+        (name == provider || (provider == "moonshot" && name == "kimi")).then_some(status)
+    });
+    let row = rows.next()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    match row.split_whitespace().next()? {
+        "active" => Some(true),
+        "expired" => Some(false),
+        _ => None,
+    }
 }
 
 /// Run a herdr command that prints JSON: its `result`, or why not.

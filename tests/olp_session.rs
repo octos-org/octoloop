@@ -889,6 +889,9 @@ exec "$TEST_OCTOLOOP" remote serve-log --unit m07 --log "$HOME/hub-storage"
         s.check(id, 0);
     }
 
+    #[path = "olp_octos_resume.rs"]
+    mod octos;
+
     #[path = "olp_session_pty.rs"]
     mod terminal;
 }

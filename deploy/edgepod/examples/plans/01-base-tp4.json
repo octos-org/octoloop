@@ -1,0 +1,26 @@
+{
+  "id": "base-tp4",
+  "unit": "sim-bench",
+  "title": "复现两组 TP4+EP4 冷基线",
+  "body": "仅限隔离演练。两组独立服务合计使用八卡。记录路由器、熔断行为和排队。先 C1，再 C32、C64。固定请求集，保存原始延迟与失败数。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "resource": {
+    "id": "fixture-bench-8",
+    "generation": 1
+  },
+  "go_once": [
+    "fixture-tp4"
+  ],
+  "depends_on": [
+    "inventory"
+  ],
+  "required_evidence": [
+    "baseline",
+    "cleanup"
+  ]
+}

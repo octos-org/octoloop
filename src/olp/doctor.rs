@@ -699,11 +699,28 @@ fn check_heartbeats(report: &mut Report) {
             .flatten()
             .filter_map(|c| c["name"].as_str())
             .collect();
-        let mut lacking: Vec<&str> = ["agent", "full"]
-            .into_iter()
-            .filter(|c| !names.contains(c))
-            .collect();
-        if beat.get("agents").is_none() {
+        // Inspect the heartbeat format, not current eligibility. The latter
+        // is decided by unit::health (in particular host and capacity).
+        let cluster = beat["cluster"].is_object();
+        let mut lacking = Vec::new();
+        if cluster {
+            if !names.contains(&"disk") {
+                lacking.push("disk");
+            }
+            for key in ["units", "dispatchable"] {
+                if !beat["cluster"][key].is_u64() {
+                    lacking.push(key);
+                }
+            }
+        } else {
+            if !names.contains(&"agent") && !names.contains(&"serve") {
+                lacking.push("agent/serve");
+            }
+            if !names.contains(&"full") {
+                lacking.push("full");
+            }
+        }
+        if !beat["agents"].is_array() {
             lacking.push("agents 字段");
         }
         if lacking.is_empty() {
@@ -711,7 +728,11 @@ fn check_heartbeats(report: &mut Report) {
                 "单元心跳",
                 &unit,
                 "ok",
-                "心跳带 v3 巡检项(agent、full)",
+                if cluster {
+                    "集群心跳含磁盘巡检和下级容量"
+                } else {
+                    "心跳带 v3 巡检项(agent 或 serve、full)"
+                },
                 None,
             );
         } else {

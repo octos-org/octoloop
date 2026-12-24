@@ -1,0 +1,322 @@
+#!/usr/bin/python3 -I
+"""Operator client for a pinned EdgePod release. Authentication belongs to OpenSSH."""
+
+import hashlib
+import json
+import os
+import re
+import shlex
+import stat
+import subprocess as sp
+import sys
+from pathlib import Path
+
+USAGE = """octoloop-edgepod [--config FILE] COMMAND
+  --version                 Show the configured release
+  check-config              Validate the operator settings without connecting
+  offline-check             Run local examples in temporary workspaces
+  status [--json]           Check both Hubs, the worker and release identity
+  heartbeat                 Report worker and cluster health once
+  doctor                    Inspect both repositories and the worker
+  worker endpoints          List configured model endpoints without generating text
+  probe                     Check one inference through Octos
+  chat                      Read one prompt from stdin
+  tui                       Open Octoscode on the worker
+  control|hub plan --check/--register < plan.json
+  control|hub|worker status
+  hub|worker inbox
+  control|hub|worker olp <arguments>
+  worker threads
+  worker bind <thread uuid> <card> <attempt>
+  worker olp resume <resume uuid> [--check --json]
+Use @log and @repo for Hub paths. See deploy/edgepod/README.md.
+"""
+ROLES = ("control", "hub", "worker")
+HOME = Path.home()
+DEFAULT_CONFIG = HOME / ".config/octoloop-edgepod/client.json"
+
+
+def distinct(pairs):
+    if len(pairs) != len(dict(pairs)):
+        raise ValueError("duplicate field")
+    return dict(pairs)
+
+
+def read_config(path):
+    """Read settings only. Never open the private key in this process."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:
+            meta = os.fstat(fd)
+            if (
+                not stat.S_ISREG(meta.st_mode)
+                or meta.st_uid != os.getuid()
+                or meta.st_nlink != 1
+                or meta.st_mode & 0o077
+                or meta.st_size > 16384
+            ):
+                sys.exit("Use a private operator configuration owned by your user (mode 0600).")
+            cfg = json.loads(f.read(16385), object_pairs_hook=distinct)
+    except (OSError, ValueError, RecursionError):
+        sys.exit("Cannot read operator configuration. Check --config and the example file.")
+    fields = {"host", "port", "user", "identity_file", "release", "octoloop_sha256"}
+    if not isinstance(cfg, dict) or set(cfg) != fields:
+        sys.exit("Unexpected or missing operator configuration fields.")
+    for key, pattern in (
+        ("host", r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}"),
+        ("user", r"[a-z_][a-z0-9_-]{0,31}"),
+        ("release", r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"),
+        ("octoloop_sha256", r"[a-f0-9]{64}"),
+        ("identity_file", r"(?:~/|/)[^\x00-\x1f%]+"),
+    ):
+        if not isinstance(cfg[key], str) or not re.fullmatch(pattern, cfg[key]):
+            sys.exit("Invalid operator setting " + key)
+    if type(cfg["port"]) is not int or not 1 <= cfg["port"] <= 65535:
+        sys.exit("Invalid SSH port.")
+    if cfg["octoloop_sha256"] == "0" * 64 or cfg["host"].endswith(".invalid"):
+        sys.exit("Replace the example host and digest before use.")
+    return cfg
+
+
+def ssh_args(cfg, commands, tty):
+    # Keep the executable, host-key policy and permitted SSH features out of configuration.
+    args = [
+        "/usr/bin/ssh",
+        "-F",
+        "/dev/null",
+        "-p",
+        str(cfg["port"]),
+        "-i",
+        str(Path(cfg["identity_file"]).expanduser()),
+    ]
+    for setting in (
+        "BatchMode=yes",
+        "IdentitiesOnly=yes",
+        "IdentityAgent=none",
+        "StrictHostKeyChecking=yes",
+        "UpdateHostKeys=no",
+        "ConnectionAttempts=1",
+        "ConnectTimeout=12",
+        "ForwardAgent=no",
+        "ForwardX11=no",
+        "ClearAllForwardings=yes",
+        "ControlMaster=no",
+        "ControlPath=none",
+        "PermitLocalCommand=no",
+        "PreferredAuthentications=publickey",
+        "ServerAliveInterval=15",
+        "ServerAliveCountMax=3",
+    ):
+        args.extend(["-o", setting])
+    # Pin the target before any request, including mutations. Avoid following a second
+    # 'current' lookup between the verification and the launch.
+    base = "/opt/octoloop/releases/" + cfg["release"]
+    checks = [
+        'test "$(id -un)" = ' + shlex.quote(cfg["user"]),
+        'test "$(readlink -f /opt/octoloop/current)" = ' + shlex.quote(base),
+        'test "$(sha256sum '
+        + shlex.quote(base + "/bin/octoloop")
+        + ' | cut -d " " -f 1)" = '
+        + cfg["octoloop_sha256"],
+    ]
+    parts = [shlex.join(["/usr/bin/sudo", "-n", base + "/bin/edgepod", *a]) for a in commands]
+    remote = " && ".join(checks) + " || exit 35; " + " && ".join(parts)
+    return args + ["-tt" if tty else "-T", cfg["user"] + "@" + cfg["host"], remote]
+
+
+def connect(cfg, commands, tty=False, capture=False, read=False):
+    if tty and not (sys.stdin.isatty() and sys.stdout.isatty()):
+        sys.exit("Attach a terminal for this operation.")
+    ssh = ssh_args(cfg, commands, tty)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(HOME),
+        "SSH_ASKPASS_REQUIRE": "never",
+        "LANG": "en_US.UTF-8",
+        "TERM": "xterm-256color",
+    }
+    if not capture and (read or tty):
+        os.execve("/usr/bin/ssh", ssh, env)
+    p = sp.run(
+        ssh,
+        check=False,
+        stdin=sp.DEVNULL,
+        stdout=sp.PIPE if capture else None,
+        env=env,
+        timeout=240,
+    )
+    if p.returncode:
+        if p.returncode == 35:
+            print("Check the remote account, current release and Linux digest.", file=sys.stderr)
+        sys.exit(p.returncode)
+    return p.stdout
+
+
+def offline_check(release):
+    path = HOME / ".local/share/octoloop-edgepod" / release
+    if path.resolve() != path or not path.is_dir():
+        sys.exit("Local verification kit missing.")
+    for directory in (path, path / "examples", path / "examples/plans"):
+        st = directory.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            sys.exit("Unsafe verification directory.")
+    checksums = path / "checksums.json"
+    meta = checksums.lstat()
+    if (
+        not stat.S_ISREG(meta.st_mode)
+        or meta.st_uid != os.getuid()
+        or meta.st_mode & 0o022
+        or meta.st_nlink != 1
+        or meta.st_size > 65536
+    ):
+        sys.exit("Unsafe verification manifest.")
+    manifest = json.loads(checksums.read_bytes(), object_pairs_hook=distinct)
+    needed = {
+        "octoloop",
+        "examples/validate_plans.py",
+        "examples/verify_scoring.py",
+        "examples/score_pairs.py",
+    }
+    needed.update(str(p.relative_to(path)) for p in (path / "examples/plans").glob("*.json"))
+    if not isinstance(manifest, dict) or not needed.issubset(manifest):
+        sys.exit("Incomplete verification kit.")
+    for name, digest in manifest.items():
+        item = path / name
+        if (
+            Path(name).is_absolute()
+            or ".." in Path(name).parts
+            or item.resolve() != item
+            or not item.is_file()
+            or item.stat().st_uid != os.getuid()
+            or item.stat().st_nlink != 1
+            or item.stat().st_mode & 0o022
+            or hashlib.sha256(item.read_bytes()).hexdigest() != digest
+        ):
+            sys.exit("Local kit mismatch.")
+    print("Local isolated validation / " + release, flush=True)
+    for script in ("validate_plans.py", "verify_scoring.py"):
+        sp.run(
+            [sys.executable, "-I", "-B", path / "examples" / script, path / "octoloop"],
+            check=True,
+            stdin=sp.DEVNULL,
+            timeout=160,
+        )
+
+
+def report_status(cfg, raw, machine):
+    try:
+        rows = [json.loads(line) for line in raw.splitlines() if line]
+        if tuple(r["role"] for r in rows) != ROLES:
+            sys.exit("Incomplete deployment response.")
+        if not all(
+            r["environment"] == "site"
+            and r["release"] == cfg["release"]
+            and r["octoloop_sha256"] == cfg["octoloop_sha256"]
+            and r["skill"] is True
+            for r in rows
+        ):
+            sys.exit("Site version or skill mismatch.")
+        if not all(
+            r["binding"] is True and r["hooks"] is True and r["log"]["readers"]["valid"] is True
+            for r in rows[:2]
+        ):
+            sys.exit("Check remote Git hooks, log health and board bindings.")
+        if machine:
+            print(json.dumps(rows, ensure_ascii=False, indent=2))
+            return
+        print(rows[0]["release"], rows[0]["octoloop"])
+        for row in rows:
+            if row["role"] != "worker":
+                print(
+                    f"{row['role']:8} Git {row['main'][:12]} · seq {row['log']['head_seq']} · hooks/log OK"
+                )
+                for unit in row["units"]:
+                    print(
+                        "        ",
+                        unit["unit"],
+                        unit["state"],
+                        "·",
+                        "可派单" if unit["dispatchable"] else "不可派单",
+                        " ".join(unit["reasons"] or []),
+                    )
+            if "inbox" in row:
+                print(f"{row['role']:8} 待领取 {row['inbox']} · 在手 {row['held']}")
+        print(rows[2]["octos"], rows[2]["octoscode"], rows[2]["model"], "· Kimi", rows[2]["kimi"])
+    except (ValueError, KeyError, TypeError):
+        sys.exit("Malformed deployment status.")
+
+
+def main(args):
+    path = DEFAULT_CONFIG
+    if args[:1] == ["--config"]:
+        if len(args) < 3:
+            sys.exit(USAGE)
+        path = Path(args[1])
+        args = args[2:]
+    if not args or args[0] in ("--help", "help", "-h"):
+        print(USAGE)
+        return
+    cfg = read_config(path)
+    if args == ["--version"]:
+        print(cfg["release"])
+    elif args == ["check-config"]:
+        print("Operator configuration OK")
+    elif args == ["offline-check"]:
+        offline_check(cfg["release"])
+    elif args in (["status"], ["status", "--json"]):
+        raw = connect(cfg, [[r, "status"] for r in ROLES], capture=True)
+        report_status(cfg, raw, "--json" in args)
+    elif args == ["heartbeat"]:
+        connect(cfg, [["worker", "heartbeat"], ["hub", "heartbeat"]])
+    elif args == ["doctor"]:
+        connect(
+            cfg,
+            [[r, "olp", "doctor"] + (["--repo", "@repo"] if r != "worker" else []) for r in ROLES],
+        )
+    elif (
+        len(args) == 3
+        and args[0] in ("control", "hub")
+        and args[1] == "plan"
+        and args[2] in ("--check", "--register")
+    ):
+        if sys.stdin.isatty():
+            sys.exit("Redirect one JSON plan through standard input.")
+        connect(cfg, [args], read=True)
+    elif args == ["probe"]:
+        connect(cfg, [["worker", "chat", "--probe"]])
+    elif args == ["chat"]:
+        connect(cfg, [["worker", "chat"]], read=True)
+    elif args == ["tui"]:
+        connect(cfg, [["worker", "tui"]], tty=True)
+    elif (
+        args[0] in ROLES
+        and len(args) > 1
+        and args[1]
+        in (
+            "status",
+            "inbox",
+            "olp",
+            "git",
+            "endpoints",
+            "threads",
+            "bind",
+            "chat",
+            "tui",
+            "heartbeat",
+        )
+    ):
+        tty = args[1] == "tui" or (
+            args[1:3] == ["olp", "resume"] and "--check" not in args and "--help" not in args
+        )
+        connect(cfg, [args], tty=tty, read=True)
+    else:
+        sys.exit(USAGE)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except sp.CalledProcessError as exc:
+        sys.exit(exc.returncode)
+    except (OSError, sp.TimeoutExpired, ValueError):
+        sys.exit("Operation failed. Check the local installation and connection.")

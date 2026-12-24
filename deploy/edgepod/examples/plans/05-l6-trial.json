@@ -1,0 +1,35 @@
+{
+  "id": "l6-trial",
+  "unit": "sim-bench",
+  "title": "执行 L6 单候选配对实验",
+  "body": "仅限隔离演练。在本卡分支上交付待测候选 SHA。受信入口依次执行 T0、T1，通过后才可在相同配置下进行三对交替 T2。任一步失败不得自动续跑。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "resource": {
+    "id": "fixture-bench-8",
+    "generation": 4
+  },
+  "go_once": [
+    "fixture-l6-trial"
+  ],
+  "depends_on": [
+    "l6-candidate"
+  ],
+  "required_evidence": [
+    "t0",
+    "t1",
+    "t2",
+    "cleanup"
+  ],
+  "paired_gate": {
+    "name": "t2",
+    "host": "fixture-bench",
+    "environment": "fixture-only",
+    "baseline_head": "1111111111111111111111111111111111111111",
+    "workload_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+  }
+}

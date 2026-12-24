@@ -1,5 +1,6 @@
 //! A private, immutable locator. It is never authority to start a program.
 //! Its exact bytes must match a live binding at the hub.
+mod octos;
 use super::{Provider, Stub};
 use crate::olp::ops::{self, Fault, Result, fail};
 use fs2::FileExt;
@@ -271,10 +272,10 @@ fn git_head(cwd: &Path, allow_fast_forward: bool) -> Result<(String, Option<Stri
 
 /// Only fixed program names, independent of the locator. Changing the
 /// executable, even during a routine upgrade, needs a fresh registration.
-fn program(agent: Provider, cwd: &Path) -> Result<(PathBuf, String)> {
+fn program(name: &str, cwd: &Path) -> Result<(PathBuf, String)> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path).filter(|p| p.is_absolute()) {
-        let candidate = dir.join(agent.name());
+        let candidate = dir.join(name);
         if !candidate.exists() {
             continue;
         }
@@ -328,14 +329,18 @@ impl Agent {
         path: &Path,
         cwd: &Path,
         allow_fast_forward: bool,
-    ) -> Result<(Self, PathBuf)> {
+    ) -> Result<(Self, Vec<String>)> {
         if !crate::olp::unit::is_uuid(id) || !path.symlink_metadata()?.is_file() {
             return fail(5, "需要已保存的精确会话 UUID 与普通账本文件");
         }
         let transcript = path.canonicalize()?;
+        if let Some(family) = provider.family() {
+            return octos::capture(provider, family, id, path, cwd, allow_fast_forward);
+        }
         let (env, base, subdir) = match provider {
             Provider::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "projects"),
             Provider::Codex => ("CODEX_HOME", ".codex", "sessions"),
+            _ => return fail(5, "不支持的 Agent"),
         };
         let storage = std::env::var_os(env)
             .filter(|s| !s.is_empty())
@@ -351,6 +356,7 @@ impl Agent {
             Provider::Codex => {
                 filename.starts_with("rollout-") && filename.ends_with(&format!("-{id}.jsonl"))
             }
+            _ => false,
         };
         if !name_ok || !storage.is_absolute() || !transcript.starts_with(storage.canonicalize()?) {
             return fail(5, "会话文件不在对应 Agent 的会话目录或文件名不匹配");
@@ -394,7 +400,14 @@ impl Agent {
             }
             break;
         }
-        let (program, binary_sha256) = program(provider, cwd)?;
+        let (program, binary_sha256) = program(provider.name(), cwd)?;
+        let mut args = vec![program.to_string_lossy().into_owned()];
+        match provider {
+            Provider::Codex => args.extend(["--no-daemon".into(), "resume".into()]),
+            Provider::Claude => args.push("--resume".into()),
+            _ => return fail(5, "不支持的 Agent"),
+        }
+        args.push(id.to_owned());
         let (git_head, fast_forward_branch) = git_head(cwd, allow_fast_forward)?;
         let installation_sha256 = ops::digest(program.as_os_str().as_encoded_bytes());
         Ok((
@@ -410,11 +423,11 @@ impl Agent {
                 binary_sha256,
                 installation_sha256,
             },
-            program,
+            args,
         ))
     }
     pub fn command(&self, cwd: &Path) -> Result<(Vec<String>, String)> {
-        let (mut actual, binary) = Self::capture(
+        let (mut actual, args) = Self::capture(
             self.provider,
             &self.session_id,
             &self.transcript,
@@ -436,12 +449,6 @@ impl Agent {
             git(cwd, &["merge-base", "--is-ancestor", &self.git_head, &tip])
                 .map_err(|_| Fault(5, "无法证明当前 HEAD 从登记提交快进，需人工接班".into()))?;
         }
-        let mut args = vec![binary.to_string_lossy().into_owned()];
-        match self.provider {
-            Provider::Codex => args.extend(["--no-daemon".into(), "resume".into()]),
-            Provider::Claude => args.push("--resume".into()),
-        }
-        args.push(self.session_id.clone());
         Ok((args, tip))
     }
 

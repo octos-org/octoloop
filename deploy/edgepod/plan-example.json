@@ -1,0 +1,6 @@
+{
+  "id": "review-workspace",
+  "unit": "worker-a",
+  "title": "核对隔离工作树的说明",
+  "body": "只读查看 README.md，列出可用的测试入口和缺失的前提。不要启动模型或基准测试。"
+}
