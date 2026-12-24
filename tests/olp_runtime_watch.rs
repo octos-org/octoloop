@@ -774,6 +774,11 @@ fn ps_boundary_matrix_through_cli() {
     let ok_row = "printf '%s %s S\\n' \"$pid\" 'Thu Sep 17 19:39:15 2026'".to_string();
     let cases: &[(&str, String, &str)] = &[
         (
+            "high_priority_sleep_is_alive",
+            format!("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in -p) : ;; [0-9]*) pid=$a ;; esac; done\n{}", ok_row.replace(" S\\n", " S<\\n")),
+            "alive",
+        ),
+        (
             "valid_stdout_plus_stderr_is_unknown",
             format!("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in -p) : ;; [0-9]*) pid=$a ;; esac; done\n{ok_row}\necho warning >&2\nexit 0"),
             "observation_unknown",

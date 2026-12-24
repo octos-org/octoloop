@@ -813,9 +813,8 @@ const ALIASES: &[(&str, &str, &str)] = &[
 ];
 
 fn usage() -> String {
-    let mut out = String::from(
-        "octoscode olp <组> <动作> [参数…] — OctoLoop 工具的统一入口(docs/OLP_CLI.md)\n\n",
-    );
+    let mut out =
+        String::from("octoloop <组> <动作> [参数…] — OctoLoop 工具的统一入口(docs/OLP_CLI.md)\n\n");
     for e in COMMANDS {
         let name = match e.action {
             Some(a) => format!("{} {}", e.group, a),
@@ -830,8 +829,8 @@ fn usage() -> String {
     for (alias, g, a) in ALIASES {
         out.push_str(&format!(" {alias}={g} {a}"));
     }
-    out.push_str("\n参数、输出、退出码与 scripts/olp-* 相同;`octoscode olp <组> <动作> --help` 看该工具自己的帮助。\n");
-    out.push_str("命令目录(给程序读):`octoscode olp commands --json`;单条命令:`octoscode olp <组> <动作> --help --json`。查帮助不执行命令。\n");
+    out.push_str("\n使用 `octoloop <组> <动作> --help` 查看命令帮助。\n");
+    out.push_str("使用 `octoloop commands --json` 读取命令目录，使用 `octoloop <组> <动作> --help --json` 读取单条命令的帮助。查帮助不执行命令。\n");
     out
 }
 

@@ -4,6 +4,16 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85.0"
 license = "Apache-2.0"
+readme = "README.md"
+keywords = ["agents", "cli", "orchestration", "automation"]
+categories = ["command-line-utilities", "development-tools"]
+# Only sources and the embedded reference bundle go to crates.io. Site
+# deployments, local configuration, tests and historical boards stay out.
+include = [
+    "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/build.rs",
+    "/src/**/*.rs", "/src/olp/dashboard.html", "/skills/octoloop/AGENTS.md",
+    "/docs/OCTOLOOP_*.md", "/docs/OLP_*.md", "/docs/OUTER_LOOP_PROTOCOL.md",
+]
 repository = "https://github.com/octos-org/octoloop"
 homepage = "https://github.com/octos-org/octoloop"
 description = "Single-binary Rust orchestrator for multi-machine AI coding agents — dual-loop adversarial review, append-only event logs, federated clusters, and a live web dashboard"
@@ -32,6 +42,9 @@ rustix = { version = "1", features = ["process", "fs", "termios"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["pty"] }
+
+[build-dependencies]
+serde_json = "1"
 
 [dev-dependencies]
 toml = "0.8"
