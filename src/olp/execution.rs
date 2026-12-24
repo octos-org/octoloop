@@ -19,21 +19,21 @@ use super::{proc, watcher};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Plan {
-    version: u32,
-    id: String,
-    expires_at: DateTime<Utc>,
+pub(super) struct Plan {
+    pub(super) version: u32,
+    pub(super) id: String,
+    pub(super) expires_at: DateTime<Utc>,
     cwd: PathBuf,
     program: PathBuf,
-    program_sha256: Option<String>,
+    pub(super) program_sha256: Option<String>,
     #[serde(default)]
     args: Vec<String>,
-    timeout_secs: u32,
+    pub(super) timeout_secs: u32,
     #[serde(default)]
     pass_env: Vec<String>,
     #[serde(default)]
     tools: BTreeMap<String, Tool>,
-    resource: Option<Authorization>,
+    pub(super) resource: Option<Authorization>,
 }
 
 #[derive(Deserialize)]
@@ -166,10 +166,11 @@ impl Checked {
             }
             tools.insert(k.clone(), executable(&t.path, t.sha256.as_deref())?);
         }
+        let plan_sha256 = ops::digest(&raw);
         let deny = |message| Fault(5, message);
         let protection = Protection::load(manifest).map_err(deny)?;
         protection
-            .authorize(spec.resource.as_ref(), &spec.id)
+            .authorize(spec.resource.as_ref(), &spec.id, &plan_sha256)
             .map_err(deny)?;
         // An extra file cannot supply a missing grant on behalf of the site.
         if manifest.is_some()
@@ -177,13 +178,12 @@ impl Checked {
         {
             Protection::load(None)
                 .map_err(deny)?
-                .authorize(spec.resource.as_ref(), &spec.id)
+                .authorize(spec.resource.as_ref(), &spec.id, &plan_sha256)
                 .map_err(deny)?;
         }
         if spec.expires_at <= Utc::now() {
             return fail(5, "授权计划已过期");
         }
-        let plan_sha256 = ops::digest(&raw);
         let binding = ops::digest(&serde_json::to_vec(&(
             &plan_sha256,
             &cwd,
@@ -348,6 +348,9 @@ pub fn issue(argv: &[String]) -> i32 {
         let manifest = a.protect_manifest.as_deref();
         let validated = Checked::inspect(&a.plan, manifest)?;
         let root = ledger(a.ledger.as_deref(), true)?;
+        validated
+            .protection
+            .check_ledger(validated.spec.resource.as_ref(), &root)?;
         let dir = root.join(&validated.spec.id);
         let ticket = Ticket {
             id: validated.spec.id.clone(),
@@ -479,6 +482,9 @@ pub fn run(argv: &[String]) -> i32 {
         ops::gate()?;
         let checked = Checked::inspect(&a.plan, a.protect_manifest.as_deref())?;
         let root = ledger(a.ledger.as_deref(), false)?;
+        checked
+            .protection
+            .check_ledger(checked.spec.resource.as_ref(), &root)?;
         let (dir, ticket) = issued(&root, &checked.spec.id)?;
         same_ticket(&ticket, &checked)?;
         let (_guard, receipt) = consume(&dir, &ticket, false)?;
@@ -541,7 +547,7 @@ pub fn status(argv: &[String]) -> i32 {
     })
 }
 
-fn inspect_status(path: Option<&Path>, id: &str) -> Result<Value> {
+pub(super) fn inspect_status(path: Option<&Path>, id: &str) -> Result<Value> {
     let (dir, ticket) = issued(&ledger(path, false)?, id)?;
     // A result is published after consumption and before releasing the lock.
     // Read in reverse order and recheck a missing result if the lock is free.

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) fn validate(plan: &Plan) -> Result<()> {
     for (name, items) in [
         ("depends_on", &plan.depends_on),
+        ("after_experiments", &plan.after_experiments),
         ("required_evidence", &plan.required_evidence),
     ] {
         let mut seen = BTreeSet::new();
@@ -22,7 +23,21 @@ pub(super) fn validate(plan: &Plan) -> Result<()> {
             return fail(2, format!("{name} 最多 64 项，须为合法且不重复的标识"));
         }
     }
-    if plan.depends_on.contains(&plan.id) {
+    if plan
+        .after_experiments
+        .iter()
+        .any(|p| plan.depends_on.contains(p))
+        || plan
+            .paired_gate
+            .as_ref()
+            .is_some_and(|g| !g.valid(&plan.required_evidence))
+    {
+        return fail(
+            2,
+            "实验完成依赖和晋级依赖不能重复，配对门禁必须指定有效的证据和基线",
+        );
+    }
+    if plan.depends_on.contains(&plan.id) || plan.after_experiments.contains(&plan.id) {
         return fail(2, "不能依赖自己");
     }
     Ok(())
@@ -146,11 +161,12 @@ pub(in crate::olp) struct Graph {
     pub plans: BTreeMap<String, Task>,
     pub assignments: BTreeMap<String, (u64, TaskOutcome)>,
     completed: BTreeSet<String>,
+    pub experiments: BTreeMap<String, bool>,
 }
 
 impl Graph {
     pub fn read(log: &Log, events: &[Event], floor: &Floor) -> Result<Self> {
-        let mut plans = BTreeMap::new();
+        let mut plans: BTreeMap<String, Task> = BTreeMap::new();
         let mut order = Vec::new();
         let mut revoked = BTreeMap::new();
         for e in events {
@@ -165,6 +181,10 @@ impl Graph {
             let t = Task::from_event(e)?;
             if plans.contains_key(&t.plan.id)
                 || t.plan.depends_on.iter().any(|id| !plans.contains_key(id))
+                || t.plan
+                    .after_experiments
+                    .iter()
+                    .any(|id| plans.get(id).is_none_or(|p| p.plan.paired_gate.is_none()))
             {
                 return fail(4, "任务重复，依赖缺失或顺序有环");
             }
@@ -206,6 +226,7 @@ impl Graph {
         // or re-accepted after its child invalidates the entire downstream
         // chain until each affected decision is reviewed again.
         let mut completed = BTreeSet::new();
+        let mut experiments = BTreeMap::new();
         for id in order {
             let Some((card, row)) = assignments.get(&id) else {
                 continue;
@@ -226,7 +247,21 @@ impl Graph {
                         .1
                         .decision_seq
                         .is_some_and(|s| s < decision)
+            }) && t.plan.after_experiments.iter().all(|parent| {
+                experiments.contains_key(parent)
+                    && assignments[parent]
+                        .1
+                        .decision_seq
+                        .is_some_and(|s| s < decision)
             }) {
+                if let Some(passed) =
+                    crate::olp::approval::evidence::verdict(events, t, &row.evidence)?
+                {
+                    experiments.insert(id.clone(), passed);
+                    if !passed {
+                        continue;
+                    }
+                }
                 completed.insert(id);
             }
         }
@@ -234,6 +269,7 @@ impl Graph {
             plans,
             assignments,
             completed,
+            experiments,
         })
     }
 
@@ -246,6 +282,12 @@ impl Graph {
             .depends_on
             .iter()
             .filter(|id| !self.completed(id))
+            .chain(
+                t.plan
+                    .after_experiments
+                    .iter()
+                    .filter(|id| !self.experiments.contains_key(*id)),
+            )
             .collect()
     }
     pub fn check_parents(&self, plan: &Plan) -> Result<()> {
@@ -253,6 +295,11 @@ impl Graph {
             .depends_on
             .iter()
             .any(|id| !self.plans.contains_key(id))
+            || plan.after_experiments.iter().any(|id| {
+                self.plans
+                    .get(id)
+                    .is_none_or(|p| p.plan.paired_gate.is_none())
+            })
         {
             return fail(5, "前置任务必须先登记，不允许前向引用或循环依赖");
         }

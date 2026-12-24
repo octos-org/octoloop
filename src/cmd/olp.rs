@@ -607,6 +607,13 @@ const COMMANDS: &[Entry] = &[
         target: Target::Rust(crate::olp::execution::revoke),
         help: "撤销尚未使用的本地授权",
     },
+    #[cfg(unix)]
+    Entry {
+        group: "resource",
+        action: Some("handoff"),
+        target: Target::Rust(crate::olp::protect::handoff::run),
+        help: "站点专用的独占资源交接与双观察释放",
+    },
     Entry {
         group: "resource",
         action: Some("status"),
@@ -694,6 +701,7 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         ("watch", Some("ack")) => meta_of(Any, yes, no),
         ("watch", Some("unsubscribe")) => meta_of(Any, yes, no),
         ("resource", Some("status")) => meta_of(Any, no, no),
+        ("resource", Some("handoff")) => meta_of(Any, None, yes),
         ("session" | "resume", None) => meta_of(Any, None, None),
         ("task" | "approval", None) => meta_of(Hub, None, None),
         ("reader", None) => meta_of(Any, None, no),

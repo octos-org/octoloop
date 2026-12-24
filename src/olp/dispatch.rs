@@ -33,7 +33,7 @@ const USAGE: &str = "用法: octoscode olp card dispatch <单元号|auto> --log 
 
   --resource ID --generation N  绑定已确认释放的资源及其代次\n  --protect-manifest FILE  在项目清单基础上增加资源限制\n  --impl AGENT        单元里由哪种内环实现
   --review A[,B…]     单元里由哪些内环对抗复验
-  --avoid 文本        这张卡不许碰的东西(文件、目录、接口);可重复
+  --avoid 文本        冻结相对路径或目录(含空格用 path: 前缀)，可重复；含空格的普通说明仅供复验
   --verify-of M       这是 #M 的回测卡:不能派给做 #M 的那台单元
   --parent P          这张卡是上级卡 #P 拆出来的本地卡(下级 hub 上用,通常经 olp relay open)
   --parent-attempt-seq S  绑定上级卡的激活序号，交付时沿用\n  --wake 窗格         卡送到这台单元的这个窗格(进它的收件箱,由单元值守唤醒)
@@ -337,10 +337,10 @@ fn gather_facts(
             .iter()
             .filter(|i| i.partition != Partition::Settled && i.unit.as_deref() == Some(name))
             .count();
-        let missing = if args.skip_health || args.allow_reviewers {
+        let missing = if args.skip_health {
             Vec::new()
         } else {
-            missing_reviewers(&record, &args.review)
+            missing_roles(&record, args)
         };
         let eligible = dispatchable && missing.is_empty() && (args.allow_busy || open_cards == 0);
         candidates.push(Candidate {
@@ -630,6 +630,9 @@ fn parse(argv: &[String], opening: bool) -> Result<Option<Args>, String> {
     if let Some(bad) = args.avoid.iter().find(|a| !single(a) || a.len() > 400) {
         return Err(format!("--avoid 必须是非空的单行,最长 400 字节: {bad}"));
     }
+    for item in &args.avoid {
+        super::frozen::path(item)?;
+    }
     if let Some(pane) = args.pane.as_deref().filter(|p| !is_pane(p)) {
         return Err(format!(
             "--wake 不是合法的窗格标识: {pane}(字母或数字开头,字母、数字、_ . : -,最长 128)"
@@ -672,9 +675,23 @@ fn reviewer_issue(
         (false, None) if kind == "agy" && in_pane => None,
         (false, _) => Some("未安装"),
         (true, Some(false)) => Some("未登录"),
-        (true, None) if kind == "agy" && !in_pane => Some("登录状态未知"),
+        (true, None) if unit::octos_lane(kind) || (kind == "agy" && !in_pane) => {
+            Some("登录状态未知")
+        }
         _ => None,
     }
+}
+
+fn missing_roles(beat: &serde_json::Value, args: &Args) -> Vec<String> {
+    let mut missing = if args.allow_reviewers {
+        Vec::new()
+    } else {
+        missing_reviewers(beat, &args.review)
+    };
+    if let Some(kind) = args.implementer.as_ref().filter(|k| unit::octos_lane(k)) {
+        missing.extend(missing_reviewers(beat, std::slice::from_ref(kind)));
+    }
+    missing
 }
 
 /// Why this unit cannot run a reviewer the card names, from its last
@@ -701,7 +718,7 @@ fn missing_reviewers(beat: &serde_json::Value, review: &[String]) -> Vec<String>
             {
                 Some((_, installed, login)) => reviewer_issue(kind, *installed, *login, in_pane)
                     .map(|why| format!("{name} {why}")),
-                None if in_pane => None,
+                None if in_pane && !unit::octos_lane(kind) => None,
                 None => Some(format!("{name} 不在心跳里")),
             }
         })
@@ -1004,6 +1021,16 @@ fn on_board(args: &Args, raw_body: &str) -> i32 {
                         unit::state_zh(h.state),
                         h.reasons.join(";")
                     )),
+                    Some(h)
+                        if args.implementer.as_deref().is_some_and(unit::octos_lane)
+                            || args.review.iter().any(|v| unit::octos_lane(v)) =>
+                    {
+                        let missing = missing_roles(
+                            h.beat.as_ref().unwrap_or(&serde_json::Value::Null),
+                            args,
+                        );
+                        (!missing.is_empty()).then(|| missing.join("、"))
+                    }
                     Some(_) => None,
                 };
                 if let Some(why) = why {
@@ -1495,18 +1522,21 @@ fn submit(
                     "单元 {target} 是一个下级集群:实现方和复验方由它的主持在拆卡时定,去掉 --impl 和 --review"
                 ));
             }
-            if !args.allow_reviewers {
-                let missing = health
-                    .beat
-                    .as_ref()
-                    .map(|beat| missing_reviewers(beat, &args.review))
-                    .unwrap_or_default();
-                if !missing.is_empty() {
+            let missing = missing_roles(
+                health.beat.as_ref().unwrap_or(&serde_json::Value::Null),
+                args,
+            );
+            if !missing.is_empty() {
+                if args.implementer.as_deref().is_some_and(unit::octos_lane) {
                     return Err(format!(
-                        "单元 {target} 跑不了这张卡的复验方:{}。换复验方,或加 --allow-reviewers",
+                        "单元 {target} 实现或复验能力不足，请核对提供方登录状态。{}",
                         missing.join("、")
                     ));
                 }
+                return Err(format!(
+                    "单元 {target} 跑不了这张卡的复验方:{}。换复验方,或加 --allow-reviewers",
+                    missing.join("、")
+                ));
             }
         }
         let mut scan = super::cards::scan(events);

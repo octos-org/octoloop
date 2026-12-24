@@ -94,7 +94,10 @@ pub(super) fn report(
         }
         let current = graph.assignments.get(key);
         let complete = graph.completed(key);
-        if brief && (complete || current.is_some_and(|(_, s)| s.state == "voided")) {
+        let verdict = graph.experiments.get(key);
+        if brief
+            && (complete || verdict.is_some() || current.is_some_and(|(_, s)| s.state == "voided"))
+        {
             continue;
         }
         let mut row = task.binding();
@@ -117,6 +120,10 @@ pub(super) fn report(
         row["priority"] = task.plan.priority.into();
         row["waiting_for"] = json!(missing);
         row["satisfies_dependencies"] = json!(complete);
+        if task.plan.paired_gate.is_some() {
+            row["experiment_complete"] = json!(verdict.is_some());
+            row["paired_passed"] = json!(verdict);
+        }
         row["unlocks"] = json!(unlocks.get(key.as_str()).copied().unwrap_or_default());
         row["decision_seq"] = json!(current.and_then(|(_, s)| s.decision_seq));
         row["head"] = json!(current.and_then(|(_, s)| s.head.as_ref()));

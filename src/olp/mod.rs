@@ -24,6 +24,7 @@ pub mod evometrics;
 pub mod evoretro;
 pub(crate) mod execution;
 pub mod forward;
+mod frozen;
 mod health;
 pub mod import;
 pub mod inbox;

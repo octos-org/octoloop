@@ -1626,6 +1626,7 @@ printf private-secret"#,
             ("bad", "bad", "SPAWN_FAILED", 4),
             ("crash", "kill -KILL $$", "CRASHED", 4),
             ("exit", "exit 17", "FAILED", 1),
+            ("actual127", "exit 127", "FAILED", 1),
             ("slow", "/bin/sleep 4", "TIMEOUT_UNKNOWN", 4),
         ] {
             let mut p = s.plan(id, body);
@@ -1637,8 +1638,15 @@ printf private-secret"#,
                 s.write("plan", p.to_string());
             }
             s.exec("issue", 0);
-            assert_eq!(s.exec("run", rc)["state"], state);
-            assert_eq!(s.result(id)["state"], state);
+            let run = s.exec("run", rc);
+            assert_eq!(run["state"], state);
+            let recorded = s.result(id);
+            assert_eq!(recorded["state"], state);
+            if matches!(id, "bad" | "actual127") {
+                let exit = if id == "bad" { Value::Null } else { json!(127) };
+                assert_eq!(run["exit_code"], exit);
+                assert_eq!(recorded["result"]["exit_code"], exit);
+            }
             s.exec("run", 5);
         }
     }
@@ -1695,6 +1703,9 @@ printf private-secret"#,
             ("state", json!("KEPT")),
             ("mode", json!("OBSERVE")),
             ("grants", json!({"go":"CONSUMED"})),
+            ("grants", json!({"go":"PENDING","other":"PENDING"})),
+            ("grants", json!({"go":"PENDING","other":"UNKNOWN"})),
+            ("grants", json!({"go":"PENDING","other":"CONSUMED"})),
             ("units", json!(["other"])),
             ("capabilities", json!([])),
             ("evidence_sha256", json!("c".repeat(64))),

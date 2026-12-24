@@ -77,14 +77,112 @@ pub(super) fn challenge(
     environment: &str,
     artifact: &Path,
 ) -> Result<Purpose> {
+    let gate = task.plan.paired_gate.as_ref().filter(|g| g.name == name);
+    let bytes = ops::limited(
+        artifact,
+        if gate.is_some() {
+            4096
+        } else {
+            64 * 1024 * 1024
+        },
+    )?;
+    let d = delivery(events, task)?;
+    let paired = gate
+        .map(|g| {
+            super::paired::score(
+                g,
+                &bytes,
+                environment,
+                d.card,
+                d.attempt_seq,
+                d.head.as_deref(),
+            )
+        })
+        .transpose()?;
     let op = Purpose::Evidence {
         name: name.to_owned(),
         environment: environment.to_owned(),
-        artifact_sha256: ops::digest(&ops::limited(artifact, 64 * 1024 * 1024)?),
-        delivery: delivery(events, task)?,
+        artifact_sha256: ops::digest(&bytes),
+        delivery: d,
+        paired,
     };
     validate(events, task, &op)?;
     Ok(op)
+}
+
+fn check_report(t: &Task, op: &Purpose) -> Result<Option<bool>> {
+    let Purpose::Evidence {
+        name,
+        environment,
+        artifact_sha256,
+        paired,
+        delivery: d,
+    } = op
+    else {
+        return fail(5, "未找到配对证据");
+    };
+    match (
+        t.plan.paired_gate.as_ref().filter(|g| g.name == *name),
+        paired,
+    ) {
+        (None, None) => Ok(None),
+        (Some(g), Some(s)) => {
+            let bytes = s.report.as_bytes();
+            if ops::digest(bytes) != *artifact_sha256
+                || super::paired::score(
+                    g,
+                    bytes,
+                    environment,
+                    d.card,
+                    d.attempt_seq,
+                    d.head.as_deref(),
+                )? != *s
+            {
+                return fail(5, "配对报告与签名摘要或复算结果不符");
+            }
+            Ok(Some(s.passed))
+        }
+        _ => fail(5, "配对证据缺失或不属于此任务"),
+    }
+}
+
+/// Use only the exact signed event selected at acceptance. The caller
+/// checks the task, receipt and delivery even for a compacted card.
+pub(in crate::olp) fn verdict(events: &[Event], t: &Task, ids: &[u64]) -> Result<Option<bool>> {
+    let Some(gate) = &t.plan.paired_gate else {
+        return Ok(None);
+    };
+    let at = t
+        .plan
+        .required_evidence
+        .iter()
+        .position(|n| *n == gate.name)
+        .and_then(|i| ids.get(i))
+        .and_then(|seq| events.binary_search_by_key(seq, |e| e.seq).ok())
+        .ok_or_else(|| Fault(4, "找不到采认的配对证据".into()))?;
+    let e = &events[at];
+    let request = &e.data["request"];
+    if e.kind != "evidence_attested"
+        || request["task"] != t.plan.id
+        || request["operation"]["name"] != gate.name
+        || request["principal"].as_str() != policy(events)?.scorer.as_deref()
+        || !request["principal"].is_string()
+    {
+        return fail(4, "配对证据的签署人或任务不匹配");
+    }
+    check_report(t, &serde_json::from_value(request["operation"].clone())?)
+}
+
+pub(super) fn eligible_for_promotion(
+    events: &[Event],
+    task: &Task,
+    accepted: &Event,
+) -> Result<bool> {
+    if task.plan.paired_gate.is_none() {
+        return Ok(true);
+    }
+    let ids: Vec<u64> = serde_json::from_value(accepted.data["evidence"].clone())?;
+    Ok(verdict(events, task, &ids)? == Some(true))
 }
 
 pub(super) fn validate(events: &[Event], t: &Task, op: &Purpose) -> Result<()> {
@@ -93,8 +191,10 @@ pub(super) fn validate(events: &[Event], t: &Task, op: &Purpose) -> Result<()> {
         artifact_sha256,
         environment,
         delivery: d,
+        ..
     } = op
     {
+        check_report(t, op)?;
         if !t.plan.required_evidence.contains(name)
             || !ops::valid_name(environment)
             || !crate::olp::protect::valid_hash(artifact_sha256)

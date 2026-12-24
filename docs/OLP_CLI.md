@@ -7,6 +7,7 @@
 表中的旧脚本名只供迁移时核对。
 按仓库归档约定，`.spec/*.spec.md`、`.fixtures/` 和 `.knowledge/` 只在本地保管。
 执行器、写入与监听的行为合约见 `.spec/task-olp-agent-policy.spec.md`、`.spec/task-olp-production.spec.md` 和 `.spec/task-olp-reliability.spec.md`。
+Octos 多提供方、跨级交付、冻结路径、独占交接与配对实验的行为合约见 `.spec/task-olp-edgepod.spec.md`。
 干净检出无需这些目录。没有历史演化夹具时，测试在自己的临时目录生成合成输入。
 
 [归档、订阅和执行校验指南](OLP_RELIABILITY.md) 包含事务恢复、读者交接、v2 清单、一次性执行、合并核验与发布前复验步骤。
@@ -238,6 +239,7 @@ Markdown 只归档已结案的卡，并保留最近 `--keep` 张。给出 `--kee
 | `olp reader register/status/tail/ack/pause/resume/unregister PATH [NAME]` | `src/olp/reader.rs` | 存储所在机器 |
 | `olp watch subscribe/serve/poll/ack/unsubscribe PATH …` | `src/olp/subscriptions.rs` | 存储所在机器 |
 | `olp resource status [--protect-manifest FILE]` | `src/olp/protect.rs` | 本机 |
+| `olp resource handoff init / refresh / prepare / hold / release` | `src/olp/protect/handoff.rs` | Unix 站点管理者，prepare 在 Hub 运行，详见[交接流程](OLP_RELIABILITY.md#独占资源交接) |
 | `olp exec check/issue/run/status/revoke …` | `src/olp/execution.rs` | 受信执行机 |
 | `olp board inbox <板> [--units] [--json] …` | `olp-inbox.py` | hub |
 | `olp board archive <板> [--keep N] [--keep-hours N] [--if-over-lines N] [--if-over-bytes N] [--protect-manifest FILE] [--dry-run] [--json]` | Rust(`src/olp/archive.rs`),原 `olp-board-archive.py` | hub |

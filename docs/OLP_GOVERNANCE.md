@@ -77,3 +77,11 @@ octoloop task dispatch patch-17 --log "$log"
 签批挑战、签批后的推送和回读使用同一套 Git 环境，只读取仓库配置，忽略调用者的 `PATH`、`GIT_*` 配置覆盖以及系统和用户级 Git 配置。推送地址必须唯一且不含控制字符。请在 Hub 仓库内明确配置远端，避免依赖全局 URL 重写。需要认证时可用 `SSH_AUTH_SOCK` 和 `HOME`，或在仓库内配置可信的凭据助手。普通未要求签批的传输保留原有的认证环境。
 
 若 `pushurl` 与拉取地址不同，签批发布会回读推送地址上的 `refs/heads/task/N`。回读使用仅供当前 Git 进程使用的临时远端，不修改仓库配置。地址被再次重写或无法核对时，推送前即停止。
+
+## Octos 分工与冻结路径
+
+把单元的 `OLP_OCTOS` 设为受信 Octos 二进制的绝对路径才启用登录探测。心跳只上报 `octos auth status` 的安装和登录状态，`active` 须唯一，空结果、歧义和未知状态均不能证明可用。该命令不会推理，录入生产前需单测两个模型端点。在下级 Hub 上为普通单元指定 `--impl octos-deepseek --review octos-kimi`，相应的 `--verified-by m07-octos-kimi` 必须与卡面和 Hub 准入策略相符。`octos-moonshot` 与 `octos-kimi` 是同一身份。`OLP_DENY_AGENTS=octos` 同时禁用两个提供方。普通窗格不能证明这两个模型已登录。Git 复验署名是单元的声明，独立验收仍用受信签名。上级只向集群指定交付目标。
+
+`--avoid gateway/` 和 `--avoid 'path:docs/frozen specs'` 在 Git 接收和发布前按仓库相对路径核对。含空格的路径显式加 `path:`，否则按普通复验说明处理。拒绝绝对路径、上级目录、空段及通配符。冻结范围覆盖文件、子树及其被替换的祖先。Hub 要有 `refs/heads/main` 及共同祖先。检查最终差异和新增提交涉及的路径，包括改后回退、改名及删除。历史过大、差异超过读取上限或核对失败时拒绝交付。Git 路径检查无法证明接口语义保持一致，也不能禁止本地编辑或直接绕过 Hub 的写入。
+
+新增具名签批可采用[配对试验](OLP_SCHEDULING.md#配对试验)。[独占资源交接](OLP_RELIABILITY.md#独占资源交接)和[会话接续](OLP_SESSION.md#octos-工作树会话)由站点分别配置。

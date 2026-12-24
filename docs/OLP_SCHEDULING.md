@@ -94,3 +94,52 @@ octoloop card accept "$card" "已复核本轮交付及两项证据" --log "$log"
 带 `go_once` 的任务在预览和自动拉取中都要求人工核对后手工派单。Hub 将此类任务单列给新版单元，由本机 `OLP_EXEC_LEDGER` 核对。原始首次投递可以交给单元处理尚未消费的票据。已领取、返工或恢复时，须有成功的持久结果或明确撤销记录才允许自动提示。未签发、账本损坏、正在执行、结果未知等情况进入 `remote inbox` 的 `manual_review`。此处不给执行正文和领取命令。配置了 `remote watch --notify` 的单元可收到 `OLP_NOTIFY_KIND=manual_review` 提示。旧客户端不能自动处理这类任务。
 
 对账、调度、提醒与会话恢复都不会调用 `exec run`。未声明的设备动作、外部授权以及已在运行的程序仍需站点单独约束。
+
+## 配对试验
+
+新日志可在初始化时用 `approval init --log "$log" --allowed-signers "$signers" --scorer judge` 固定一个独立判分人。需要至少两个不同公钥和两个具名身份。每行只有一个身份、可选的 `namespaces="octoloop-v1"` 及 OpenSSH 公钥。此模式不接受通配、别名复用、重复密钥或证书授权。判分人只签配对报告，其他人签常规证据、派单或发布。既有信任根不能覆盖，先用新隔离日志验证。
+
+在普通任务计划中加入下列字段，摘要和基线按实际值填写。
+
+```json
+{
+  "required_evidence": ["t1", "t2"],
+  "paired_gate": {
+    "name": "t2",
+    "host": "bench-a",
+    "environment": "baseline-v1",
+    "baseline_head": "1111111111111111111111111111111111111111",
+    "workload_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+}
+```
+
+推送候选提交并回报 `done` 后，独立评测端整理原始记录。`--artifact` 传最多 4096 字节的 JSON 对象，以下为字段示例，数据仅用于说明格式。
+
+```json
+{
+  "version": 1,
+  "card": 1,
+  "attempt_seq": 9,
+  "head": "2222222222222222222222222222222222222222",
+  "baseline_head": "1111111111111111111111111111111111111111",
+  "host": "bench-a",
+  "environment": "baseline-v1",
+  "workload_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "pairs": [
+    {"order":"AB","baseline":{"run_id":"a1","milli_tps":1000,"p95_us":100},"candidate":{"run_id":"b1","milli_tps":1030,"p95_us":105}},
+    {"order":"BA","baseline":{"run_id":"a2","milli_tps":1000,"p95_us":100},"candidate":{"run_id":"b2","milli_tps":1040,"p95_us":101}},
+    {"order":"AB","baseline":{"run_id":"a3","milli_tps":1000,"p95_us":100},"candidate":{"run_id":"b3","milli_tps":1010,"p95_us":104}}
+  ]
+}
+```
+
+```sh
+octoloop approval challenge "$task" --log "$log" --principal judge \
+  --expires-at "$expires_at" --evidence t2 --environment baseline-v1 \
+  --artifact "$report" > t2.request
+```
+
+A 是基线，B 是候选。六个运行编号互异，三对交替，`milli_tps` 为每秒输出 token 数乘 1000，`p95_us` 为预先约定的 P95 延迟微秒数。所有指标用正整数。逐对吞吐均提高，三对提升中位数至少 3%，且每对 P95 都不超过其基线的 105%，才标为通过。每次登记和采认复算签名请求中的原始报告。站点独立核对实机身份、候选、计数、时间窗和原始记录，再用隔离判分密钥签署实际结论。密钥、采样和完整原件留在受信端。合规的负收益报告也应签署，不能伪装成通过。
+
+`card accept` 确认本轮实验交付与证据齐备。任务状态 `experiment_complete=true` 表示可供汇总，`paired_passed` 表示是否达标。后续任务用 `"after_experiments":["trial"]` 等待试验完成，允许采认的负结果。用 `"depends_on":["trial"]` 等待达标，负结果禁止直接发布。两类边均只能指向既有任务，同一条边不能兼用。`wontdo`、缺证据、签名撤销和返工均不解锁汇总。依赖汇总的发布任务仍需列出所有必需的正收益前置项。上级 Hub 要重新核对原始记录并签发绑定上级提交的证据，`relay deliver --ack` 仅传回执。

@@ -49,6 +49,11 @@ pub(super) struct Plan {
     pub required_evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "zero")]
     pub priority: u16,
+    /// A negative, signed experiment may unblock retrospectives only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after_experiments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_gate: Option<approval::paired::Gate>,
 }
 
 impl Plan {
@@ -252,6 +257,9 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                 let mut previous = None;
                 let written = ops::mutate(&log, |events, floor| {
                     Graph::read(&log, events, floor)?.check_parents(&plan)?;
+                    if plan.paired_gate.is_some() {
+                        approval::require_scorer(events)?;
+                    }
                     if events
                         .iter()
                         .any(|e| e.kind == "task_created" && e.data["plan"]["id"] == plan.id)
