@@ -15,33 +15,49 @@ Built around a **dual-loop architecture**—an **Outer Loop** that plans, dispat
 - **Metrics & Self-Evolving Policies**: End-to-end latency & cost metrics (`to_claim`, `to_first_progress`, `work`, `outer_wait`, first-pass rate) plus hot-swappable external policies (`--policy` / Relax JIT `--policy-crate`) with `--samples` and offline `--replay` verification.
 - **Built-In Panoramic Web Dashboard**: Zero-dependency, strictly read-only HTTP/SSE live topology & review timeline UI with HTTP Basic Auth (`octoloop dashboard`).
 
+## Install
+
+Download a [GitHub release](https://github.com/octos-org/octoloop/releases) for macOS ARM64, Linux x86-64 or Linux ARM64. Verify the archive against `SHA256SUMS` and put the extracted `octoloop` executable on `PATH`. For a source installation with Rust 1.85 or newer, use Cargo.
+
+```sh
+cargo install octoloop --locked
+octoloop --version
+octoloop --help
+```
+
+The executable embeds the dashboard, Skill and reference documents. Git, OpenSSH, agent CLIs and pane management tools are needed only for the features that use them. The optional EdgePod deployment adapter has its own prerequisites.
+
 ## Quick Start
 
 ```sh
-# Build
-cargo build --release --locked
+# Install the shared agent instructions for Codex and agy.
+octoloop skill install --agents
 
-# Show all commands
-./target/release/octoloop --help
+# Create a local event log and inspect it.
+printf '%s\n' 'Workspace initialized' | octoloop log note ./board --key first-note
+octoloop log status ./board --json
 
-# Inject OLP_DASHBOARD_AUTH through the service environment first.
+# Supply OLP_DASHBOARD_AUTH through the service environment first.
 test -n "$OLP_DASHBOARD_AUTH" &&
-  ./target/release/octoloop dashboard --log /path/to/log --units-dir /path/to/units
+  octoloop dashboard --log ./board --units-dir /path/to/units
 ```
+
+To build from a checkout, run `cargo build --release --locked` and use `./target/release/octoloop`.
 
 Both `octoloop <command> ...` and `octoloop olp <command> ...` (for drop-in compatibility with `octoscode olp`) are supported.
 
 ## Documentation
 
-- [Architecture & Overall Design](Design/ARCHITECTURE.md) / [Interactive Feature Overview](Design/octoloop-features.html)
-- [CLI Reference](docs/OLP_CLI.md)
-- [Dispatch, attempts and approvals](docs/OLP_GOVERNANCE.md) / [Scheduling and evidence](docs/OLP_SCHEDULING.md)
-- [Session recovery and Rex](docs/OLP_SESSION.md)
-- [Quickstart (English)](docs/OLP_QUICKSTART.en.md) / [快速入门 (中文)](docs/OLP_QUICKSTART.md)
-- [Outer Loop Protocol](docs/OUTER_LOOP_PROTOCOL.md)
-- [External Policies & Relax JIT](docs/OLP_POLICY.md)
-- [2-Tier Federation](docs/OLP_FEDERATION.md)
-- [EdgePod deployment and operator tools (中文)](deploy/edgepod/README.md) — optional Linux roles, SSH client and offline examples
+- [Release process and checksum verification](https://github.com/octos-org/octoloop/blob/main/docs/RELEASE.md)
+- [Architecture & Overall Design](https://github.com/octos-org/octoloop/blob/main/Design/ARCHITECTURE.md) / [Interactive Feature Overview](https://github.com/octos-org/octoloop/blob/main/Design/octoloop-features.html)
+- [CLI Reference](https://github.com/octos-org/octoloop/blob/main/docs/OLP_CLI.md)
+- [Dispatch, attempts and approvals](https://github.com/octos-org/octoloop/blob/main/docs/OLP_GOVERNANCE.md) / [Scheduling and evidence](https://github.com/octos-org/octoloop/blob/main/docs/OLP_SCHEDULING.md)
+- [Session recovery and Rex](https://github.com/octos-org/octoloop/blob/main/docs/OLP_SESSION.md)
+- [Quickstart (English)](https://github.com/octos-org/octoloop/blob/main/docs/OLP_QUICKSTART.en.md) / [快速入门 (中文)](https://github.com/octos-org/octoloop/blob/main/docs/OLP_QUICKSTART.md)
+- [Outer Loop Protocol](https://github.com/octos-org/octoloop/blob/main/docs/OUTER_LOOP_PROTOCOL.md)
+- [External Policies & Relax JIT](https://github.com/octos-org/octoloop/blob/main/docs/OLP_POLICY.md)
+- [2-Tier Federation](https://github.com/octos-org/octoloop/blob/main/docs/OLP_FEDERATION.md)
+- [EdgePod deployment and operator tools (中文)](https://github.com/octos-org/octoloop/blob/main/deploy/edgepod/README.md) — optional Linux roles, SSH client and offline examples
 
 ## License
 

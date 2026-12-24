@@ -18,10 +18,9 @@ fn main() {
     }
     if matches!(args.get(1).map(String::as_str), Some("--version" | "-V")) && args.len() == 2 {
         println!(
-            "octoloop {} ({} {})",
+            "octoloop {}{}",
             env!("CARGO_PKG_VERSION"),
-            env!("OCTOLOOP_GIT_HASH"),
-            env!("OCTOLOOP_GIT_DATE"),
+            env!("OCTOLOOP_REVISION_SUFFIX"),
         );
         return;
     }

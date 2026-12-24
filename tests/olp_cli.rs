@@ -105,6 +105,27 @@ impl Sb {
     }
 }
 
+/// Scenario: A release reports its version without placeholder provenance.
+#[test]
+fn standalone_version_and_help_use_the_installed_program() {
+    let bin = env!("CARGO_BIN_EXE_octoloop");
+    let expected = format!("octoloop {}", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        let out = Command::new(bin).arg(flag).output().unwrap();
+        assert!(out.status.success());
+        let version = stdout(&out);
+        assert_eq!(version.lines().count(), 1);
+        assert!(version.starts_with(&expected));
+        assert!(!version.contains("unknown"));
+    }
+    let out = Command::new(bin).arg("--help").output().unwrap();
+    assert!(out.status.success());
+    let help = stdout(&out);
+    assert!(help.starts_with("octoloop "));
+    assert!(help.contains("octoloop commands --json"));
+    assert!(!help.contains("scripts/olp-*"));
+}
+
 /// Scenario: 列出命令面;未知的组与动作以退出码 2 拒绝
 #[test]
 fn olp_lists_the_command_surface_and_rejects_unknown_words() {
