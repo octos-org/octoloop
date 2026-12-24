@@ -16,6 +16,8 @@ Octos 多提供方、跨级交付、冻结路径、独占交接与配对实验�
 
 [精确会话接续](OLP_SESSION.md) 说明 `session register|list|revoke`、可选的 `--allow-fast-forward` 和 `--rex`、`resume <UUID> [--check --json]` 与 Hub 只读对账。合约见 `.spec/task-olp-session.spec.md` 和 `.spec/task-olp-program-resume.spec.md`。
 
+[Octos 无头执行](OLP_HEADLESS.md) 说明如何登记专用单元、持续领卡、按会话回合恢复、只读回报或复验后推送任务分支。
+
 [任务依赖与验收](OLP_SCHEDULING.md) 说明 `task configure`、`task pull`、`approval challenge --evidence` 和 `manual_review`。合约见 `.spec/task-olp-scheduler.spec.md`。
 
 ## 1. 写入和迁移

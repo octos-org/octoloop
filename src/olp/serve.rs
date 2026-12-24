@@ -177,6 +177,19 @@ fn write(log: &Log, unit: &str, n: u64, mut draft: Draft, attempt: Option<u64>) 
         own_card(events, n, unit)?;
         if matches!(draft.kind.as_str(), "ack" | "progress") {
             cards::bind_attempt(events, n, attempt, &mut draft)?;
+            if events
+                .iter()
+                .rev()
+                .take_while(|e| e.seq > draft.data["attempt_seq"].as_u64().unwrap_or(0))
+                .any(|e| {
+                    e.card == Some(n)
+                        && e.kind == "progress"
+                        && e.data["node"] == "claimed"
+                        && e.data["worker"].is_object()
+                })
+            {
+                return Err("该轮已由无头执行器领取，请通过 worker 对账和交付".into());
+            }
         }
         if let Some(key) = &draft.key {
             if let Some(first) = log
@@ -341,7 +354,7 @@ pub fn run(argv: &[String]) -> i32 {
     let card = |word: &str| word.parse::<u64>().ok().filter(|n| *n > 0);
     match request.as_slice() {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        [cmd @ ("reconcile" | "session-bind" | "session-close")] => {
+        [cmd @ ("reconcile" | "session-bind" | "session-close" | "worker")] => {
             let body = match one_line() {
                 Ok(text) => text,
                 Err(e) => return refuse(&e),

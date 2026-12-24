@@ -74,7 +74,7 @@ impl Group {
         Ok(group)
     }
 
-    pub(super) fn attach(&mut self, cmd: &mut Command) -> io::Result<()> {
+    pub(in crate::olp) fn attach(&mut self, cmd: &mut Command) -> io::Result<()> {
         if !self.alive() {
             return Err(io::Error::other("执行守护进程已退出"));
         }
@@ -97,7 +97,7 @@ impl Group {
         Ok(())
     }
 
-    pub(super) fn alive(&mut self) -> bool {
+    pub(in crate::olp) fn alive(&mut self) -> bool {
         // Keep the leader unreaped so its ID cannot be reused before teardown.
         matches!(self.control.read_exact(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     }

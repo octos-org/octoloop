@@ -38,6 +38,10 @@ const BUNDLE: &[(&str, &[u8])] = &[
         include_bytes!("../../docs/OLP_SESSION.md"),
     ),
     (
+        "docs/OLP_HEADLESS.md",
+        include_bytes!("../../docs/OLP_HEADLESS.md"),
+    ),
+    (
         "docs/OLP_RELIABILITY.md",
         include_bytes!("../../docs/OLP_RELIABILITY.md"),
     ),
@@ -355,7 +359,7 @@ const COMMANDS: &[Entry] = &[
         group: "unit",
         action: None,
         target: Target::Rust(crate::olp::unit::run),
-        help: "单元:register / set-state / status / check / where / receive / heartbeat",
+        help: "单元:register / set-state / set-worker / status / check / where / receive / heartbeat",
     },
     Entry {
         group: "remote",
@@ -415,11 +419,18 @@ const COMMANDS: &[Entry] = &[
         target: Target::Rust(crate::olp::client::watch),
         help: "事件日志:单元值守,有新派卡且 agent 空闲时往窗格发一句固定短句",
     },
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Entry {
+        group: "remote",
+        action: Some("worker"),
+        target: Target::Rust(crate::olp::session::worker::run),
+        help: "无头 Octos 执行器，按派单轮次领卡、续接、复验和交付",
+    },
     Entry {
         group: "remote",
         action: Some("serve-log"),
         target: Target::Rust(crate::olp::serve::run),
-        help: "事件日志:ssh 强制命令,单元只能回执、报进度、读自己的卡",
+        help: "SSH 强制命令，限定单元身份的收件、进度、回执、会话与无头执行器对账",
     },
     Entry {
         group: "remote",
@@ -733,7 +744,7 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         ("repo", Some("connect-local" | "push")) => meta_of(Unit, yes, no),
         ("repo", Some("serve" | "hook" | "local-pack")) => meta_of(Internal, None, no),
         ("remote", Some("serve-log")) => meta_of(Internal, None, no),
-        ("remote", Some("ack" | "progress" | "usage" | "question" | "mirror")) => {
+        ("remote", Some("ack" | "progress" | "usage" | "question" | "mirror" | "worker")) => {
             meta_of(Unit, yes, no)
         }
         ("remote", Some("inbox" | "watch")) => meta_of(Unit, no, no),

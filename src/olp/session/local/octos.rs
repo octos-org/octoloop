@@ -46,13 +46,15 @@ fn config(path: &Path) -> Result<(Value, String)> {
     Ok((value, ops::digest(&bytes)))
 }
 
-fn settings(dir: &Path, profile: &str, family: &str) -> Result<[String; 3]> {
-    let (client, client_hash) = config(&dir.join("client.json"))?;
+pub(in crate::olp::session) fn server_settings(
+    dir: &Path,
+    profile: &str,
+    family: &str,
+) -> Result<[String; 2]> {
     let (server, server_hash) = config(&dir.join("config.json"))?;
     let (data, profile_hash) = config(&dir.join("profiles").join(format!("{profile}.json")))?;
     let llm = &data["config"]["llm"];
-    if client != json!({})
-        || server["appui"]["sessions_in_cwd"] != true
+    if server["appui"]["sessions_in_cwd"] != true
         || data["id"] != profile
         || data["enabled"] != true
         || !data["parent_id"].is_null()
@@ -72,6 +74,15 @@ fn settings(dir: &Path, profile: &str, family: &str) -> Result<[String; 3]> {
             "Octos 需要独立配置、确定的模型提供方和工作树会话，禁止继承或回退",
         );
     }
+    Ok([server_hash, profile_hash])
+}
+
+fn settings(dir: &Path, profile: &str, family: &str) -> Result<[String; 3]> {
+    let (client, client_hash) = config(&dir.join("client.json"))?;
+    if client != json!({}) {
+        return fail(5, "Octos 交互客户端需要独立的空配置");
+    }
+    let [server_hash, profile_hash] = server_settings(dir, profile, family)?;
     Ok([client_hash, server_hash, profile_hash])
 }
 

@@ -3,6 +3,7 @@
 mod authority;
 mod local;
 mod osc7577;
+pub(crate) mod worker;
 use osc7577::Report;
 pub(crate) use osc7577::capture;
 

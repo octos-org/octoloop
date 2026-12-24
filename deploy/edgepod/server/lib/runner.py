@@ -15,7 +15,7 @@ from pathlib import Path
 
 # -I excludes the directory containing this entry point. Only load this release's library.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from site_ops import add_plan, ensure, guarded_file, profile, serve
+from site_ops import add_plan, ensure, guarded_file, headless_args, profile, serve
 
 config, role, action, bus, *argv = sys.argv[1:]
 settings = json.loads(config)
@@ -275,7 +275,7 @@ def show_status():
     print(json.dumps(doc, ensure_ascii=False))
 
 
-def report():
+def report(headless=False):
     if not up:
         sys.exit(2)
     flags = (
@@ -283,9 +283,10 @@ def report():
         if role == "hub"
         else ["--require", "serve,disk,full"]
     )
-    beat = command(
-        olp, "unit", "heartbeat", "--unit", unit, "--nonce", secrets.token_hex(12), *flags
-    )
+    args = headless_args(work, ["heartbeat"]) if headless else [
+        "unit", "heartbeat", "--unit", unit, *flags,
+    ]
+    beat = command(olp, *args, "--nonce", secrets.token_hex(12))
     command(link, "olp-beat", "report", stdin=beat)
     obj = json.loads(beat)
     print(
@@ -461,6 +462,16 @@ def main():
     os.chdir(work)
     if name == "status":
         show_status()
+    elif name == "headless" and role == "hub" and args in (["enable"], ["disable"]):
+        mode = "octos-deepseek" if args == ["enable"] else "off"
+        os.execv(olp, [olp, "unit", "set-worker", child, mode])
+    elif name == "headless" and role == "worker":
+        params = headless_args(work, args)
+        profile(home, settings)
+        if args == ["heartbeat"]:
+            report(headless=True)
+        else:
+            os.execv(olp, [olp, *params])
     elif name == "heartbeat":
         report()
     elif name == "inbox" and up:

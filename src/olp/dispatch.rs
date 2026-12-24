@@ -337,7 +337,7 @@ fn gather_facts(
             .iter()
             .filter(|i| i.partition != Partition::Settled && i.unit.as_deref() == Some(name))
             .count();
-        let missing = if args.skip_health {
+        let missing = if args.skip_health && !record["worker"].is_string() {
             Vec::new()
         } else {
             missing_roles(&record, args)
@@ -683,6 +683,26 @@ fn reviewer_issue(
 }
 
 fn missing_roles(beat: &serde_json::Value, args: &Args) -> Vec<String> {
+    if let Some(mode) = beat["worker"].as_str() {
+        // Only dedicated headless units advertise a verified stdio
+        // profile. This says nothing about an interactive CLI login.
+        let roles = match mode {
+            "report" | "push" => matches!((args.implementer.as_deref(),args.review.as_slice()),
+                (Some(a),[b]) if unit::octos_lane(a) && unit::octos_lane(b)
+                    && unit::canonical_agent(a)!=unit::canonical_agent(b)),
+            "octos-deepseek" | "octos-kimi" => {
+                if let Err(why) = unit::check_roles(Some(mode), &[]) {
+                    return vec![why];
+                }
+                args.implementer.is_none() && args.review.is_empty()
+            }
+            _ => false,
+        };
+        if !roles || args.pane.is_some() || args.resource.is_some() || args.board.is_some() {
+            return vec![format!("当前卡不适用于 {mode} 无头单元")];
+        }
+        return Vec::new();
+    }
     let mut missing = if args.allow_reviewers {
         Vec::new()
     } else {
@@ -1013,6 +1033,9 @@ fn on_board(args: &Args, raw_body: &str) -> i32 {
             number
         }
         None => {
+            if unit::registered_worker(target).is_some() {
+                return fail(1, "无头单元只能使用事件日志".into());
+            }
             if !args.skip_health {
                 let why = match unit::health(target, args.stale_after) {
                     None => Some(format!("olp-unit: 单元未登记: {target}")),
@@ -1021,6 +1044,9 @@ fn on_board(args: &Args, raw_body: &str) -> i32 {
                         unit::state_zh(h.state),
                         h.reasons.join(";")
                     )),
+                    Some(h) if h.beat.as_ref().is_some_and(|b| b["worker"].is_string()) => {
+                        Some("无头单元只能使用事件日志".into())
+                    }
                     Some(h)
                         if args.implementer.as_deref().is_some_and(unit::octos_lane)
                             || args.review.iter().any(|v| unit::octos_lane(v)) =>
@@ -1500,7 +1526,15 @@ fn submit(
             return Err("task/ 键保留给 task dispatch".into());
         }
         super::task::schedule::capacity(events, mode)?;
-        if !args.skip_health {
+        if args.skip_health {
+            if let Some(mode) = unit::registered_worker(target) {
+                let missing = missing_roles(&json!({"worker":mode}), args);
+                if !missing.is_empty() {
+                    return Err(missing.join("、"));
+                }
+                data["worker"] = json!(mode);
+            }
+        } else {
             let Some(health) = unit::health(target, args.stale_after) else {
                 return Err(format!("单元 {target} 现在不能接卡:单元未登记"));
             };
@@ -1526,6 +1560,12 @@ fn submit(
                 health.beat.as_ref().unwrap_or(&serde_json::Value::Null),
                 args,
             );
+            if let Some(worker) = health.beat.as_ref().and_then(|b| b["worker"].as_str()) {
+                if !missing.is_empty() {
+                    return Err(missing.join("、"));
+                }
+                data["worker"] = json!(worker);
+            }
             if !missing.is_empty() {
                 if args.implementer.as_deref().is_some_and(unit::octos_lane) {
                     return Err(format!(
@@ -1538,6 +1578,9 @@ fn submit(
                     missing.join("、")
                 ));
             }
+        }
+        if data["worker"].is_string() && task.is_some_and(|t| !t.plan.go_once.is_empty()) {
+            return Err("无头单元不领取 GO_ONCE 任务".into());
         }
         let mut scan = super::cards::scan(events);
         if let Some(original) = args.verify_of {

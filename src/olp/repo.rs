@@ -386,9 +386,9 @@ pub(super) fn frozen_paths(sent: &Event) -> Result<Vec<String>, String> {
 
 /// One read of the blackboard for a card. `Err` when it cannot be read:
 /// the caller refuses rather than guess.
-fn read_card(board: &Path, number: u64) -> Result<Card, String> {
+fn read_card(board: &Path, number: u64, head: &str) -> Result<Card, String> {
     if board.is_dir() {
-        let events = Log::at(board).read().map_err(|e| e.to_string())?;
+        let (events, floor, _) = Log::at(board).snapshot().map_err(|e| e.to_string())?;
         if events
             .iter()
             .any(|e| e.card == Some(number) && e.kind == "voided")
@@ -398,12 +398,27 @@ fn read_card(board: &Path, number: u64) -> Result<Card, String> {
         if super::cards::unit_of(&events, number).is_some() {
             super::cards::check_attempt(&events, number, push_attempt()?)?;
         }
-        let avoid = events
+        let dispatch = events
             .iter()
-            .find(|e| e.card == Some(number) && e.kind == "dispatched")
-            .map(frozen_paths)
-            .transpose()?
-            .unwrap_or_default();
+            .find(|e| e.card == Some(number) && e.kind == "dispatched");
+        if let Some(d) = dispatch.filter(|d| !d.data["worker"].is_null()) {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            super::session::worker::authorize_push(
+                board,
+                &events,
+                &floor,
+                d,
+                head,
+                verified_by(head).as_deref(),
+            )
+            .map_err(|e| e.1)?;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                let _ = (d, floor, head);
+                return Err("本平台不支持无头卡推送".into());
+            }
+        }
+        let avoid = dispatch.map(frozen_paths).transpose()?.unwrap_or_default();
         let scan = super::cards::scan(&events);
         return Ok(scan.entries.get(&number).map(|entry| {
             let review = (!entry.review.is_empty()).then(|| entry.review.clone());
@@ -584,7 +599,7 @@ fn pre_receive() -> i32 {
             unit: assigned,
             review: required,
             avoid,
-        } = match read_card(&board, n) {
+        } = match read_card(&board, n, new) {
             Err(why) => {
                 errors.push(format!(
                     "{reference}:读不了黑板 {}({why}),无法核对派单与复验方",

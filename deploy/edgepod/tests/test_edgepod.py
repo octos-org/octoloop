@@ -45,6 +45,29 @@ class PrivateDirectory(unittest.TestCase):
 
 
 class ClientTests(PrivateDirectory):
+    def test_headless_operator_routes_and_long_session(self):
+        from unittest.mock import patch
+
+        main = CLIENT["main"]
+        sent = []
+        with patch.dict(
+            main.__globals__,
+            {
+                "read_config": lambda path: {},
+                "connect": lambda cfg, commands, **options: sent.append((commands, options)),
+            },
+        ):
+            for mode in ("enable", "disable", "heartbeat", "--follow"):
+                main(["headless", mode])
+            with self.assertRaises(SystemExit):
+                main(["headless", "--delivery", "push"])
+        self.assertEqual(sent, [
+            ([["hub", "headless", "enable"]], {}),
+            ([["hub", "headless", "disable"]], {}),
+            ([["worker", "headless", "heartbeat"], ["hub", "heartbeat"]], {}),
+            ([["worker", "headless", "--follow"]], {"read": True}),
+        ])
+
     def test_help_needs_no_site_or_ssh(self):
         f = self.path / "unconfigured"
         self.assertFalse(f.exists())
@@ -210,6 +233,8 @@ class ServerTests(PrivateDirectory):
             llm["primary"]["route"]["base_url"], f"http://{model['ipv4']}:{model['port']}/v1"
         )
         self.assertEqual(llm["fallbacks"], [])
+        self.assertEqual(json.loads(data)["config"]["env_vars"],
+                         {"EDGEPOD_LOCAL_INFERENCE": "local-endpoint-no-auth"})
         self.assertEqual(profile(self.path, SITE), p)
         new = copy.deepcopy(SITE)
         new["inference"]["port"] += 1
@@ -218,6 +243,28 @@ class ServerTests(PrivateDirectory):
         with self.assertRaises(SystemExit):
             profile(self.path, {**SITE, "deny_agents": ["octos-deepseek"]})
         self.assertEqual(file.read_bytes(), data)
+        old = json.loads(data)
+        del old["config"]["env_vars"]
+        legacy = json.dumps(old, indent=2) + "\n"
+        file.write_text(legacy)
+        profile(self.path, SITE)
+        self.assertEqual(file.read_text(), legacy)
+
+    def test_headless_site_cannot_select_another_profile_repo_or_push(self):
+        command = OPS["headless_args"]
+        flags = ["--once", "--max-turns", "2", "--card", "7", "--timeout", "600"]
+        fixed = ["remote", "worker", "--delivery", "report", "--report-as",
+                 "octos-deepseek", "--repo", str(self.path), "--json"]
+        self.assertEqual(command(self.path, flags), fixed + flags)
+        self.assertEqual(command(self.path, ["heartbeat"]), fixed + ["--heartbeat"])
+        for args in (
+            [], ["enable"], ["--once", "--delivery", "push"], ["--once", "--repo", "/"],
+            ["--once", "--report-as", "octos-kimi"], ["heartbeat", "--card", "5"],
+            ["--follow", "--timeout"], ["--dry-run", "--card", "0"],
+            ["--once", "--card", "1", "--card", "2"], ["--once", "--max-turns", "bad"],
+        ):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                command(self.path, args)
 
     def test_plan_rejects_oversize_busy_and_unsafe_inputs(self):
         log = self.path / "log"
@@ -282,7 +329,7 @@ class ServerTests(PrivateDirectory):
 @unittest.skipUnless(LINUX, "SO_PEERCRED and abstract sockets require Linux")
 class TransportTests(PrivateDirectory):
     @contextlib.contextmanager
-    def channel(self, expected):
+    def channel(self, expected, *, native=None):
         bus = "fixture-" + secrets.token_hex(16)
         exe = self.path / "handler"
         exe.write_text(
@@ -304,10 +351,12 @@ class TransportTests(PrivateDirectory):
                 bus,
                 expected,
                 "worker-a",
-                exe,
+                str(Path(OLP).resolve()) if native else exe,
                 "fixture-log",
                 "fixture-repo",
             ],
+            env=native,
+            cwd=self.path,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
         )
@@ -335,6 +384,56 @@ class TransportTests(PrivateDirectory):
             timeout=10,
             env={"EDGEPOD_CHANNEL": bus, "EDGEPOD_PEER": peer or user},
         )
+
+    @unittest.skipUnless(OLP, "set OCTOLOOP_TEST_BINARY to exercise the log channel")
+    def test_native_worker_reconnects_through_a_new_private_channel(self):
+        uid = pwd.getpwuid(os.geteuid()).pw_name
+        hub = self.path / "hub"
+        worker = self.path / "unit"
+        hub.mkdir()
+        worker.mkdir()
+        binary = str(Path(OLP).resolve())
+        log = self.path / "fixture-log"
+        log.mkdir()
+        site = {"HOME": str(hub), "PATH": "/usr/bin:/bin", "OLP_STORE": "log"}
+
+        def run(env, *args, body=""):
+            result = subprocess.run(
+                [binary, *args], cwd=self.path, capture_output=True, env=env,
+                input=body, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        run(site, "unit", "register", "worker-a", "--hostname", "test-worker", "--mac",
+            "aa:bb:cc:dd:ee:02", "--worker", "octos-deepseek")
+        run(site, "card", "dispatch", "worker-a", "--title", "trial", "--log", log,
+            "--skip-health", body="local test")
+        OPS["profile"](worker, SITE)
+        tools = worker / "bin"
+        tools.mkdir()
+        for src, name in (
+            (ROOT / "server/bin/olp-link", "olp-link"),
+            (ROOT.parents[1] / "tests/support/worker_peer.py", "octos"),
+        ):
+            path = tools / name
+            path.write_text("#!" + sys.executable + " -I\n" + src.read_text().split("\n", 1)[1])
+            path.chmod(0o700)
+        (worker / "control").write_text("checkpoint")
+        for expected in ("checkpoint", "done", "idle"):
+            with self.channel(uid, native=site) as bus:
+                env = {
+                    **site, "HOME": str(worker), "PATH": f"{tools}:/usr/bin:/bin",
+                    "EDGEPOD_CHANNEL": bus, "EDGEPOD_PEER": uid, "OLP_HUB": "olp-log",
+                    "OLP_UNIT_ID": "worker-a", "OLP_SSH": str(tools / "olp-link"),
+                }
+                result = run(env, "remote", "worker", "--delivery", "report",
+                             "--report-as", "octos-deepseek", "--max-turns", "1", "--json")
+                self.assertEqual(json.loads(result)["status"], expected)
+        calls = [json.loads(s) for s in (worker / "calls").read_text().splitlines()]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["sid"], calls[1]["sid"])
+        self.assertFalse((worker / "fixture-log").exists())
 
     def test_three_scoped_handlers_and_framed_stdin(self):
         with self.channel(pwd.getpwuid(os.geteuid()).pw_name) as bus:

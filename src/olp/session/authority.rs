@@ -344,6 +344,9 @@ pub(super) fn handle(path: &Path, owner: Option<&str>, req: Request) -> Result<V
 }
 
 pub(in crate::olp) fn remote(path: &Path, owner: &str, cmd: &str, body: &str) -> Result<Value> {
+    if cmd == "worker" {
+        return super::worker::remote(path, owner, body);
+    }
     let req: Request = serde_json::from_str(body).map_err(|_| Fault(3, "无效的会话请求".into()))?;
     if req.command() != cmd {
         return fail(3, "该接口不接受此操作");

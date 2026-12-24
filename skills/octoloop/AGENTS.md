@@ -27,6 +27,7 @@ OctoLoop = OLP(Outer-Loop Protocol,协议名,当前 olp/v3)之上的产品化封
 | 核对派单、返工轮次与签批 | `docs/OLP_GOVERNANCE.md` | `octoloop remote inbox`、`octoloop approval` |
 | 检查任务依赖、验收证据与待人工核对项 | `docs/OLP_SCHEDULING.md` | `octoloop task status` |
 | 续接已登记的会话或核对 Rex 恢复条件 | `docs/OLP_SESSION.md` | `octoloop resume <UUID> --check --json` |
+| 在已登记的专用单元用 Octos 无头领卡或续跑 | `docs/OLP_HEADLESS.md` | `octoloop remote worker --help` |
 | 单机第一次上手、装依赖、冒烟 | `docs/OLP_QUICKSTART.md`(英文 `docs/OLP_QUICKSTART.en.md`) | `octoloop init` |
 | 单机当外环:派单、观测、复验、代推 | `docs/OLP_OUTER_BOOT.md`,纪律与定式见 `docs/OUTER_LOOP_PROTOCOL.md` | `octoloop duty`、`octoloop board watch`、`octoloop board append` |
 | 在单元上组织实现与对抗复验 | 本文件 unit 模式;协议附录 C | `herdr agent start`、`octoloop repo push` |

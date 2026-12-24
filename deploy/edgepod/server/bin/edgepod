@@ -205,7 +205,7 @@ def main(argv):
         return 0
     if len(argv) < 2 or argv[0] not in USERS or not re.fullmatch("[-a-z0-9]+", argv[1]):
         sys.exit(
-            "usage: edgepod control|hub|worker status|init|olp|plan|inbox|heartbeat|chat|tui|git ..."
+            "usage: edgepod control|hub|worker status|init|olp|plan|inbox|heartbeat|headless|chat|tui|git ..."
         )
     role, *args = argv
     # Only adjacent roles get a channel. No RPC endpoint for standalone inference.
