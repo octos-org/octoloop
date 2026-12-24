@@ -1,0 +1,26 @@
+{
+  "id": "base-dp8",
+  "unit": "sim-bench",
+  "title": "复现 DP8+EP8 冷基线",
+  "body": "仅限隔离演练。同一机器八卡，采用相同负载和采样口径，补 32K 单请求。不得用 TP8 数据代替两组 TP4。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "resource": {
+    "id": "fixture-bench-8",
+    "generation": 2
+  },
+  "go_once": [
+    "fixture-dp8"
+  ],
+  "depends_on": [
+    "base-tp4"
+  ],
+  "required_evidence": [
+    "baseline",
+    "cleanup"
+  ]
+}

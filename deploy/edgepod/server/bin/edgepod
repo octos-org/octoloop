@@ -1,0 +1,248 @@
+#!/usr/bin/python3 -I
+"""Linux operator entry point. Launch only transient, non-login roles as systemd units."""
+
+import ipaddress
+import json
+import os
+import re
+import secrets
+import select
+import signal
+import stat
+import subprocess as sp
+import sys
+from pathlib import Path
+
+RELEASE = Path(__file__).resolve().parent.parent
+CONFIG = Path("/etc/octoloop/edgepod.json")
+USERS = {"control": "olp-control", "hub": "olp-edge", "worker": "olp-worker"}
+PARENT = {"hub": "control", "worker": "hub"}
+PROTECTED = (
+    "/run/docker.sock",
+    "/run/containerd",
+    "/run/credentials",
+    "/run/dbus",
+    "/run/systemd/private",
+    "/etc/ssh",
+)
+
+
+def distinct(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate field")
+    return dict(pairs)
+
+
+def validate(site):
+    def require(ok, label):
+        if not ok:
+            raise ValueError("invalid " + label)
+
+    def name(s):
+        return isinstance(s, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,31}", s)
+
+    def port(n):
+        return type(n) is int and 1 <= n <= 65535
+
+    require(
+        isinstance(site, dict)
+        and set(site)
+        == {"cluster_unit", "worker_unit", "deny_agents", "inaccessible_paths", "inference"},
+        "site fields",
+    )
+    require(
+        name(site["cluster_unit"])
+        and name(site["worker_unit"])
+        and site["cluster_unit"] != site["worker_unit"],
+        "unit identifier",
+    )
+    denied = site["deny_agents"]
+    require(isinstance(denied, list) and all(name(s) for s in denied), "deny_agents")
+    paths = site["inaccessible_paths"]
+    require(isinstance(paths, list), "inaccessible_paths")
+    for p in paths:
+        require(
+            isinstance(p, str)
+            and re.fullmatch(r"(/[A-Za-z0-9._-]+)+", p)
+            and not set(p.split("/")) & {".", ".."},
+            "protected path",
+        )
+    model = site["inference"]
+    require(
+        isinstance(model, dict) and set(model) == {"ipv4", "port", "probe_ports", "label", "model"},
+        "inference fields",
+    )
+    require(isinstance(model["ipv4"], str), "inference address")
+    addr = ipaddress.IPv4Address(model["ipv4"])
+    require(
+        str(addr) == model["ipv4"]
+        and any(
+            addr in ipaddress.IPv4Network(net)
+            for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+        ),
+        "private inference address",
+    )
+    require(
+        port(model["port"])
+        and isinstance(model["probe_ports"], list)
+        and all(port(n) for n in model["probe_ports"]),
+        "inference ports",
+    )
+    for key, pattern in (
+        ("label", r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"),
+        ("model", r"[A-Za-z0-9][A-Za-z0-9._+:/-]{0,191}"),
+    ):
+        require(isinstance(model[key], str) and re.fullmatch(pattern, model[key]), key)
+    return site
+
+
+def read_site(path):
+    # No CLI or environment override for privileged launches.
+    for directory in path.parents:
+        meta = directory.lstat()
+        if not stat.S_ISDIR(meta.st_mode) or meta.st_uid or meta.st_mode & 0o022:
+            raise ValueError("untrusted configuration directory")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        meta = os.fstat(fd)
+        if (
+            not stat.S_ISREG(meta.st_mode)
+            or meta.st_uid
+            or meta.st_nlink != 1
+            or meta.st_mode & 0o077
+            or meta.st_size > 16384
+        ):
+            raise ValueError("invalid owner or permissions")
+        return validate(json.loads(f.read(16385), object_pairs_hook=distinct))
+
+
+def launch(site, r, params, tty=False):
+    u = USERS[r]
+    protected = (*PROTECTED, *site["inaccessible_paths"])
+    # The worker does not open the root configuration. Use one validated
+    # non-secret snapshot for allowlisting, probes and model selection.
+    settings = {k: site[k] for k in ("cluster_unit", "worker_unit", "deny_agents")}
+    if r == "worker":
+        settings["inference"] = site["inference"]
+    props = [
+        "DynamicUser=yes",
+        "User=" + u,
+        "StateDirectory=" + u + (" olp-project" if r == "worker" else ""),
+        "StateDirectoryMode=0700",
+        "UMask=0077",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "PrivateIPC=yes",
+        "NoNewPrivileges=yes",
+        "ProtectProc=invisible",
+        "ProtectControlGroups=yes",
+        "ProtectKernelLogs=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "LockPersonality=yes",
+        "RestrictSUIDSGID=yes",
+        "RestrictRealtime=yes",
+        "CapabilityBoundingSet=",
+        "SystemCallArchitectures=native",
+        "InaccessiblePaths=" + " ".join("-" + p for p in protected),
+        "TasksMax=192",
+        "CPUQuota=400%",
+        "MemoryMax=6G",
+        "MemorySwapMax=0",
+        "LimitCORE=0",
+        "RuntimeMaxSec=12h",
+        "TimeoutStopSec=15s",
+        "KillMode=control-group",
+        "IPAddressDeny=any",
+        "SocketBindDeny=any",
+    ]
+    if r == "worker" and params[0] != "serve":
+        props += [
+            "RestrictAddressFamilies=AF_UNIX AF_INET",
+            "IPAddressAllow=" + site["inference"]["ipv4"] + "/32",
+            "TemporaryFileSystem=/srv:ro",
+            "BindPaths=/var/lib/private/olp-project:/srv/edgepod",
+        ]
+    else:
+        props += ["RestrictAddressFamilies=AF_UNIX"]
+    args = [
+        "/usr/bin/systemd-run",
+        "--quiet",
+        "--wait",
+        "--collect",
+        "--service-type=exec",
+        "--pty" if tty else "--pipe",
+    ]
+    for item in props:
+        args.extend(["-p", item])
+    return args + [
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "-B",
+        str(RELEASE / "lib" / "runner.py"),
+        json.dumps(settings, separators=(",", ":")),
+        r,
+        *params,
+    ]
+
+
+def main(argv):
+    if os.geteuid() != 0:
+        sys.exit("Use sudo -n for this launcher only.")
+    os.umask(0o077)
+    os.chdir("/")
+    os.environ.clear()
+    os.environ.update(PATH="/usr/sbin:/usr/bin:/sbin:/bin", LANG="C.UTF-8")
+    try:
+        site = read_site(CONFIG)
+    except (OSError, ValueError, RecursionError):
+        sys.exit("Invalid site configuration. Check /etc/octoloop/edgepod.json and permissions.")
+    if argv == ["check-config"]:
+        print("Site configuration OK")
+        return 0
+    if len(argv) < 2 or argv[0] not in USERS or not re.fullmatch("[-a-z0-9]+", argv[1]):
+        sys.exit(
+            "usage: edgepod control|hub|worker status|init|olp|plan|inbox|heartbeat|chat|tui|git ..."
+        )
+    role, *args = argv
+    # Only adjacent roles get a channel. No RPC endpoint for standalone inference.
+    peer = None
+    bus = "-"
+
+    def stop(*unused):
+        raise SystemExit(130)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)
+    try:
+        if role in PARENT and args[0] not in ("chat", "tui", "threads", "endpoints", "plan"):
+            bus = "olp-" + secrets.token_hex(16)
+            peer = sp.Popen(
+                launch(site, PARENT[role], ["serve", bus, USERS[role]]),
+                stdin=sp.PIPE,
+                stdout=sp.PIPE,
+            )
+            if not select.select([peer.stdout], [], [], 16)[0] or peer.stdout.readline() != b"OK\n":
+                sys.exit("Upstream OctoLoop handler unavailable.")
+        tty = (
+            sys.stdin.isatty()
+            and sys.stdout.isatty()
+            and (
+                args[0] == "tui"
+                or (
+                    args[:2] == ["olp", "resume"] and "--check" not in args and "--help" not in args
+                )
+            )
+        )
+        return sp.call(launch(site, role, ["run", bus, *args], tty))
+    finally:
+        if peer:
+            peer.stdin.close()
+            peer.wait(timeout=20)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,20 @@
+{
+  "id": "inventory",
+  "unit": "sim-dev",
+  "title": "核对评测授权与八卡环境",
+  "body": "仅限隔离演练。仅接受运维方提供的清单。确认隔离账户、联邦链路、模型版本、独占窗口、GPU UUID 与拓扑，登记压测止损和退出条件。未确认则挂起。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "required_evidence": [
+    "inventory",
+    "maintenance"
+  ],
+  "impl": "octos-deepseek",
+  "review": [
+    "octos-kimi"
+  ]
+}

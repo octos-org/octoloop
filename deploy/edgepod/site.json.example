@@ -1,0 +1,13 @@
+{
+  "cluster_unit": "cluster-a",
+  "worker_unit": "worker-a",
+  "deny_agents": [],
+  "inaccessible_paths": ["/mnt/private-data"],
+  "inference": {
+    "ipv4": "192.0.2.10",
+    "port": 8080,
+    "probe_ports": [],
+    "label": "example",
+    "model": "deepseek-example"
+  }
+}

@@ -1,0 +1,9 @@
+# Local configuration, secrets, generated artifacts and interpreter caches.
+client.json
+site.json
+edgepod.json
+*.key
+*.pem
+__pycache__/
+*.py[cod]
+.ruff_cache/

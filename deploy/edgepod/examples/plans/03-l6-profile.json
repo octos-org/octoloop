@@ -1,0 +1,26 @@
+{
+  "id": "l6-profile",
+  "unit": "sim-bench",
+  "title": "L6 定位主要瓶颈",
+  "body": "仅限隔离演练。记录同机通信路径、算子及分位延迟。采集剖析单独运行，剖析结果不计入基线。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "resource": {
+    "id": "fixture-bench-8",
+    "generation": 3
+  },
+  "go_once": [
+    "fixture-l6-profile"
+  ],
+  "depends_on": [
+    "base-dp8"
+  ],
+  "required_evidence": [
+    "profile",
+    "cleanup"
+  ]
+}

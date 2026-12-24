@@ -1,0 +1,23 @@
+{
+  "id": "l6-freeze",
+  "unit": "sim-dev",
+  "title": "L6 版本固化",
+  "body": "仅限隔离演练。人工核对同机增益、冷启、回退点和版本，完成发布授权与实际默认配置验证，记录固化里程碑。",
+  "requires_human_approval": true,
+  "avoid": [
+    "gateway/",
+    "upstream-baseline/",
+    "bench/trusted/"
+  ],
+  "depends_on": [
+    "l6-combined",
+    "l6-trial"
+  ],
+  "required_evidence": [
+    "milestone"
+  ],
+  "impl": "octos-deepseek",
+  "review": [
+    "octos-kimi"
+  ]
+}

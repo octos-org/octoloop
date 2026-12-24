@@ -41,6 +41,7 @@ Both `octoloop <command> ...` and `octoloop olp <command> ...` (for drop-in comp
 - [Outer Loop Protocol](docs/OUTER_LOOP_PROTOCOL.md)
 - [External Policies & Relax JIT](docs/OLP_POLICY.md)
 - [2-Tier Federation](docs/OLP_FEDERATION.md)
+- [EdgePod deployment and operator tools (中文)](deploy/edgepod/README.md) — optional Linux roles, SSH client and offline examples
 
 ## License
 
