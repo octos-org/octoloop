@@ -10,7 +10,7 @@
 
 相邻两级用临时 Linux Unix 域套接字通信。双方核对 `SO_PEERCRED`，通道只转交日志协议、Git 服务和心跳接收。操作端的 `olp`、`git` 透传以对应角色权限运行，面向受信运维人员。不要把操作端权限授予模型。
 
-当前模板使用 `octos-deepseek`，没有 Kimi 凭据或自动回退。`chat` 支持单次无头推理，`tui` 使用 Octoscode 和 `octos serve --stdio`。自动接卡、建窗、独立复验和 GPU 执行授权都要单独配置。`herdr` 可供窗格巡检使用，单次 `chat` 不依赖常驻 herdr。空闲时 `serve`、`full` 检查或心跳时效可能阻止派单。收到模型答复并不能证明单元可派单。
+当前模板使用 `octos-deepseek`，没有 Kimi 凭据或自动回退。`chat` 支持单次无头推理，`tui` 使用 Octoscode 和 `octos serve --stdio`。`headless` 可自动领卡、生成只读报告并回执，无需 herdr。代码推送、独立复验和 GPU 操作均未向这个单模型入口开放。
 
 ## 已有站点的操作端
 
@@ -37,6 +37,28 @@ fi
 ```
 
 `check-config` 只校验本机字段。连接时先核对远端账户、`current` 的实际目标和二进制摘要，任一不符返回 35。`status` 还核对三角色版本与 Skill、两层 Git 钩子、黑板绑定和日志读者。`endpoints` 只查询 `/v1/models`。`heartbeat` 会写入两级心跳，`probe` 与 `chat` 都会发起真实推理。请勿在提示词中输入密钥或敏感数据，Octos 的本机启动参数中会出现提示词。
+
+### 无头只读报告
+
+先升级操作端、两个 Hub 和 worker 的二进制及配套脚本，确认普通 `probe` 能连到预期的模型，并排空旧的交互任务。配置变更由操作员明确执行，旧卡不会转成无头任务。
+
+```sh
+./octoloop-edgepod headless enable
+./octoloop-edgepod headless heartbeat
+./octoloop-edgepod status --json
+```
+
+在下级 Hub 派一张不带 `--pane`、`--impl`、`--review`、资源或一次性票据的卡。执行器只读取隔离仓库已提交的 HEAD。用服务端返回的卡号替换示例中的 7。
+
+```sh
+./octoloop-edgepod headless --dry-run --card 7
+./octoloop-edgepod headless --once --card 7 --max-turns 1
+./octoloop-edgepod headless --follow
+```
+
+`--follow` 在前台值守，空闲时自动更新下级 Hub 的单元心跳。通知上级集群仍用 `headless heartbeat`，不要混用普通窗格心跳。SSH 断线或站点的 12 小时运行上限中断进程后，在同一版本、账户和目录重跑原命令。检查点仅续接已确认的回合。遇到未知结果先按[恢复说明](../../docs/OLP_HEADLESS.md)对账。停用时先停止值守，再执行 `./octoloop-edgepod headless disable`，重新上报普通心跳。
+
+新建配置会给独立的 Octos profile 提供本地端点的无认证标记。升级时保留已有 profile 的原始内容。若旧配置只依赖进程环境，切换到隔离 profile 环境的 Octos 版本前，先在没有活动任务时由运维核对并更新配置，完成一次真实推理验证。握手检查不验证模型可用性。
 
 ### 计划与会话
 

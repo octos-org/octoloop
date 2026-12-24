@@ -1,6 +1,6 @@
 //! A private, immutable locator. It is never authority to start a program.
 //! Its exact bytes must match a live binding at the hub.
-mod octos;
+pub(super) mod octos;
 use super::{Provider, Stub};
 use crate::olp::ops::{self, Fault, Result, fail};
 use fs2::FileExt;
@@ -18,7 +18,7 @@ const SAFE: OFlags = OFlags::NOFOLLOW
     .union(OFlags::CLOEXEC)
     .union(OFlags::NONBLOCK);
 
-fn home() -> Result<PathBuf> {
+pub(super) fn home() -> Result<PathBuf> {
     let path = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -26,7 +26,7 @@ fn home() -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
-fn private(file: &File, dir: bool) -> Result<()> {
+pub(super) fn private(file: &File, dir: bool) -> Result<()> {
     let m = file.metadata()?;
     let ok = if dir {
         m.is_dir() && m.mode() & 0o7777 == 0o700
@@ -272,7 +272,7 @@ fn git_head(cwd: &Path, allow_fast_forward: bool) -> Result<(String, Option<Stri
 
 /// Only fixed program names, independent of the locator. Changing the
 /// executable, even during a routine upgrade, needs a fresh registration.
-fn program(name: &str, cwd: &Path) -> Result<(PathBuf, String)> {
+pub(super) fn program_file(name: &str, cwd: &Path) -> Result<(PathBuf, File)> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path).filter(|p| p.is_absolute()) {
         let candidate = dir.join(name);
@@ -280,7 +280,7 @@ fn program(name: &str, cwd: &Path) -> Result<(PathBuf, String)> {
             continue;
         }
         let binary = candidate.canonicalize()?;
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&binary)?;
@@ -295,11 +295,20 @@ fn program(name: &str, cwd: &Path) -> Result<(PathBuf, String)> {
         {
             return fail(5, "Agent 安装位置、所有者或权限不可信");
         }
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)?;
-        return Ok((binary, format!("{:x}", hash.finalize())));
+        return Ok((binary, file));
     }
     fail(5, "找不到受支持的 Agent 安装")
+}
+
+pub(super) fn program_hash(file: &mut File) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(file, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn program(name: &str, cwd: &Path) -> Result<(PathBuf, String)> {
+    let (path, mut file) = program_file(name, cwd)?;
+    Ok((path, program_hash(&mut file)?))
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]

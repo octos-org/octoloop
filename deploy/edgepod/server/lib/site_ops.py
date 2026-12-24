@@ -127,9 +127,11 @@ def profile(home, settings):
     saved = data / "profiles" / (p + ".json")
     now = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
     created = updated = now
+    legacy_profile = False
     if saved.exists() and not saved.is_symlink():
         # Preserve a prior release's timestamps without accepting routing changes.
         prev = json.loads(read_owned(saved))
+        legacy_profile = "env_vars" not in prev.get("config", {})
         created, updated = prev["created_at"], prev["updated_at"]
         if not all(isinstance(v, str) and v for v in (created, updated)):
             sys.exit("Invalid Octos profile timestamps.")
@@ -141,6 +143,10 @@ def profile(home, settings):
         "created_at": created,
         "updated_at": updated,
     }
+    # Octos 2.1 isolates non-main profiles from the server environment.
+    # Preserve the exact bytes of previously installed rc.1 profiles.
+    if not legacy_profile:
+        model["config"]["env_vars"] = {"EDGEPOD_LOCAL_INFERENCE": "local-endpoint-no-auth"}
     for f, v in [
         (data / "client.json", {}),
         (data / "config.json", {"appui": {"sessions_in_cwd": True}}),
@@ -148,6 +154,27 @@ def profile(home, settings):
     ]:
         guarded_file(f, json.dumps(v, indent=2) + "\n")
     return data
+
+
+def headless_args(work, args):
+    """Expose only the site's dedicated, read-only DeepSeek lane."""
+    fixed = [
+        "remote", "worker", "--delivery", "report", "--report-as", "octos-deepseek",
+        "--repo", str(work), "--json",
+    ]
+    if args == ["heartbeat"]:
+        return fixed + ["--heartbeat"]
+    if not args or args[0] not in ("--once", "--follow", "--dry-run"):
+        sys.exit("choose --once, --follow or --dry-run")
+    seen = set()
+    for index in range(1, len(args), 2):
+        flag = args[index]
+        if flag not in ("--card", "--max-turns", "--timeout") or flag in seen:
+            sys.exit("unexpected worker option")
+        if index + 1 >= len(args) or not re.fullmatch("[1-9][0-9]{0,19}", args[index + 1]):
+            sys.exit("expected a positive integer")
+        seen.add(flag)
+    return fixed + args
 
 
 def add_plan(olp, log, content, *, preview):

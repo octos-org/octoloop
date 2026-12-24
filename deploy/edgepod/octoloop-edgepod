@@ -17,6 +17,9 @@ USAGE = """octoloop-edgepod [--config FILE] COMMAND
   offline-check             Run local examples in temporary workspaces
   status [--json]           Check both Hubs, the worker and release identity
   heartbeat                 Report worker and cluster health once
+  headless enable|disable   Configure the Hub's read-only DeepSeek unit
+  headless heartbeat        Probe stdio and send both headless and cluster health
+  headless --dry-run|--once|--follow [--card N] [--max-turns N] [--timeout SEC]
   doctor                    Inspect both repositories and the worker
   worker endpoints          List configured model endpoints without generating text
   probe                     Check one inference through Octos
@@ -268,6 +271,12 @@ def main(args):
         report_status(cfg, raw, "--json" in args)
     elif args == ["heartbeat"]:
         connect(cfg, [["worker", "heartbeat"], ["hub", "heartbeat"]])
+    elif args in (["headless", "enable"], ["headless", "disable"]):
+        connect(cfg, [["hub", *args]])
+    elif args == ["headless", "heartbeat"]:
+        connect(cfg, [["worker", *args], ["hub", "heartbeat"]])
+    elif args[:1] == ["headless"] and args[1:2] in (["--dry-run"], ["--once"], ["--follow"]):
+        connect(cfg, [["worker", *args]], read=True)
     elif args == ["doctor"]:
         connect(
             cfg,

@@ -53,6 +53,7 @@ Both `octoloop <command> ...` and `octoloop olp <command> ...` (for drop-in comp
 - [CLI Reference](https://github.com/octos-org/octoloop/blob/main/docs/OLP_CLI.md)
 - [Dispatch, attempts and approvals](https://github.com/octos-org/octoloop/blob/main/docs/OLP_GOVERNANCE.md) / [Scheduling and evidence](https://github.com/octos-org/octoloop/blob/main/docs/OLP_SCHEDULING.md)
 - [Session recovery and Rex](https://github.com/octos-org/octoloop/blob/main/docs/OLP_SESSION.md)
+- [Headless Octos workers, turn recovery and reviewed Git delivery](https://github.com/octos-org/octoloop/blob/main/docs/OLP_HEADLESS.md)
 - [Quickstart (English)](https://github.com/octos-org/octoloop/blob/main/docs/OLP_QUICKSTART.en.md) / [快速入门 (中文)](https://github.com/octos-org/octoloop/blob/main/docs/OLP_QUICKSTART.md)
 - [Outer Loop Protocol](https://github.com/octos-org/octoloop/blob/main/docs/OUTER_LOOP_PROTOCOL.md)
 - [External Policies & Relax JIT](https://github.com/octos-org/octoloop/blob/main/docs/OLP_POLICY.md)

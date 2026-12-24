@@ -191,7 +191,10 @@ pub(super) fn bind_attempt(
 fn response(event: &Event) -> bool {
     event.kind == "ack"
         || event.kind == "progress"
-            && matches!(text(event, "node"), "claimed" | "review" | "rework")
+            && matches!(
+                text(event, "node"),
+                "claimed" | "review" | "rework" | "worker_checkpoint"
+            )
 }
 
 /// Monitoring, usage, questions and failed deliveries are not work. This

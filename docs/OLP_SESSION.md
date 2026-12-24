@@ -45,6 +45,8 @@ octoloop resume "$id" --check --json
 
 ### Octos 工作树会话
 
+本节用于已有的交互线程。无人值守时使用 [Octos 无头执行器](OLP_HEADLESS.md)。它为每轮派单建立独立会话，重启时重新运行原来的 `remote worker` 命令即可核对进度。
+
 `octos-kimi` 和 `octos-deepseek` 走本地 Octos UI Protocol。需要 PATH 上受信的 `octoscode` 和 `octos`，兼容本地 `serve --stdio --solo`、`appui.sessions_in_cwd` 及第 2 版会话元数据。`octos chat` 没有精确线程入口，`--goals` 的目标不能替代已保存的聊天线程。不会新开空白 chat 作为恢复结果。
 
 每个提供方使用独立的 `$HOME/.octos/olp/<提供方>` 数据目录。设置前先在测试目录建立目标配置。

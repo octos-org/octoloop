@@ -7,7 +7,7 @@
 //! and `panes`, a strictly read-only hygiene listing of local herdr panes.
 //!
 //! Files (hub), under `${OLP_UNITS_DIR:-~/.octos/outer/units}`:
-//! `registry.tsv` (unit, hostname, mac, hostkey, serial, enabled, note) and
+//! `registry.tsv` (unit, hostname, mac, hostkey, serial, enabled, note, optional worker) and
 //! `heartbeat/<unit>.json` (the last heartbeat plus the hub's `received_at`).
 //! Both formats are the ones `scripts/olp-unit.py` wrote, so a hub can
 //! switch binaries without re-registering.
@@ -24,8 +24,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-const FIELDS: [&str; 7] = [
-    "unit", "hostname", "mac", "hostkey", "serial", "enabled", "note",
+const FIELDS: [&str; 8] = [
+    "unit", "hostname", "mac", "hostkey", "serial", "enabled", "note", "worker",
 ];
 const UNIQUE: [&str; 3] = ["hostname", "mac", "hostkey"];
 pub const DEFAULT_STALE: u64 = 180;
@@ -38,7 +38,9 @@ const PERMISSIONS: [&str; 5] = ["full", "sandboxed", "mixed", "none", "unknown"]
 const USAGE: &str = "用法: octoscode olp unit <动作>
   hub 上:
     register <单元号> --hostname H --mac M [--hostkey FP] [--serial S] [--note T]
+             [--worker report|push|octos-deepseek|octos-kimi|off]
     set-state <单元号> online|offline
+    set-worker <单元号> report|push|octos-deepseek|octos-kimi|off
     receive [--unit <单元号>] [--expect-nonce N]   从 stdin 读一条心跳并落盘
     status [--json] [--stale-after 秒]             汇总每个单元的状态
     check <单元号> [--stale-after 秒] [--expect-nonce N]  派卡前的检查:只有“正常”退出 0
@@ -275,9 +277,14 @@ fn io_fail(what: &str, e: std::io::Error) -> Fail {
 }
 
 fn save_registry(rows: &BTreeMap<String, Row>) -> Result<(), Fail> {
-    let mut text = String::from("# unit\thostname\tmac\thostkey\tserial\tenabled\tnote\n");
+    let n = if rows.values().any(|r| !r["worker"].is_empty()) {
+        8
+    } else {
+        7
+    };
+    let mut text = format!("# {}\n", FIELDS[..n].join("\t"));
     for row in rows.values() {
-        let line: Vec<&str> = FIELDS.iter().map(|k| row[k].as_str()).collect();
+        let line: Vec<&str> = FIELDS[..n].iter().map(|k| row[k].as_str()).collect();
         text.push_str(&line.join("\t"));
         text.push('\n');
     }
@@ -375,7 +382,14 @@ fn clean_field(name: &str, value: &str) -> Result<String, Fail> {
 fn register(argv: &[String]) -> Result<i32, Fail> {
     let args = parse(
         argv,
-        &["--hostname", "--mac", "--hostkey", "--serial", "--note"],
+        &[
+            "--hostname",
+            "--mac",
+            "--hostkey",
+            "--serial",
+            "--note",
+            "--worker",
+        ],
         &[],
     )?;
     let [unit] = args.positionals(["<单元号>"])?;
@@ -404,6 +418,16 @@ fn register(argv: &[String]) -> Result<i32, Fail> {
     }
     let _lock = registry_lock()?;
     let mut rows = load_registry();
+    let worker = match args.get("--worker") {
+        Some("off") => String::new(),
+        Some(mode) if worker_mode(mode) => mode.into(),
+        Some(_) => return usage_err("无效的 --worker 类型"),
+        None => rows
+            .get(&unit)
+            .map(|r| r["worker"].clone())
+            .unwrap_or_default(),
+    };
+    row.insert("worker", worker);
     for (other, existing) in &rows {
         if *other == unit {
             continue;
@@ -432,22 +456,24 @@ fn register(argv: &[String]) -> Result<i32, Fail> {
     Ok(0)
 }
 
-fn set_state(argv: &[String]) -> Result<i32, Fail> {
+fn set_field(argv: &[String], field: &'static str) -> Result<i32, Fail> {
     let args = parse(argv, &[], &[])?;
-    let [unit, state] = args.positionals(["<单元号>", "online|offline"])?;
+    let [unit, state] = args.positionals(["<单元号>", "<状态或模式>"])?;
     let unit = check_unit_name(unit)?;
-    if !matches!(state, "online" | "offline") {
-        return usage_err("状态只能是 online 或 offline");
-    }
+    let value = match (field, state) {
+        ("enabled", "online") => "yes",
+        ("enabled", "offline") => "no",
+        ("worker", "off") => "",
+        ("worker", m) if worker_mode(m) => m,
+        ("worker", _) => return usage_err("无效的 worker 模式"),
+        _ => return usage_err("状态只能是 online 或 offline"),
+    };
     let _lock = registry_lock()?;
     let mut rows = load_registry();
     let Some(row) = rows.get_mut(unit) else {
         return usage_err(format!("单元未登记: {unit}"));
     };
-    row.insert(
-        "enabled",
-        if state == "online" { "yes" } else { "no" }.to_string(),
-    );
+    row.insert(field, value.into());
     save_registry(&rows)?;
     println!("{unit} {state}");
     Ok(0)
@@ -1902,6 +1928,44 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
     Ok(0)
 }
 
+fn worker_mode(mode: &str) -> bool {
+    matches!(mode, "report" | "push" | "octos-deepseek" | "octos-kimi")
+}
+
+/// A worker mode is granted by the Hub. It is independent of a heartbeat
+/// and survives an explicit --skip-health dispatch.
+pub(super) fn registered_worker(unit: &str) -> Option<String> {
+    load_registry()
+        .get(unit)
+        .map(|r| r["worker"].clone())
+        .filter(|m| !m.is_empty())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn check_worker(unit: &str, mode: &str) -> Result<(), String> {
+    if load_registry()
+        .get(unit)
+        .is_none_or(|r| r["enabled"] != "yes" || r["worker"] != mode)
+    {
+        return Err("Hub 单元未登记、已离线或 --worker 模式不匹配".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn worker_heartbeat(unit: &str, mode: &str, ok: bool, nonce: Option<&str>) -> Value {
+    let (space, detail) = check_disk(10.0);
+    let mut checks = vec![
+        json!({"name":"disk","ok":space,"detail":detail}),
+        json!({"name":"octos-worker","ok":ok,"detail":if ok{"Octos stdio ready"}else{"Octos unavailable or busy"}}),
+    ];
+    checks.extend(run_plugin_checks());
+    json!({"v":1,"unit":unit,"hostname":this_host(),"macs":local_macs(),
+        "sent_at":chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "checks":checks,"permission":"sandboxed","worker":mode,
+        "agents":[],"reviewers":[],"backends":[],"nonce":nonce})
+}
+
 // --- hub: receive --------------------------------------------------------
 
 fn list<'a>(beat: &'a Value, key: &str) -> &'a [Value] {
@@ -1954,6 +2018,28 @@ fn receive(argv: &[String]) -> Result<i32, Fail> {
     let Ok(beat) = serde_json::from_slice::<Value>(&raw) else {
         return usage_err("心跳不是合法的 JSON");
     };
+    let unit = store_heartbeat(beat, args.get("--unit"), args.get("--expect-nonce"))?;
+    println!("received {unit}");
+    Ok(0)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn receive_worker(unit: &str, beat: Value) -> Result<(), String> {
+    let mode = beat["worker"]
+        .as_str()
+        .filter(|m| worker_mode(m))
+        .ok_or("无头心跳缺少模式")?;
+    check_worker(unit, mode)?;
+    store_heartbeat(beat, Some(unit), None)
+        .map(|_| ())
+        .map_err(|e| e.1)
+}
+
+fn store_heartbeat(
+    beat: Value,
+    allowed: Option<&str>,
+    expected: Option<&str>,
+) -> Result<String, Fail> {
     let Some(unit) = beat
         .as_object()
         .and_then(|b| b.get("unit"))
@@ -1964,17 +2050,32 @@ fn receive(argv: &[String]) -> Result<i32, Fail> {
     if !is_unit(unit) {
         return usage_err("心跳里的单元号不合法");
     }
-    if let Some(allowed) = args.get("--unit").filter(|a| !a.is_empty() && *a != unit) {
+    if let Some(allowed) = allowed.filter(|a| !a.is_empty() && *a != unit) {
         return Err(Fail(
             REJECTED,
             format!("心跳自报单元 {unit},但这个连接只允许 {allowed},拒收"),
         ));
     }
-    if !load_registry().contains_key(unit) {
+    let registry = load_registry();
+    let Some(registered) = registry.get(unit) else {
         return Err(Fail(REJECTED, format!("单元未登记: {unit},拒收")));
+    };
+    let reported_worker = beat
+        .get("worker")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if reported_worker != registered["worker"]
+        || (!reported_worker.is_empty()
+            && (!worker_mode(reported_worker)
+                || beat.get("cluster").is_some()
+                || beat["permission"] != "sandboxed"
+                || !list(&beat, "agents").is_empty()
+                || !list(&beat, "reviewers").is_empty()))
+    {
+        return Err(Fail(REJECTED, "无头能力与 Hub 登记不符，拒收".into()));
     }
     let nonce = cut(beat.get("nonce").and_then(Value::as_str).unwrap_or(""), 64);
-    if let Some(expected) = args.get("--expect-nonce").filter(|n| !n.is_empty()) {
+    if let Some(expected) = expected.filter(|n| !n.is_empty()) {
         if nonce != expected {
             return Err(Fail(
                 REJECTED,
@@ -2123,9 +2224,11 @@ fn receive(argv: &[String]) -> Result<i32, Fail> {
     if let Some(cluster) = cluster {
         stored["cluster"] = cluster;
     }
+    if !reported_worker.is_empty() {
+        stored["worker"] = json!(reported_worker);
+    }
     write_atomic(&hb_path, &format!("{stored}\n")).map_err(|e| io_fail("写心跳失败", e))?;
-    println!("received {unit}");
-    Ok(0)
+    Ok(unit.to_owned())
 }
 
 // --- hub: status / check / where -----------------------------------------
@@ -2190,8 +2293,29 @@ fn evaluate_at(dir: &Path, row: &Row, now: f64, stale_after: u64) -> Health {
         .filter_map(|c| c.get("name").and_then(Value::as_str))
         .collect();
     let is_cluster = beat.get("cluster").is_some_and(Value::is_object);
+    let mode = &row["worker"];
+    if beat["worker"].as_str().unwrap_or_default() != mode {
+        reasons.push("无头能力与当前登记不一致".into());
+    }
     let mut missing = Vec::new();
-    if is_cluster {
+    if !mode.is_empty() {
+        if !worker_mode(mode) || is_cluster || beat["permission"] != "sandboxed" {
+            reasons.push("无头模式与权限不符".into());
+        }
+        for req in ["disk", "octos-worker"] {
+            if !check_names.contains(req) {
+                missing.push(req);
+            }
+        }
+        let lanes = if octos_lane(mode) {
+            vec![mode.as_str()]
+        } else {
+            vec!["octos-deepseek", "octos-kimi"]
+        };
+        if lanes.into_iter().any(is_disallowed_inner_agent) {
+            reasons.push(DENIED_AGENT.into());
+        }
+    } else if is_cluster {
         // A lower-cluster hub has no local inner-loop agent on itself; its
         // capacity is gated by `cluster.dispatchable > 0` and `cluster.host`.
         if !check_names.contains("disk") {
@@ -2356,6 +2480,9 @@ pub fn report_at(dir: &Path, stale_after: u64) -> Vec<Value> {
             }
             if let Some(cluster) = beat.and_then(|b| b.get("cluster")) {
                 record["cluster"] = cluster.clone();
+            }
+            if !row["worker"].is_empty() {
+                record["worker"] = json!(row["worker"]);
             }
             record
         })
@@ -2672,7 +2799,8 @@ pub fn run(argv: &[String]) -> i32 {
     }
     let result = match action {
         "register" => register(rest),
-        "set-state" => set_state(rest),
+        "set-state" => set_field(rest, "enabled"),
+        "set-worker" => set_field(rest, "worker"),
         "heartbeat" => heartbeat(rest),
         "panes" => panes(rest),
         "receive" => receive(rest),
