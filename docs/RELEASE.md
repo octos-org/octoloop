@@ -14,7 +14,7 @@ scripts/verify.sh --release-check
 
 The release check uses the default Rust toolchain, Rust 1.89.0 with Clippy and Rust 1.85.0. It covers the default and `relax` configurations. The package check builds a fresh crate, compares its sources with Git, verifies its recorded commit and runs `--version` from the unpacked source. Cargo may report that integration tests are excluded from the upload. Run them from the repository.
 
-To preview one native binary, run `./scripts/release.py build aarch64-apple-darwin` on Apple Silicon, or substitute `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu` on the corresponding Linux host. The build removes local path prefixes, smoke-tests the standalone executable in an empty home directory and writes a tarball under `target/dist/`.
+To preview one native binary, run `./scripts/release.py build aarch64-apple-darwin` on Apple Silicon, or substitute `x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu` on the corresponding Linux host. The build removes local path prefixes and tests the CLI, Skill installation and live process monitoring in an empty home directory. The host needs the system `ps` command. The resulting tarball is under `target/dist/`.
 
 ## One-command release
 

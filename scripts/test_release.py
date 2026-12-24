@@ -38,6 +38,20 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(tag=bad), self.assertRaises(SystemExit):
                 release.tag_for(VERSION, bad)
 
+    def test_native_probe_requires_a_live_parent(self):
+        with (
+            patch.object(release.subprocess, "check_output") as smoke,
+            patch.object(release.subprocess, "run") as listing,
+        ):
+            smoke.return_value = b'{"agent":{"state":"alive"}}'
+            release.check_process_probe("octoloop", str(self.root))
+            listing.assert_not_called()
+            for state in ("observation_unknown", "process_missing", "zombie"):
+                smoke.return_value = json.dumps({"agent": {"state": state}})
+                with self.subTest(state=state), self.assertRaises(SystemExit):
+                    release.check_process_probe("octoloop", str(self.root))
+            self.assertEqual(listing.call_args.args[0][2], "pid=,lstart=,state=")
+
     def test_clean_checkout_and_pinned_main(self):
         with (
             patch.object(release, "output", return_value="?? private.key"),

@@ -169,6 +169,43 @@ def archive_name(tag, target):
     return f"octoloop-{tag}-{target}.tar.gz"
 
 
+def check_process_probe(binary, directory):
+    """Require the native CLI to identify its live parent with the platform's ps."""
+    pid = str(os.getpid())
+    env = {"HOME": directory, "TMPDIR": directory, "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    snapshot = subprocess.check_output(
+        [
+            binary,
+            "olp-runtime-watch",
+            "--once",
+            "--agent",
+            "release_test",
+            "--agent-pid",
+            pid,
+            "--repo",
+            directory,
+            "--task",
+            "smoke",
+        ],
+        cwd=directory,
+        env=env,
+        timeout=20,
+    )
+    if json.loads(snapshot)["agent"]["state"] != "alive":
+        # Diagnose only this test process. Never print command lines or the environment.
+        listing = subprocess.run(
+            ["ps", "-o", "pid=,lstart=,state=", "-p", pid],
+            env=env,
+            check=False,
+            capture_output=True,
+            timeout=5,
+        )
+        sys.exit(
+            f"Live process not recognized (ps exit {listing.returncode}, "
+            f"stderr {len(listing.stderr)} bytes, row {listing.stdout[:128]!r})"
+        )
+
+
 def build(version, sha, target):
     host = output("rustc", "-vV").split("host: ")[1].splitlines()[0]
     require(host == target, f"Build and smoke-test {target} on a native runner")
@@ -202,6 +239,7 @@ def build(version, sha, target):
         require("octoloop commands" in smoke("--help"), "Missing standalone CLI help")
         smoke("skill", "install", "--agents")
         require((Path(directory) / ".agents/skills/octoloop/SKILL.md").is_file(), "Missing skill")
+        check_process_probe(binary, directory)
     DIST.mkdir(parents=True, exist_ok=True)
     path = DIST / archive_name("v" + version, target)
     with tarfile.open(path, "w:gz") as archive:
