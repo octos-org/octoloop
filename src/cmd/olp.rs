@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// Agent instructions and their reference documents, with repository-relative paths.
+/// Instructions, documentation and inert example sources. Policy manifests
+/// are templates in the source tree so Cargo includes the complete examples.
 const BUNDLE: &[(&str, &[u8])] = &[
     (
         "docs/OCTOLOOP_AGENTS.md",
@@ -88,6 +89,30 @@ const BUNDLE: &[(&str, &[u8])] = &[
     (
         "docs/OLP_POLICY.md",
         include_bytes!("../../docs/OLP_POLICY.md"),
+    ),
+    (
+        "examples/stall-policy/Cargo.toml",
+        include_bytes!("../../examples/stall-policy/Cargo.toml.in"),
+    ),
+    (
+        "examples/stall-policy/Cargo.lock",
+        include_bytes!("../../examples/stall-policy/Cargo.lock"),
+    ),
+    (
+        "examples/stall-policy/src/main.rs",
+        include_bytes!("../../examples/stall-policy/src/main.rs"),
+    ),
+    (
+        "examples/dispatch-policy/Cargo.toml",
+        include_bytes!("../../examples/dispatch-policy/Cargo.toml.in"),
+    ),
+    (
+        "examples/dispatch-policy/Cargo.lock",
+        include_bytes!("../../examples/dispatch-policy/Cargo.lock"),
+    ),
+    (
+        "examples/dispatch-policy/src/main.rs",
+        include_bytes!("../../examples/dispatch-policy/src/main.rs"),
     ),
     (
         "docs/OLP_FEDERATION.md",
@@ -275,7 +300,7 @@ const COMMANDS: &[Entry] = &[
         group: "board",
         action: Some("stall"),
         target: Target::Rust(crate::olp::stall::run),
-        help: "事件日志:集群是否整体静默(有卡未结、没有内环在工作、日志无新事件)",
+        help: "按本轮进度逐卡提示在等谁，另报集群静默状态",
     },
     Entry {
         group: "log",

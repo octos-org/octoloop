@@ -278,6 +278,24 @@ fn olp_bundle_matches_the_repository_and_is_reused() {
             "{rel} differs from the repository"
         );
     }
+    // A nested Cargo.toml would silently drop that example from cargo
+    // package. Installation turns templates into standalone crates.
+    for package in ["stall-policy", "dispatch-policy"] {
+        let rel = Path::new("examples").join(package);
+        let source = repo_root().join(&rel);
+        assert!(!source.join("Cargo.toml").exists());
+        for (installed, template) in [
+            ("Cargo.toml", "Cargo.toml.in"),
+            ("Cargo.lock", "Cargo.lock"),
+            ("src/main.rs", "src/main.rs"),
+        ] {
+            assert_eq!(
+                std::fs::read(bundle.join(&rel).join(installed)).unwrap(),
+                std::fs::read(source.join(template)).unwrap(),
+                "{package}/{installed}"
+            );
+        }
+    }
     // A second run reuses the same directory without rewriting bundled files.
     let before = std::fs::metadata(bundle.join("skills/octoloop/AGENTS.md"))
         .unwrap()
