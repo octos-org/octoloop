@@ -1002,6 +1002,22 @@ td.wrap { white-space: normal; max-width: 320px; }
       }).join("")}</tbody></table></div>`;
   }
 
+  function renderPolicy(p) {
+    if (!p) return "";
+    const engine = {builtin:"内置", command:"外部命令", relax:"Relax"};
+    function hook(label, h) {
+      const o = h.last;
+      const result = o ? `${fmtTime(o.at)} · ${engine[o.requested]} → ${engine[o.applied] || "拒绝"} · ${o.outcome} · ${o.elapsed_ms} ms${o.failure ? " · " + o.failure : ""}${o.policy_sha256 ? " · "+o.policy_sha256.slice(0, 12) : ""}`
+        : (h.unreadable ? "状态不可读" : (h.recording ? "尚无记录" : "未开启记录"));
+      return `<div class="mkpi"><div class="mkpi-label">${label} · 默认${esc(engine[h.default_engine])}</div>
+        <div class="mkpi-sub">最近判定 ${esc(result)}</div></div>`;
+    }
+    return `<div id="policy-status" class="metric-kpis">
+      <div class="mkpi"><div class="mkpi-label">Relax · 本构建 ${p.relax_compiled ? "支持" : "未编入"}</div>
+        <div class="mkpi-sub">运行程序${p.runtime_found ? "可见" : "未找到"} · ${p.runtime_override ? "OLP_RELAX" : "PATH"}</div></div>
+      ${hook("停滞",p.stall)}${hook("自动派单",p.dispatch)}</div>`;
+  }
+
   function renderMetrics(d) {
     const m = d.metrics || {};
     const storage = d.storage || {};
@@ -1024,6 +1040,7 @@ td.wrap { white-space: normal; max-width: 320px; }
       ["等外环裁决 (outer_wait)", s.outer_wait]
     ];
     $("metrics-body").innerHTML = `
+      ${renderPolicy(d.policy)}
       <div class="metric-kpis">
         <div class="mkpi">
           <div class="mkpi-label">Active Log</div>

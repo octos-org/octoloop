@@ -11,6 +11,7 @@ use serde_json::json;
 
 use super::inbox::{Partition, items};
 use super::log::Log;
+use super::policy_status::{Hook, Outcome};
 use super::{policy, unit};
 
 const USAGE: &str = "用法: octoscode olp board stall <日志目录> [--quiet 秒] [--stale-after 秒] [--state 文件] [--policy 命令 | --policy-crate 目录] [--samples 文件] [--json] [--peek]
@@ -431,10 +432,7 @@ pub fn run(argv: &[String]) -> i32 {
     let mut quiet_given = false;
     let mut peek = false;
     let mut state_file: Option<PathBuf> = None;
-    let mut source = std::env::var("OLP_STALL_POLICY")
-        .ok()
-        .filter(|p| !p.is_empty())
-        .map(policy::Source::Command);
+    let mut source = policy::configured(Hook::Stall);
     let mut samples = std::env::var("OLP_STALL_SAMPLES")
         .ok()
         .filter(|p| !p.is_empty())
@@ -616,7 +614,27 @@ pub fn run(argv: &[String]) -> i32 {
             .collect(),
     };
     let ours = builtin(&facts);
+    let started = std::time::Instant::now();
     let asked = source.as_ref().map(|source| ask_policy(source, &facts));
+    if !peek {
+        let effective = asked
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .unwrap_or(&ours);
+        Hook::Stall.record(
+            source.as_ref(),
+            started,
+            if effective.stalled {
+                Outcome::Notify
+            } else {
+                Outcome::Quiet
+            },
+            asked
+                .as_ref()
+                .and_then(|r| r.as_ref().err())
+                .map(String::as_str),
+        );
+    }
     if let Some(Err(why)) = &asked {
         eprintln!("{prog}: 策略没有给出可用的判定({why}),改用内置规则");
     }
@@ -772,4 +790,45 @@ pub fn run(argv: &[String]) -> i32 {
         );
     }
     0
+}
+
+#[cfg(test)]
+#[path = "../../examples/stall-policy/src/main.rs"]
+#[allow(dead_code)]
+mod reference;
+
+#[test]
+fn shipped_stall_crate_matches_the_per_card_rule() {
+    for (partition, phase, claimed) in [
+        ("working", "waiting", false),
+        ("working", "claimed", true),
+        ("working", "active", true),
+        ("working", "review", false),
+        ("working", "rework", true),
+        ("working", "returned", false),
+        ("inbox", "inbox", false),
+        ("inbox", "blocked", true),
+    ] {
+        for local in [None, Some(120), Some(10)] {
+            for busy in [true, false] {
+                for peer in [true, false] {
+                    let mut card = json!({"number":9,"unit":"m01","partition":partition,"phase":phase,"reason":"probe","claimed":claimed,"last_seq":3,"last_ts":"ts","last_kind":"progress","silent_seconds":60,"agents":[],"quiet":local});
+                    let mut cards = vec![card.clone()];
+                    if peer {
+                        card["number"] = json!(10);
+                        card["partition"] = json!("working");
+                        card["silent_seconds"] = json!(1);
+                        cards.push(card);
+                    }
+                    let facts = json!({"cards":cards,"silent_seconds":1,"working_units":if busy{vec!["m01"]}else{vec![]},"unknown_units":[],"quiet":60});
+                    let expected = builtin(&serde_json::from_value(facts.clone()).unwrap());
+                    assert_eq!(
+                        reference::decide(facts.clone()),
+                        serde_json::to_value(expected).unwrap(),
+                        "{facts}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -29,6 +29,21 @@ const MAX_OUTPUT: u64 = 1 << 20;
 /// Maximum diagnostic stderr characters included in an error message.
 const STDERR_TAIL_CHARS: usize = 400;
 
+pub(super) fn configured(hook: super::policy_status::Hook) -> Option<Source> {
+    let key = match hook {
+        super::policy_status::Hook::Stall => "OLP_STALL_POLICY",
+        super::policy_status::Hook::Dispatch => "OLP_DISPATCH_POLICY",
+    };
+    std::env::var(key)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(Source::Command)
+}
+
+pub(super) fn runtime_override() -> Option<String> {
+    std::env::var("OLP_RELAX").ok().filter(|v| !v.is_empty())
+}
+
 pub enum Source {
     /// A command line, split the way a shell would; no shell runs it.
     Command(String),
@@ -95,10 +110,7 @@ fn invocation(source: &Source) -> Result<(Command, Duration), String> {
         #[cfg(feature = "relax")]
         Source::Package(dir) => {
             let name = package_name(dir)?;
-            let relax = std::env::var("OLP_RELAX")
-                .ok()
-                .filter(|p| !p.is_empty())
-                .unwrap_or_else(|| "relax".to_string());
+            let relax = runtime_override().unwrap_or_else(|| "relax".to_owned());
             // --unattended: a panic or a compile error ends the run instead
             // of waiting for somebody to attach.
             let mut command = Command::new(relax);

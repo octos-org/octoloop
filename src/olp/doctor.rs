@@ -936,6 +936,7 @@ pub fn run(argv: &[String]) -> i32 {
     let (ok, warn, failed) = (count("ok"), count("warn"), count("fail"));
     if as_json {
         let doc = json!({
+            "policy":super::policy_status::inspect(),
             "octoscode": writes,
             "counts": {"ok": ok, "warn": warn, "fail": failed},
             "checks": report.items,
@@ -945,6 +946,7 @@ pub fn run(argv: &[String]) -> i32 {
             serde_json::to_string_pretty(&doc).unwrap_or_else(|_| doc.to_string())
         );
     } else {
+        println!("{}", super::policy_status::inspect().description());
         println!("新写下的命令将调用:{writes} olp …");
         if report.items.is_empty() {
             println!("没有找到写下的 OctoLoop 命令");

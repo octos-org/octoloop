@@ -8,7 +8,7 @@ OctoLoop 里有些判定是固定规则,但规则本身会随着使用变:什么
 
 - 事实由工具收集,策略只读 stdin 里的那份 JSON,看不到日志、锁和关口,也不该去碰它们。
 - 回答必须在约定范围内,越界的整份不用。
-- 策略起不来、失败、超时或回答不合规时,工具改用内置规则,并在 stderr 说明原因。命令照常成功。
+- 策略起不来、失败、超时或回答不合规时,工具改用内置规则,并在 stderr 说明原因。普通模式继续执行。自动派单的 `--strict-policy` 在策略失败时拒绝派单。
 
 目前接入的两个判定:
 
@@ -40,7 +40,7 @@ stdin(一份 JSON):
 | 字段 | 含义 |
 |---|---|
 | `quiet` | `--quiet` 的秒数 |
-| `silent_seconds` | 日志最后一条事件距今的秒数 |
+| `silent_seconds` | 日志最后一条事件距今的秒数，诊断用 |
 | `working_units` | 心跳里有内环处于 `working` 的单元 |
 | `unknown_units` | 看不到的单元(未登记或心跳失联) |
 | `cards[]` | 每张未了结的卡:`number`、`unit`、`partition`(`inbox` 等外环 / `working`)、`reason`、`claimed`、`last_seq`、`last_ts`、`last_kind`、`silent_seconds`、`agents`(该单元各内环的状态:`working`/`idle`/`blocked`/`done`,看不到时为空)、`quiet`(只在该单元单独设了 `stall_quiet` 时有:这张卡按自己的 `silent_seconds` 对这个上限单独判定) |
@@ -55,6 +55,8 @@ stdout:最后一行以 `{` 开头的内容当作回答。
 - `alerts[]`:要报的卡。`number` 必须是 `cards` 里的卡且不重复;`waits_on` 只能是 `unit` 或 `outer`;
   `cause` 是 1 到 200 字的一行。
 - 单元、起始事件与时间由工具填,策略说了不算。"同一段沉默最多报三次"的限制也仍由工具执行。
+
+新样本的 `cards[]` 还带本轮 `phase`、`attempt_seq`、最近有效 `checkpoint_seq` 和心跳年龄 `heartbeat_age`（秒）。旧样本可缺这些字段。`unknown_units` 中的单元需要检查回传链路。告警保留卡的最后有效阶段。
 
 ## `card dispatch auto` 的约定
 
@@ -81,111 +83,22 @@ stdout:最后一行以 `{` 开头的内容当作回答。
 - 策略失败、超时、回答不合规或选中了不合格/未知单元时,在 stderr 说明原因并退回内置规则。写入前仍在日志锁内复核健康、复验方与占用。
 - 样本与重放同 `board stall`:`--samples <文件>`(或环境变量 `OLP_DISPATCH_SAMPLES`,最多 2000 行)记录 `ts`、`facts`、`builtin`、`policy`、`policy_error`;`octoscode olp card dispatch --replay <样本文件> [--policy 命令 | --policy-crate 目录] [--json]` 离线重算并比对(全同退出码 0,有不同退出码 1)。
 
-## 一个策略包
+## 可回放的基线
 
-下面这个包先照搬内置规则,再加一条内置规则没有的:内环停在审批框上时直说。
-
-`Cargo.toml`:
-
-```toml
-[package]
-name = "stall-policy"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-
-[workspace]
-```
-
-`src/main.rs`:
-
-```rust
-//! The stall rule of OctoLoop as a policy: facts in on stdin, a decision out on stdout.
-use serde::{Deserialize, Serialize};
-
-#[derive(Deserialize)]
-struct Facts {
-    quiet: u64,
-    silent_seconds: i64,
-    working_units: Vec<String>,
-    cards: Vec<Card>,
-}
-
-#[derive(Deserialize)]
-struct Card {
-    number: u64,
-    unit: String,
-    partition: String,
-    reason: String,
-    claimed: bool,
-    #[serde(default)]
-    agents: Vec<String>,
-}
-
-#[derive(Serialize, Debug, PartialEq)]
-struct Verdict {
-    number: u64,
-    waits_on: &'static str,
-    cause: String,
-}
-
-#[derive(Serialize)]
-struct Decision {
-    stalled: bool,
-    alerts: Vec<Verdict>,
-}
-
-fn verdict(c: &Card) -> Verdict {
-    let (waits_on, cause) = if c.partition == "inbox" {
-        ("outer", format!("等外环:{}", c.reason))
-    } else if c.agents.iter().any(|a| a == "blocked") {
-        ("unit", format!("{} 的内环停在审批框上,要有人去窗格里批或拒", c.unit))
-    } else if !c.claimed {
-        ("unit", format!("派出后没有领取,{} 上没有内环在工作", c.unit))
-    } else {
-        ("unit", format!("领取后没有回执,{} 上没有内环在工作", c.unit))
-    };
-    Verdict { number: c.number, waits_on, cause }
-}
-
-fn decide(f: &Facts) -> Decision {
-    let stalled = !f.cards.is_empty() && f.working_units.is_empty() && f.silent_seconds >= f.quiet as i64;
-    Decision { stalled, alerts: f.cards.iter().map(verdict).collect() }
-}
-
-fn main() {
-    let facts: Facts = serde_json::from_reader(std::io::stdin()).expect("facts");
-    println!("{}", serde_json::to_string(&decide(&facts)).unwrap());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn card(claimed: bool, agents: &[&str]) -> Card {
-        Card { number: 2, unit: "m08".into(), partition: "working".into(), reason: String::new(), claimed, agents: agents.iter().map(|s| s.to_string()).collect() }
-    }
-    #[test]
-    fn a_blocked_inner_loop_is_named() {
-        assert!(verdict(&card(true, &["blocked"])).cause.contains("审批框"));
-        assert!(verdict(&card(true, &["idle"])).cause.contains("没有回执"));
-    }
-    #[test]
-    fn an_unclaimed_card_waits_on_its_unit() {
-        assert!(verdict(&card(false, &["idle"])).cause.contains("没有领取"));
-    }
-}
-```
-
-改规则的一轮:
+[示例包](../examples/stall-policy/src/main.rs) 直接参与 OctoLoop 的一致性测试。它和默认停滞规则逐卡判断。每张卡先比较自己的静默时间与单元门槛，未配置才用全局门槛。外环待办不受忙碌心跳抑制。单元只持有一张工作卡时，忙碌心跳可抑制该卡的告警。同一单元有多张工作卡时，单元级忙碌无法证明其中任一张仍在推进。`silent_seconds` 顶层字段只供观察日志活跃度。
 
 ```sh
-cd stall-policy
-relax test stall-policy          # 策略自己的测试
-octoscode olp board stall <日志目录> --policy-crate "$PWD"
+cargo build --release --features relax
+target/release/octoloop board stall --replay "$SAMPLES" --policy-crate examples/stall-policy --json
 ```
+
+要试验新的提醒方式，先复制包到独立目录，再重放同一组样本。判定与文字都是回放合约的一部分。
+
+## 策略状态
+
+`octoloop doctor --json` 与看板快照的 `policy` 字段区分当前进程的编译能力、可执行文件探测、环境默认选择以及最近一次实际判定。探测只检查文件，不执行程序。配置 `OLP_RELAX` 指定运行程序不会自动启用策略。`--policy-crate` 只影响给出它的那次调用。`--policy` 是普通命令，即使命令指向自定义的 Relax 包装器。
+
+如需在不同进程间共享最近判定，令同一项目的看板、派单命令和停滞检查使用同一个专用 `OLP_POLICY_STATE_DIR`。每个入口只保留一条记录，写入采用原子替换。记录包含判定时间、请求与实际采用的引擎、耗时、判定类别、失败类别及可用的摘要。它不表示派单已经落盘。未开启时显示未记录。`--peek`、任务预演和回放不写入这些记录。命令摘要标识参数串，源码摘要覆盖 `Cargo.toml`、存在的 `Cargo.lock` 及 `src/` 文件，不代表外部依赖已固定。状态不含命令原文、标题、策略输出或 stderr。
 
 ## 沉淀:样本、重放、并回内置规则
 

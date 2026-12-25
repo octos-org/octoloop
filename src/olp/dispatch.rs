@@ -25,6 +25,7 @@ use super::inbox::{Partition, items};
 use super::log::{AppendError, Draft, Event, Floor, Log};
 use super::ops::{self, Fault};
 use super::policy;
+use super::policy_status::{Hook, Outcome};
 use super::protect::{Binding, Protection};
 use super::unit;
 
@@ -436,10 +437,7 @@ struct Args {
 fn parse(argv: &[String], opening: bool) -> Result<Option<Args>, String> {
     let mut args = Args {
         stale_after: unit::DEFAULT_STALE,
-        policy: std::env::var("OLP_DISPATCH_POLICY")
-            .ok()
-            .filter(|p| !p.is_empty())
-            .map(policy::Source::Command),
+        policy: policy::configured(Hook::Dispatch),
         samples: std::env::var("OLP_DISPATCH_SAMPLES")
             .ok()
             .filter(|p| !p.is_empty())
@@ -1403,10 +1401,31 @@ fn submit(
             let facts = gather_facts(args, events, floor, today)
                 .map_err(|why| Fault(1, format!("{why},未写入")))?;
             let ours = builtin(&facts);
+            let started = std::time::Instant::now();
             let asked = args
                 .policy
                 .as_ref()
                 .map(|source| ask_policy(source, &facts));
+            if mode != Mode::Preview {
+                let failure = asked
+                    .as_ref()
+                    .and_then(|result| result.as_ref().err())
+                    .map(String::as_str);
+                let outcome = if args.strict_policy && failure.is_some() {
+                    Outcome::Refused
+                } else if let Some(Ok(dec)) = &asked {
+                    if dec.unit.is_some() {
+                        Outcome::Select
+                    } else {
+                        Outcome::Defer
+                    }
+                } else if ours.unit.is_some() {
+                    Outcome::Select
+                } else {
+                    Outcome::Unavailable
+                };
+                Hook::Dispatch.record(args.policy.as_ref(), started, outcome, failure);
+            }
             if let Some(Err(why)) = &asked {
                 if args.strict_policy {
                     return ops::fail(1, format!("策略失败({why})，--strict-policy 拒绝派单"));

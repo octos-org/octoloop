@@ -179,6 +179,7 @@ pub struct DashboardMetrics {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
+    pub policy: super::policy_status::Status,
     pub generated_at: String,
     pub log_dir: String,
     pub head_seq: u64,
@@ -908,6 +909,7 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
         storage,
         oldest_inbox_activity_at: oldest_inbox_activity
             .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        policy: super::policy_status::inspect(),
         metrics: DashboardMetrics {
             summary,
             by_unit,
