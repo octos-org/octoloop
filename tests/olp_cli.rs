@@ -965,14 +965,29 @@ fn olp_doctor_flags_a_process_running_a_replaced_binary() {
     let octos = bin.join("octos");
     let me = env!("CARGO_BIN_EXE_octoloop");
     std::fs::copy(me, &octos).unwrap();
-    let mut child = Command::new(&octos)
+    let mut launch = Command::new(&octos);
+    launch
         .arg("olp-mcp-serve")
         .env("HOME", sb.p("home"))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    // A sibling test can fork during copy(), briefly inheriting the writable
+    // descriptor until exec. ETXTBSY means this fixture never started. Retry
+    // only that pre-exec failure, never the process or the doctor's verdict.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut child = loop {
+        match launch.spawn() {
+            Ok(child) => break child,
+            Err(e)
+                if e.raw_os_error() == Some(libc::ETXTBSY)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("launch copied doctor fixture: {e}"),
+        }
+    };
     // An upgrade replaces the file (new inode, newer mtime) under the
     // running process.
     std::thread::sleep(std::time::Duration::from_millis(1500));

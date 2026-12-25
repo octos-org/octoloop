@@ -416,14 +416,26 @@ fn duty_vacant_is_never_observed_while_agent_alive() {
 /// The wrapper's only direct child on macOS is the guardian.
 #[cfg(target_os = "macos")]
 fn guardian_of(wrapper: u32) -> u32 {
+    // pgrep on macOS requires sysmond, which may be unavailable in a test
+    // runner. Read just the parent/child identifiers without process argv.
     for _ in 0..200 {
-        let out = Command::new("/usr/bin/pgrep")
-            .args(["-P", &wrapper.to_string()])
+        let out = Command::new("/bin/ps")
+            .args(["-axo", "ppid=,pid="])
             .output()
-            .expect("pgrep");
+            .expect("ps");
+        assert!(
+            out.status.success(),
+            "unable to observe process IDs: {:?}",
+            out.stderr
+        );
         let pids: Vec<u32> = String::from_utf8_lossy(&out.stdout)
-            .split_whitespace()
-            .filter_map(|p| p.parse().ok())
+            .lines()
+            .filter_map(|row| {
+                let mut fields = row.split_whitespace();
+                let parent = fields.next()?.parse::<u32>().ok()?;
+                let pid = fields.next()?.parse::<u32>().ok()?;
+                (parent == wrapper).then_some(pid)
+            })
             .collect();
         if let [only] = pids[..] {
             return only;
