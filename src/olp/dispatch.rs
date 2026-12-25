@@ -50,7 +50,7 @@ const USAGE: &str = "用法: octoscode olp card dispatch <单元号|auto> --log 
   --policy 命令       auto 选单元时改问外部策略(也可设 OLP_DISPATCH_POLICY);失败时退回内置规则
   --strict-policy     auto 策略缺失、失败或越权时拒绝派单
   --policy-crate 目录 用 Relax 从源码跑一个 Rust 策略包(需要 --features relax)
-  --samples 文件      auto 选单元时把事实与判定记进样本(最多 2000 行;也可设 OLP_DISPATCH_SAMPLES)
+  --shadow-outbox 文件  内置 auto 判定另存脱敏事实，离线使用 policy shadow\n  --samples 文件      auto 选单元时把事实与判定记进样本(最多 2000 行;也可设 OLP_DISPATCH_SAMPLES)
   --replay 文件       不派卡,用样本里的事实重算并比较判定(全同退出码 0,有不同退出码 1)
   --json              以 JSON 输出结果
 
@@ -66,7 +66,7 @@ const MAX_SAMPLES: usize = 2000;
 
 /// Facts handed to a dispatch policy when choosing a unit for `auto`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Facts {
+pub(super) struct Facts {
     title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     impl_by: Option<String>,
@@ -107,7 +107,7 @@ struct Offer {
 
 /// What a dispatch rule or policy decides.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Decision {
+pub(super) struct Decision {
     unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
@@ -147,10 +147,44 @@ fn builtin(facts: &Facts) -> Decision {
 fn ask_policy(source: &policy::Source, facts: &Facts) -> Result<Decision, String> {
     let input = serde_json::to_vec(facts).map_err(|e| e.to_string())?;
     let line = policy::ask(source, input)?;
+    validate_policy(facts, &line)
+}
+
+impl super::shadow::Rules for Facts {
+    type Decision = Decision;
+    const HOOK: Hook = Hook::Dispatch;
+    fn builtin(&self) -> Decision {
+        builtin(self)
+    }
+    fn check(&self, raw: &str) -> Result<Decision, String> {
+        validate_policy(self, raw)
+    }
+
+    fn redact(&mut self) {
+        self.title.clear();
+    }
+    fn summary(d: &Decision) -> serde_json::Value {
+        json!({"unit":d.unit})
+    }
+    fn compare(a: &Decision, b: &Decision) -> &'static str {
+        if a.unit == b.unit {
+            "same"
+        } else if b.unit.is_none() {
+            "defer"
+        } else {
+            "selection"
+        }
+    }
+}
+
+fn validate_policy(facts: &Facts, line: &str) -> Result<Decision, String> {
     let raw: serde_json::Value =
-        serde_json::from_str(&line).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
+        serde_json::from_str(line).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
     if !raw.as_object().is_some_and(|obj| obj.contains_key("unit")) {
         return Err("输出缺少 unit 字段".to_string());
+    }
+    if raw.get("pane").is_some() || raw.get("allocation").is_some() {
+        return Err("策略不可另行指定窗格或占用".into());
     }
     let decision: Decision =
         serde_json::from_value(raw).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
@@ -466,6 +500,7 @@ struct Args {
     strict_policy: bool,
     /// Path to record dispatch samples for `auto`.
     samples: Option<PathBuf>,
+    shadow: Option<PathBuf>,
     /// Offline replay mode over a recorded samples file.
     replay: Option<String>,
 }
@@ -570,6 +605,9 @@ fn parse(argv: &[String], opening: bool) -> Result<Option<Args>, String> {
                 args.policy =
                     Some(policy::package(&dir).map_err(|why| format!("--policy-crate: {why}"))?);
             }
+            "--shadow-outbox" if args.shadow.is_none() => {
+                args.shadow = Some(PathBuf::from(value()?));
+            }
             "--samples" => {
                 args.samples = Some(PathBuf::from(value()?));
             }
@@ -597,6 +635,19 @@ fn parse(argv: &[String], opening: bool) -> Result<Option<Args>, String> {
             || args.date.is_some())
     {
         return Err("card open 使用 --log 和可选的 --unit 指定目标".into());
+    }
+    if args.shadow.is_some()
+        && (args.policy.is_some()
+            || rest.as_slice() != ["auto"]
+            || args.replay.is_some()
+            || args.samples.is_some())
+    {
+        return Err(
+            "--shadow-outbox 只能用于内置 auto，不能与在线策略、样本记录或回放同时使用".into(),
+        );
+    }
+    if args.policy.is_none() && args.shadow.is_none() && args.samples.is_none() {
+        args.shadow = super::shadow::configured(Hook::Dispatch);
     }
     args.tools.sort();
     args.tools.dedup();
@@ -1502,6 +1553,9 @@ fn submit(
                 .as_ref()
                 .map(|source| ask_policy(source, &facts));
             if mode != Mode::Preview {
+                if let Some(file) = &args.shadow {
+                    super::shadow::record(file, &facts, &ours);
+                }
                 let failure = asked
                     .as_ref()
                     .and_then(|result| result.as_ref().err())

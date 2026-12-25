@@ -100,6 +100,35 @@ target/release/octoloop board stall --replay "$SAMPLES" --policy-crate examples/
 
 如需在不同进程间共享最近判定，令同一项目的看板、派单命令和停滞检查使用同一个专用 `OLP_POLICY_STATE_DIR`。每个入口只保留一条记录，写入采用原子替换。记录包含判定时间、请求与实际采用的引擎、耗时、判定类别、失败类别及可用的摘要。它不表示派单已经落盘。未开启时显示未记录。`--peek`、任务预演和回放不写入这些记录。命令摘要标识参数串，源码摘要覆盖 `Cargo.toml`、存在的 `Cargo.lock` 及 `src/` 文件，不代表外部依赖已固定。状态不含命令原文、标题、策略输出或 stderr。
 
+## 让新策略先给建议
+
+分两步运行。先以现有内置规则处理真实请求，另存同一时点的决策输入。在隔离环境用独立进程读文件并对照。采样不启动候选程序，也不等待候选结果。没有常驻服务，不会因对照结果而自动切换策略。
+
+```sh
+# Hub 上，每个入口使用独立的私有文件
+octoloop board stall "$LOG" --shadow-outbox "$TRIAL/stall.jsonl" --json
+printf '%s\n' 'Run tests' | octoloop card dispatch auto --title check \
+  --log "$LOG" --shadow-outbox "$TRIAL/dispatch.jsonl" --json
+
+# 在独立工作区，读取只读副本。Rust 示例需在构建时启用 relax
+octoloop policy shadow stall --replay "$TRIAL/stall.jsonl" \
+  --policy-crate examples/stall-policy --batch 32 --json
+octoloop policy shadow dispatch --replay "$TRIAL/dispatch.jsonl" \
+  --policy ./trusted-selector --json
+```
+
+`OLP_STALL_SHADOW_OUTBOX` 和 `OLP_DISPATCH_SHADOW_OUTBOX` 可代替显式路径。仅内置判定使用这些环境默认值。给出在线策略或使用普通 `--samples` 时忽略环境默认路径，显式冲突会报错。`--peek`、`task pull` 预演、同键重试与指定单元均不采样。状态中的 `shadow_outbox_configured` 只说明本进程环境里配置了采样。采样成功与实际派送是两件事，写入前仍执行全部门禁。
+
+- 在本地私有目录使用独立 `.jsonl`。每条最多 128 KiB，文件最多 16 MiB。采样时尝试一次非阻塞文件锁，争用、权限不符、目录缺失或文件已满时跳过并在标准错误流提示。文件系统的普通读写仍有开销。需要操作者定期切换文件并妥善处理旧样本。
+- 只保存结构化调度信息、内置建议与时间。派单标题置空，不记录命令、正文、检查点内容或票据。记录仍含单元标识、窗格、角色、时间等运维信息，需按内部资料保管。普通 `--samples` 可能有敏感内容，离线对照也接受这种文件，会先去掉派单标题。
+- 对照一次至多 2000 条。先校验整份输入，再按相同的在线规则校验候选输出。结果有引擎、策略摘要、事实摘要、输入行号、耗时、差异类别、错误类别和重试情况。`recorded_applied` 指记录时的判定来源。`builtin_changed` 用来识别旧样本基线变化。在副本的 `human_label` 上可标 `accept`、`reject`、`uncertain`。不输出策略的原始文字、标准错误或参数。
+- 退出 0 为最终判定全同，1 为存在不同或失败，2 为用法错误，4 为输入不合法。批量首次失败后若逐条全同也返回 0，必须同时查看 `batch_failure` 和 `retried`。逐批耗时 `batch_ms` 是整组共用值，不能在组内相加。
+- 子进程只继承运行所需的一小部分环境变量，仍有当前账号的文件与网络访问能力。只使用审过的源码或程序。另行隔离凭据、可写目录与网络，固定工具链、源码和依赖，切勿把 JSON 通信当作安全隔离。
+
+### 批量协议
+
+无 `--batch` 时按既有单次协议运行。`--batch 32` 每次向一个进程发送至多 32 行 `{"id":7,"facts":{…}}`，输出每行 `{"id":7,"decision":{…}}`，编号为输入文件的原始行号，顺序必须一致。空行不分配编号。缺失、错位、无效的建议按单条协议重试。额外行、重复编号、进程错误或无法解析的批量输出使该批整组失效。每批 1 到 128 条，缺省批大小 32。`--retry-limit` 默认整次最多重试 32 条，耗尽后标为 `retry_limit`。`--timeout-ms` 可以缩短每个进程的默认超时，不能延长。批量仅适用于离线对照。
+
 ## 沉淀:样本、重放、并回内置规则
 
 策略改得快,但改出来的规则最终要回到 octoscode 里随版本发布,否则每台机器各有一套。为此有两个开关:

@@ -27,7 +27,7 @@ const USAGE: &str = "用法: octoscode olp board stall <日志目录> [--quiet �
 --replay:不读日志,把样本文件里的事实逐份重算,比较两个判定:带策略时拿内置规则对这个策略,
 不带时拿这个版本的内置规则对样本里当时的判定。全部一致退出码 0,有不同退出码 1。
 同一段沉默不连着报:卡的状态变了、或又过了 3 次运行才再报,最多 3 次。
---peek:只看不记——照常输出这次会报的卡,但不算一次运行、不占报告次数(外环值守这样问)。
+--shadow-outbox 文件:内置判定另存脱敏事实，离线使用 policy shadow\n--peek:只看不记——照常输出这次会报的卡,但不算一次运行、不占报告次数(外环值守这样问)。
 退出码:0(是否静默看输出;--replay 时为全部一致);1 --replay 发现不同;2 用法;4 日志或样本读不了";
 
 /// Runs between two reports of the same silence, and how many reports.
@@ -142,7 +142,7 @@ struct CardFact {
 
 /// Everything the decision may depend on. A policy sees exactly this.
 #[derive(Serialize, Deserialize)]
-struct Facts {
+pub(super) struct Facts {
     quiet: u64,
     silent_seconds: i64,
     working_units: Vec<String>,
@@ -158,7 +158,7 @@ struct Verdict {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Decision {
+pub(super) struct Decision {
     stalled: bool,
     #[serde(default)]
     alerts: Vec<Verdict>,
@@ -393,8 +393,49 @@ fn builtin(facts: &Facts) -> Decision {
 fn ask_policy(source: &policy::Source, facts: &Facts) -> Result<Decision, String> {
     let input = serde_json::to_vec(facts).map_err(|e| e.to_string())?;
     let line = policy::ask(source, input)?;
+    validate_policy(facts, &line)
+}
+
+impl super::shadow::Rules for Facts {
+    type Decision = Decision;
+    const HOOK: Hook = Hook::Stall;
+    fn builtin(&self) -> Decision {
+        builtin(self)
+    }
+    fn check(&self, raw: &str) -> Result<Decision, String> {
+        validate_policy(self, raw)
+    }
+
+    fn redact(&mut self) {} // Typed phase/reason, no event text or title.
+    fn summary(d: &Decision) -> serde_json::Value {
+        let alerts: Vec<_> = d
+            .alerts
+            .iter()
+            .map(|a| json!({"number":a.number,"waits_on":a.waits_on}))
+            .collect();
+        json!({"stalled":d.stalled,"alerts":alerts})
+    }
+    fn compare(a: &Decision, b: &Decision) -> &'static str {
+        let (left, right) = (a.outcome(), b.outcome());
+        if left == right {
+            return "same";
+        }
+        let (Some(left), Some(right)) = (left, right) else {
+            return "notification";
+        };
+        if left.keys().ne(right.keys()) {
+            "targets"
+        } else if left.iter().any(|(n, (owner, _))| right[n].0 != *owner) {
+            "owner"
+        } else {
+            "wording"
+        }
+    }
+}
+
+fn validate_policy(facts: &Facts, line: &str) -> Result<Decision, String> {
     let decision: Decision =
-        serde_json::from_str(&line).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
+        serde_json::from_str(line).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
     let open: BTreeSet<u64> = facts.cards.iter().map(|c| c.number).collect();
     let mut named = BTreeSet::new();
     for v in &decision.alerts {
@@ -438,6 +479,7 @@ pub fn run(argv: &[String]) -> i32 {
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
     let mut replay_file: Option<String> = None;
+    let mut shadow = None;
     let mut rest = Vec::new();
     let mut words = argv.iter();
     while let Some(word) = words.next() {
@@ -473,6 +515,10 @@ pub fn run(argv: &[String]) -> i32 {
                 }
                 None => false,
             },
+            "--shadow-outbox" if shadow.is_none() => {
+                shadow = words.next().map(PathBuf::from);
+                shadow.is_some()
+            }
             "--samples" => match words.next() {
                 Some(path) => {
                     samples = Some(PathBuf::from(path));
@@ -515,6 +561,13 @@ pub fn run(argv: &[String]) -> i32 {
             eprintln!("{prog}: 参数不对: {word}\n{USAGE}");
             return 2;
         }
+    }
+    if shadow.is_some() && (source.is_some() || replay_file.is_some() || samples.is_some()) {
+        eprintln!("{prog}: --shadow-outbox 只用于内置判定，不能与在线策略、样本记录或回放同时使用");
+        return 2;
+    }
+    if shadow.is_none() && source.is_none() && samples.is_none() {
+        shadow = super::shadow::configured(Hook::Stall);
     }
     if let Some(file) = &replay_file {
         if !rest.is_empty() {
@@ -617,6 +670,9 @@ pub fn run(argv: &[String]) -> i32 {
     let started = std::time::Instant::now();
     let asked = source.as_ref().map(|source| ask_policy(source, &facts));
     if !peek {
+        if let Some(path) = shadow.filter(|_| !facts.cards.is_empty()) {
+            super::shadow::record(&path, &facts, &ours);
+        }
         let effective = asked
             .as_ref()
             .and_then(|r| r.as_ref().ok())

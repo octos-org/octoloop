@@ -76,6 +76,7 @@ struct Observation {
 #[derive(Debug, Clone, Serialize)]
 struct HookStatus {
     default_engine: Engine,
+    shadow_outbox_configured: bool,
     last: Option<Observation>,
     recording: bool,
     unreadable: bool,
@@ -121,6 +122,7 @@ impl Hook {
         let default_engine = Engine::of(super::policy::configured(self).as_ref());
         HookStatus {
             default_engine,
+            shadow_outbox_configured: super::shadow::configured(self).is_some(),
             last,
             recording: file.is_some(),
             unreadable,

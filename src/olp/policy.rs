@@ -150,8 +150,67 @@ fn ask_with_timeout(
     input: Vec<u8>,
     timeout_override: Option<Duration>,
 ) -> Result<String, String> {
-    let (command, default_timeout) = invocation(source)?;
-    let timeout = timeout_override.unwrap_or(default_timeout);
+    let text = output(source, input, timeout_override, false)?;
+    last_decision(&text)
+}
+
+fn last_decision(text: &str) -> Result<String, String> {
+    text.lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'))
+        .map(str::to_string)
+        .ok_or_else(|| "输出里没有 JSON".to_string())
+}
+
+pub(super) fn shadow(
+    source: &Source,
+    input: Vec<u8>,
+    timeout: Duration,
+    batch: bool,
+) -> Result<String, String> {
+    let text = output(source, input, Some(timeout), true)?;
+    if batch {
+        Ok(text)
+    } else {
+        last_decision(&text)
+    }
+}
+
+fn output(
+    source: &Source,
+    input: Vec<u8>,
+    timeout_override: Option<Duration>,
+    redacted: bool,
+) -> Result<String, String> {
+    let (mut command, default_timeout) = invocation(source)?;
+    let timeout = timeout_override
+        .unwrap_or(default_timeout)
+        .min(default_timeout);
+    if redacted {
+        // Drop inherited service and Hub credentials. This is *not* a
+        // security sandbox. Only the offline operator may select the program.
+        command.env_clear();
+        for key in [
+            "HOME",
+            "PATH",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "LANG",
+            "LC_ALL",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "RUSTUP_TOOLCHAIN",
+            "CARGO_NET_OFFLINE",
+            "DEVELOPER_DIR",
+            "SDKROOT",
+            "SystemRoot",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+    }
     let opts = super::proc::Options {
         max_output: Some(MAX_OUTPUT as usize),
         isolate_group: true,
@@ -176,12 +235,11 @@ fn ask_with_timeout(
     if ran.truncated {
         return Err("输出超过 1 MiB,不算决定".to_string());
     }
-    let text = ran.stdout_text();
-    text.lines()
-        .rev()
-        .find(|line| line.trim_start().starts_with('{'))
-        .map(str::to_string)
-        .ok_or_else(|| "输出里没有 JSON".to_string())
+    if redacted {
+        String::from_utf8(ran.stdout).map_err(|_| "输出不是 UTF-8".to_owned())
+    } else {
+        Ok(ran.stdout_text())
+    }
 }
 
 #[cfg(test)]

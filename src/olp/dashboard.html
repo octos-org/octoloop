@@ -1045,7 +1045,7 @@ td.wrap { white-space: normal; max-width: 320px; }
       const o = h.last;
       const result = o ? `${fmtTime(o.at)} · ${engine[o.requested]} → ${engine[o.applied] || "拒绝"} · ${o.outcome} · ${o.elapsed_ms} ms${o.failure ? " · " + o.failure : ""}${o.policy_sha256 ? " · "+o.policy_sha256.slice(0, 12) : ""}`
         : (h.unreadable ? "状态不可读" : (h.recording ? "尚无记录" : "未开启记录"));
-      return `<div class="mkpi"><div class="mkpi-label">${label} · 默认${esc(engine[h.default_engine])}</div>
+      return `<div class="mkpi"><div class="mkpi-label">${label} · 默认${esc(engine[h.default_engine])}${h.shadow_outbox_configured ? " · 已配置旁路采样" : ""}</div>
         <div class="mkpi-sub">最近判定 ${esc(result)}</div></div>`;
     }
     return `<div id="policy-status" class="metric-kpis">

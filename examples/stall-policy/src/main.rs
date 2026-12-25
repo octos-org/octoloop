@@ -55,6 +55,18 @@ pub fn decide(input: Value) -> Value {
 }
 
 fn main() {
-    let input = serde_json::from_reader(std::io::stdin()).expect("input");
-    println!("{}", decide(input));
+    // The normal policy request is one bare fact set. Batch replay uses
+    // one numbered envelope per line and checks each returned identifier.
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input).expect("input");
+    for line in input.lines() {
+        let mut v: Value = serde_json::from_str(line).expect("request");
+        if v.get("id").is_some() {
+            let facts = v["facts"].take();
+            println!("{}", json!({"id":v["id"],"decision":decide(facts)}));
+        } else {
+            println!("{}", decide(v));
+        }
+    }
 }

@@ -514,3 +514,75 @@ fn reused_sequences_cannot_resume_a_different_log() {
     refused(other.dispatch("auto", "stale", &[]), "cursor_mismatch");
     assert!(!other.dir.path().join("no").exists());
 }
+
+#[test]
+fn dispatch_outbox_is_redacted_nonblocking_and_never_controls_placement() {
+    let h = Hub::new();
+    let u = pool("m01", 3);
+    h.beat(&u, state("m01"));
+    h.config(json!([u]));
+    let flags = ["--shadow-outbox", "samples.jsonl"];
+    let first = ok(h.dispatch("auto", "must stay private", &flags));
+    assert_eq!(first["pane"], "w1:p1");
+    let p = h.dir.path().join("samples.jsonl");
+    let text = fs::read_to_string(&p).unwrap();
+    assert!(!text.contains("private"));
+    assert!(!text.contains("do the job"));
+    let row: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(row["facts"]["title"], "");
+    assert_eq!(row["facts"]["candidates"][0]["capacity"]["free_panes"], 3);
+    assert_eq!(row["builtin"]["unit"], "m01");
+    assert_eq!(row["applied"], "builtin");
+    // Even in the face of an occupied consumer lock or unsafe destination
+    // a new eligible card is still admitted. Retry keys don't add samples.
+    let lock = fs::File::open(&p).unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    assert_eq!(
+        ok(h.dispatch("auto", "must stay private", &flags))["created"],
+        false
+    );
+    assert_eq!(ok(h.dispatch("auto", "second", &flags))["pane"], "w1:p2");
+    assert_eq!(fs::read_to_string(&p).unwrap(), text);
+    drop(lock);
+    let bad = h.dir.path().join("target.jsonl");
+    fs::create_dir(&bad).unwrap();
+    assert_eq!(
+        ok(h.dispatch("auto", "third", &["--shadow-outbox", "target.jsonl"]))["pane"],
+        "w1:p3"
+    );
+    assert_eq!(h.log().read().unwrap().len(), 3);
+    refused(
+        h.dispatch(
+            "auto",
+            "bad",
+            &["--shadow-outbox", "samples.jsonl", "--policy", "false"],
+        ),
+        "内置",
+    );
+}
+
+#[test]
+fn shadow_outbox_only_appends_to_its_own_complete_rows() {
+    let h = Hub::new();
+    let u = pool("m01", 4);
+    h.beat(&u, state("m01"));
+    h.config(json!([u]));
+    let p = h.dir.path().join("samples.jsonl");
+    let flags = ["--shadow-outbox", "samples.jsonl"];
+    ok(h.dispatch("auto", "one", &flags));
+    ok(h.dispatch("auto", "two", &flags));
+    assert_eq!(fs::read_to_string(&p).unwrap().lines().count(), 2);
+    fs::write(&p, b"{\"seq\":1}\n").unwrap();
+    ok(h.dispatch("auto", "three", &flags));
+    assert_eq!(fs::read(&p).unwrap(), b"{\"seq\":1}\n");
+    fs::write(
+        &p,
+        b"{\"mode\":\"shadow\",\"hook\":\"dispatch\",\"schema\":1}",
+    )
+    .unwrap();
+    ok(h.dispatch("auto", "four", &flags));
+    assert_eq!(
+        fs::read(&p).unwrap(),
+        b"{\"mode\":\"shadow\",\"hook\":\"dispatch\",\"schema\":1}"
+    );
+}

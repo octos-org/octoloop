@@ -60,6 +60,7 @@ pub mod sentinel;
 pub mod serve;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) mod session;
+pub(crate) mod shadow;
 pub mod stall;
 pub(crate) mod subscriptions;
 pub mod summary;

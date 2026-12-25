@@ -266,6 +266,12 @@ const COMMANDS: &[Entry] = &[
         help: "事件日志:外环搁置到某一天",
     },
     Entry {
+        group: "policy",
+        action: Some("shadow"),
+        target: Target::Rust(crate::olp::shadow::run),
+        help: "离线对照候选策略，只报告建议与差异",
+    },
+    Entry {
         group: "board",
         action: Some("stall"),
         target: Target::Rust(crate::olp::stall::run),
@@ -727,7 +733,7 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
             meta_of(Hub, yes, yes)
         }
         ("card", Some("ack")) => meta_of(Any, yes, no),
-        ("board", Some("render" | "stall")) => meta_of(Hub, no, no),
+        ("policy", Some("shadow")) | ("board", Some("render" | "stall")) => meta_of(Hub, no, no),
         ("log", Some("note")) => meta_of(Hub, yes, yes),
         ("log", Some("compact")) => meta_of(Hub, yes, no),
         ("log", Some("history" | "tail" | "lookup" | "status")) => meta_of(Hub, no, no),
