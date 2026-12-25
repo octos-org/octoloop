@@ -126,6 +126,8 @@ pub(super) struct PaneState {
     pub unit: String,
     pub generation: u64,
     pub synced_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
     pub holders: Vec<Holder>,
 }
 
@@ -140,6 +142,9 @@ impl PaneState {
         if self.unit != unit
             || !is_unit(unit)
             || self.generation == 0
+            || self.anchor.as_ref().is_some_and(|s| {
+                self.synced_seq == 0 || s.len() != 64 || !s.bytes().all(|c| c.is_ascii_hexdigit())
+            })
             || self.holders.len() > 64
             || self.holders.iter().any(|h| {
                 h.number == 0
@@ -169,7 +174,7 @@ pub(super) struct SlotView {
     spec: Slot,
     status: String,
     pub reserved: Option<Holder>,
-    reported: Option<Holder>,
+    pub reported: Option<Holder>,
     expired: bool,
     pub phase: Option<Phase>,
     pub available: bool,
@@ -177,12 +182,14 @@ pub(super) struct SlotView {
 #[derive(Debug, Serialize, Default, Clone)]
 pub(super) struct UnitView {
     pub unit: String,
-    generation: u64,
+    pub generation: u64,
     pub max_active: usize,
     pub open: usize,
     pub backlog: Backlog,
     review_backlog_max: usize,
-    synced_seq: Option<u64>,
+    pub synced_seq: Option<u64>,
+    #[serde(skip)]
+    pub anchor: Option<String>,
     pub reasons: Vec<&'static str>,
     pub panes: Vec<SlotView>,
     tools: Vec<String>,
@@ -236,6 +243,7 @@ impl UnitView {
             .ok()
             .filter(|s| s.validate(&pool.unit).is_ok());
         v.synced_seq = local.as_ref().map(|s| s.synced_seq);
+        v.anchor = local.as_ref().and_then(|s| s.anchor.clone());
         if local
             .as_ref()
             .is_none_or(|s| s.generation != pool.generation)
@@ -459,7 +467,16 @@ impl Report {
                 v.reserve(item.number, &a, first, expired);
             }
         }
+        let log = super::log::Log::at(dir);
         for v in report.units.values_mut() {
+            if let Some(seq) = v.synced_seq.filter(|s| *s > 0) {
+                // A restored log may reuse an event number. Match the same
+                // anchor as log tail, including across archive compaction.
+                match log.cursor(events, seq) {
+                    Ok(Some(id)) if v.anchor.as_ref().is_none_or(|a| a == &id) => {}
+                    _ => v.reasons.push("cursor_mismatch"),
+                }
+            }
             v.finish();
         }
         Ok(report)

@@ -46,6 +46,7 @@ pub mod policy_status;
 pub mod proc;
 pub(crate) mod protect;
 pub(crate) mod reader;
+mod reconcile;
 pub mod relay;
 pub mod render;
 pub mod repo;

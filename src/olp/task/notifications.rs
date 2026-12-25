@@ -39,7 +39,11 @@ pub(in crate::olp) fn hub(
     // diagnostics about a different unit's resources over the wire.
     let protection = Protection::load(None);
     let mut checks = vec![];
-    let mut manual = vec![];
+    let mut manual = if let Some(rows) = report.get_mut("manual_review") {
+        serde_json::from_value(rows.take())?
+    } else {
+        vec![]
+    };
     for bucket in ["items", "held"] {
         let Some(rows) = report[bucket].as_array_mut() else {
             continue;

@@ -342,3 +342,175 @@ fn idle_expiry_and_missing_panes_never_free_slots() {
     h.add(1, "progress", json!({"node":"claimed","attempt_seq":1}));
     assert_eq!(ok(h.dispatch("auto", "two", &[]))["pane"], "w1:p2");
 }
+
+impl Hub {
+    fn reconcile(&self, state: &Value, output: &str) -> Output {
+        fs::write(self.dir.path().join("local"), state.to_string()).unwrap();
+        self.call(
+            &[
+                "remote",
+                "inbox",
+                "--reconcile",
+                "local",
+                "--write-state",
+                output,
+            ],
+            "",
+        )
+    }
+}
+
+#[test]
+fn reconnect_is_read_only_and_resumes_the_exact_claim() {
+    let h = Hub::new();
+    let u = pool("m01", 1);
+    let mut local = state("m01");
+    h.beat(&u, local.clone());
+    h.config(json!([u]));
+    ok(h.dispatch("m01", "private title", &[]));
+    let plan = ok(h.reconcile(&local, "next"));
+    assert_eq!(plan["cards"][0]["action"], "waiting");
+    assert_eq!(plan["synced_seq"], 1);
+    assert!(!plan.to_string().contains("private"));
+    assert!(!plan.to_string().contains("do the job"));
+    assert!(!plan.to_string().contains("next"));
+    let committed = fs::read(h.dir.path().join("next")).unwrap();
+    let fail = h.reconcile(&local, "next");
+    assert_eq!(fail.status.code(), Some(4));
+    assert_eq!(fs::read(h.dir.path().join("next")).unwrap(), committed);
+    let claim = h.call(
+        &["remote", "progress", "1", "claimed", "--attempt-seq", "1"],
+        "",
+    );
+    assert!(
+        claim.status.success(),
+        "{}",
+        String::from_utf8_lossy(&claim.stderr)
+    );
+    h.add(
+        1,
+        "progress",
+        json!({"node":"worker_checkpoint","attempt_seq":1,"text":"private checkpoint"}),
+    );
+    h.add(
+        1,
+        "progress",
+        json!({"node":"review","attempt_seq":1,"round":1}),
+    );
+    local["synced_seq"] = json!(2);
+    local["holders"] = json!([{"pane":"w1:p1","number":1,"attempt_seq":1}]);
+    h.beat(&u, local.clone());
+    let plan = ok(h.reconcile(&local, "after"));
+    assert_eq!(plan["clean"], true);
+    let card = &plan["cards"][0];
+    assert_eq!(card["action"], "resume");
+    assert_eq!(card["phase"], "review");
+    assert_eq!(card["checkpoint_seq"], 3);
+    assert!(!plan.to_string().contains("private"));
+    let saved: Value =
+        serde_json::from_slice(&fs::read(h.dir.path().join("after")).unwrap()).unwrap();
+    assert_eq!(saved["synced_seq"], 4);
+    assert_eq!(saved["holders"], local["holders"]);
+    assert_eq!(h.log().read().unwrap().len(), 4);
+    // A return starts a new attempt and must not resume the earlier holder.
+    h.add(1, "ack", json!({"result":"done","attempt_seq":1}));
+    h.add(1, "returned", json!({"text":"try again"}));
+    let stale = h.reconcile(&saved, "no");
+    assert_eq!(stale.status.code(), Some(3));
+    let plan: Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert_eq!(plan["cards"][0]["action"], "needs_review");
+    assert_eq!(plan["synced_seq"], 4);
+    assert_eq!(h.log().read().unwrap().len(), 6);
+    assert!(!h.dir.path().join("no").exists());
+}
+
+#[test]
+fn recovery_blocks_conflicting_holders_missing_config_and_lost_links() {
+    let h = Hub::new();
+    let u = pool("m01", 1);
+    let mut stale = state("m01");
+    h.config(json!([u]));
+    h.beat(&u, stale.clone());
+    ok(h.dispatch("m01", "private card", &[]));
+    stale["synced_seq"] = json!(1);
+    stale["holders"] = json!([{"pane":"w1:p1","number":1,"attempt_seq":1}]);
+    h.beat(&u, stale.clone());
+    let inbox = ok(h.call(&["remote", "inbox"], ""));
+    assert_eq!(inbox["items"], json!([]));
+    assert_eq!(inbox["manual_review"][0]["number"], 1);
+    assert!(!inbox.to_string().contains("private card"));
+    assert_eq!(h.reconcile(&stale, "no").status.code(), Some(3));
+    let mut local = state("m01");
+    h.beat(&u, local.clone());
+    local["synced_seq"] = json!(12);
+    assert_eq!(h.reconcile(&local, "no").status.code(), Some(3));
+    local["synced_seq"] = json!(1);
+    local["generation"] = json!(8);
+    assert_eq!(h.reconcile(&local, "no").status.code(), Some(3));
+    fs::remove_file(h.dir.path().join("events/capacity.json")).unwrap();
+    let inbox = ok(h.call(&["remote", "inbox"], ""));
+    assert_eq!(inbox["manual_review"][0]["number"], 1);
+    assert_eq!(h.reconcile(&local, "no").status.code(), Some(4));
+    assert_eq!(h.reconcile(&state("m02"), "no").status.code(), Some(2));
+    assert_eq!(h.log().read().unwrap().len(), 1);
+    assert!(!h.dir.path().join("no").exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn recovery_connection_loss_keeps_local_state() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Hub::new();
+    let ssh = h.dir.path().join("offline");
+    fs::write(&ssh, "#!/bin/sh\nexit 255\n").unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    let input = h.dir.path().join("local");
+    let before = state("m01").to_string();
+    fs::write(&input, &before).unwrap();
+    let o = h
+        .cmd()
+        .env("OLP_HUB", "test.invalid")
+        .env("OLP_SSH", ssh)
+        .args([
+            "remote",
+            "inbox",
+            "--reconcile",
+            "local",
+            "--write-state",
+            "after",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        o.status.code(),
+        Some(75),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(fs::read_to_string(input).unwrap(), before);
+    assert!(!h.dir.path().join("after").exists());
+}
+
+#[test]
+fn reused_sequences_cannot_resume_a_different_log() {
+    let u = pool("m01", 2);
+    let new_hub = |title: &str| {
+        let h = Hub::new();
+        h.beat(&u, state("m01"));
+        h.config(json!([u]));
+        ok(h.dispatch("m01", title, &[]));
+        h
+    };
+    let original = new_hub("original");
+    let other = new_hub("other");
+    ok(original.reconcile(&state("m01"), "cursor"));
+    let s: Value =
+        serde_json::from_slice(&fs::read(original.dir.path().join("cursor")).unwrap()).unwrap();
+    assert_eq!(s["anchor"].as_str().unwrap().len(), 64);
+    original.beat(&u, s.clone());
+    ok(original.reconcile(&s, "cursor2"));
+    other.beat(&u, s.clone());
+    assert_eq!(other.reconcile(&s, "no").status.code(), Some(3));
+    refused(other.dispatch("auto", "stale", &[]), "cursor_mismatch");
+    assert!(!other.dir.path().join("no").exists());
+}

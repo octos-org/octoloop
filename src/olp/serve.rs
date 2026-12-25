@@ -698,7 +698,7 @@ pub fn run(argv: &[String]) -> i32 {
             if pane.is_some_and(|p| !super::card::is_pane(p)) {
                 return refuse("窗格标识不合法");
             }
-            let (events, floor, _) = match log.snapshot() {
+            let (events, floor, head) = match log.snapshot() {
                 Ok(events) => events,
                 Err(e) => {
                     eprintln!("olp-hub: {e}");
@@ -706,6 +706,13 @@ pub fn run(argv: &[String]) -> i32 {
                 }
             };
             let mut report = delivery_inbox(&events, &unit, pane);
+            super::reconcile::guard(
+                std::path::Path::new(&dir),
+                &events,
+                &unit,
+                head,
+                &mut report,
+            );
             if let Err(e) = super::task::notifications::hub(
                 &log,
                 std::path::Path::new(&dir),

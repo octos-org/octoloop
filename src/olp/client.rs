@@ -977,7 +977,7 @@ fn agent_status(pane: &str) -> String {
         })
         .unwrap_or_else(|| "unknown".to_string())
 }
-const INBOX_USAGE: &str = "用法: octoloop remote inbox [<窗格>]";
+const INBOX_USAGE: &str = "用法: octoloop remote inbox [<窗格> | --reconcile 本机状态 [--write-state 新文件]]\n--reconcile 只核对轮次和窗格，不发回执或唤醒。冲突时退出 3，游标不动。";
 const WATCH_USAGE: &str = "用法: octoloop remote watch <窗格> [--once] [--interval 秒] [--renudge 秒] [--retry 秒] [--follow-up 秒] [--idle-wait 秒] [--typed] [--notify 命令]\n      octoloop remote watch --notify <命令> [--once] [--interval 秒] [--follow-up 秒]";
 
 fn needs_log(prog: &str) -> bool {
@@ -1006,7 +1006,14 @@ fn pending(link: &Link, pane: Option<&str>) -> Result<serde_json::Value, (i32, S
 /// has not claimed, as JSON. Use `next.claim` to preserve its attempt.
 pub fn inbox(argv: &[String]) -> i32 {
     let prog = "olp remote inbox";
-    let w = match words(argv) {
+    let (args, recovery) = match super::reconcile::options(argv) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{prog}: {e}");
+            return 2;
+        }
+    };
+    let w = match words(&args) {
         Ok(w) if w.help => {
             println!(
                 "{INBOX_USAGE}\n\n列出派给本单元、还没领取的卡(JSON,items):body 是卡的全文,next 是接下来的命令(领取、回执)。\nheld 是已在手、还欠回执的卡;被外环打回的带 returned(打回的说明)。\npickup_only 只需补确认投递，不可再次执行。snoozed 中的任务暂停唤醒。\nmanual_review 中的卡已暂停唤醒，请先人工核对签批、依赖和本机授权。\n带窗格:只看派给这个窗格的卡。不带:本单元全部的卡,包括派卡时没有指定窗格的(主持是人时用这个)"
@@ -1033,8 +1040,18 @@ pub fn inbox(argv: &[String]) -> i32 {
             return 2;
         }
     };
+    if recovery
+        .as_ref()
+        .is_some_and(|o| !o.matches(&link.unit) || !w.rest.is_empty())
+    {
+        eprintln!("{prog}: 请指定本单元的完整状态文件且不限定单个窗格");
+        return 2;
+    }
     match pending(&link, w.rest.first().map(String::as_str)) {
         Ok(mut report) => {
+            if let Some(options) = recovery {
+                return options.run(&report);
+            }
             with_next_steps(&mut report);
             println!(
                 "{}",
