@@ -3,7 +3,7 @@
 //! records at a time. It has no ledger handle or authority to apply results.
 use super::ops::{self, Fault, Result, fail};
 use super::policy::{self, Source};
-use super::policy_status::{self, Engine, Failure, Hook};
+use super::policy_status::{self, Comparison, Engine, Failure, Hook};
 use clap::Parser;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -36,7 +36,7 @@ pub(super) trait Rules: Serialize + DeserializeOwned {
     fn check(&self, raw: &str) -> std::result::Result<Self::Decision, String>;
     /// Never store arbitrary strings from a command (reason, stderr, ...).
     fn summary(d: &Self::Decision) -> Value;
-    fn compare(b: &Self::Decision, p: &Self::Decision) -> &'static str;
+    fn compare(b: &Self::Decision, p: &Self::Decision) -> Comparison;
 }
 
 /// Never wait on another writer, run a policy, or acquire the event lock.
@@ -351,10 +351,10 @@ fn evaluate<F: Rules>(opts: &Options) -> Result<Value> {
                 Ok(d) => F::compare(&builtin, d),
                 Err(_) => {
                     errors += 1;
-                    "failed"
+                    Comparison::Failed
                 }
             };
-            if comparison == "same" {
+            if comparison == Comparison::Same {
                 same += 1;
             }
             rows.push(json!({"line":case.id,"ts":case.ts,"human_label":case.label,

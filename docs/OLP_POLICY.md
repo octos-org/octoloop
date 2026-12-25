@@ -93,7 +93,9 @@ target/release/octoloop policy shadow dispatch --replay "$DISPATCH_SAMPLES" \
 
 ## 可回放的基线
 
-[示例包](../examples/stall-policy/src/main.rs) 直接参与 OctoLoop 的一致性测试。它和默认停滞规则逐卡判断。每张卡先比较自己的静默时间与单元门槛，未配置才用全局门槛。外环待办不受忙碌心跳抑制。单元只持有一张工作卡时，忙碌心跳可抑制该卡的告警。同一单元有多张工作卡时，单元级忙碌无法证明其中任一张仍在推进。`silent_seconds` 顶层字段只供观察日志活跃度。
+[示例包](../examples/stall-policy/src/main.rs) 直接参与 OctoLoop 的一致性测试。它和默认停滞规则逐卡判断。每张卡先比较自己的静默时间与单元门槛，未配置才用全局门槛。外环待办不受忙碌心跳抑制。使用默认的单元级调度，且单元只持有一张工作卡时，忙碌心跳可抑制该卡的告警。同一单元有多张工作卡时，单元级忙碌无法证明其中任一张仍在推进。`silent_seconds` 顶层字段只供观察日志活跃度。
+
+启用窗格容量时，`cards[].ownership` 提供 `confirmed`、`holders`、`working` 和 `expired`。告警只认可与本轮预留一致、且有新鲜心跳的持有者。其他窗格的活动不能推迟该卡的告警。超过窗格占用有效期的卡提示核对进度，即使有持续忙碌的心跳。告警和看板保留最后一次有效阶段，心跳失联后持有状态未知。这些提示不会释放资源。
 
 ```sh
 cargo build --release --features relax
@@ -107,6 +109,8 @@ target/release/octoloop board stall --replay "$SAMPLES" --policy-crate examples/
 `octoloop doctor --json` 与看板快照的 `policy` 字段区分当前进程的编译能力、可执行文件探测、环境默认选择以及最近一次实际判定。探测只检查文件，不执行程序。配置 `OLP_RELAX` 指定运行程序不会自动启用策略。`--policy-crate` 只影响给出它的那次调用。`--policy` 是普通命令，即使命令指向自定义的 Relax 包装器。
 
 如需在不同进程间共享最近判定，令同一项目的看板、派单命令和停滞检查使用同一个专用 `OLP_POLICY_STATE_DIR`。每个入口只保留一条记录，写入采用原子替换。记录包含判定时间、请求与实际采用的引擎、耗时、判定类别、失败类别及可用的摘要。它不表示派单已经落盘。未开启时显示未记录。`--peek`、任务预演和回放不写入这些记录。命令摘要标识参数串，源码摘要覆盖 `Cargo.toml`、存在的 `Cargo.lock` 及 `src/` 文件，不代表外部依赖已固定。状态不含命令原文、标题、策略输出或 stderr。
+
+启用判定记录后，`last.comparison` 只记录与内置判定的差异类别。`same` 代表同一判定，`selection`、`pane`、`defer` 分别表示改选单元、改选窗格、主动暂缓。`notification`、`targets`、`owner`、`wording` 区分是否提示、提示对象、处理人和文字变化。`failed` 表示策略没有给出有效判定，此时再看 `failure`、`applied`、`outcome` 区分故障、回退与严格拒绝。单独使用内置规则无对照值。
 
 ## 让新策略先给建议
 

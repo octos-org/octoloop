@@ -183,7 +183,7 @@ A 是基线，B 是候选。六个运行编号互异，三对交替，`milli_tps
 octoloop unit heartbeat --unit m01 --pane-state ./pane-state.json
 ```
 
-按既有受限通道送到 Hub。也可给心跳进程设置 `OLP_PANE_STATE` 为绝对路径。看板把 Hub 预留的 `reserved` 与本地实测的 `reported` 分开显示。主持或集成程序根据真实持有情况更新文件，例如 `"holders":[{"pane":"w1:p1","number":8,"attempt_seq":25}]`，同时将 `synced_seq` 更新为已核对且不小于 25 的序号。空数组不释放任何预留。不要从忙碌标志推测正在处理哪张卡。
+按既有受限通道送到 Hub。也可给心跳进程设置 `OLP_PANE_STATE` 为绝对路径。看板把 Hub 预留的 `reserved` 与本地实测的 `reported` 分开显示。主持或集成程序根据真实持有情况更新文件，例如 `"holders":[{"pane":"w1:p1","number":8,"attempt_seq":25}]`，同时将 `synced_seq` 更新为已核对且不小于 25 的序号。看板中 `Idle` 按本次可信心跳统计，`Available` 还要扣除预留和复核积压等限制。上一份心跳失效后，保留派单和进度记录，窗格状态显示 `unknown`。空数组不释放任何预留。不要从忙碌标志推测正在处理哪张卡。
 
 在 Hub 试派一张有明确工具要求的卡。
 

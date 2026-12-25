@@ -18,6 +18,14 @@ struct Card {
     silent_seconds: i64,
     quiet: Option<u64>,
     phase: Option<String>,
+    ownership: Option<Ownership>,
+}
+
+#[derive(Deserialize)]
+struct Ownership {
+    confirmed: bool,
+    working: bool,
+    expired: bool,
 }
 
 pub fn decide(input: Value) -> Value {
@@ -25,18 +33,25 @@ pub fn decide(input: Value) -> Value {
     let mut alerts = Vec::new();
     for card in &f.cards {
         let outer = card.partition == "inbox";
-        if card.silent_seconds < card.quiet.unwrap_or(f.quiet) as i64 {
+        let expired = !outer && card.ownership.as_ref().is_some_and(|o| o.expired);
+        if !expired && card.silent_seconds < card.quiet.unwrap_or(f.quiet) as i64 {
             continue;
         }
         let peer = f
             .cards
             .iter()
             .any(|c| c.number != card.number && c.unit == card.unit && c.partition == "working");
-        if !outer && f.working_units.contains(&card.unit) && !peer {
+        let busy = card.ownership.as_ref().map_or_else(
+            || f.working_units.contains(&card.unit) && !peer,
+            |o| o.confirmed && o.working,
+        );
+        if !outer && !expired && busy {
             continue;
         }
         let cause = if outer {
             format!("等外环:{}", card.reason)
+        } else if expired {
+            format!("{} 窗格租期已过，请核对本轮进度", card.unit)
         } else if matches!(
             card.phase.as_deref(),
             Some("review" | "active" | "rework" | "returned")

@@ -26,7 +26,7 @@ use super::inbox::{Partition, items};
 use super::log::{AppendError, Draft, Event, Floor, Log};
 use super::ops::{self, Fault};
 use super::policy;
-use super::policy_status::{Hook, Outcome};
+use super::policy_status::{Comparison, Hook, Outcome};
 use super::protect::{Binding, Protection};
 use super::unit;
 
@@ -197,13 +197,17 @@ impl super::shadow::Rules for Facts {
     fn summary(d: &Decision) -> serde_json::Value {
         json!({"unit":d.unit,"pane":d.pane})
     }
-    fn compare(a: &Decision, b: &Decision) -> &'static str {
+    fn compare(a: &Decision, b: &Decision) -> Comparison {
         if a.unit == b.unit {
-            if a.pane == b.pane { "same" } else { "pane" }
+            if a.pane == b.pane {
+                Comparison::Same
+            } else {
+                Comparison::Pane
+            }
         } else if b.unit.is_none() {
-            "defer"
+            Comparison::Defer
         } else {
-            "selection"
+            Comparison::Selection
         }
     }
 }
@@ -1626,7 +1630,16 @@ fn submit(
                 } else {
                     Outcome::Unavailable
                 };
-                Hook::Dispatch.record(args.policy.as_ref(), started, outcome, failure);
+                Hook::Dispatch.record(
+                    args.policy.as_ref(),
+                    started,
+                    outcome,
+                    failure,
+                    asked
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map(|d| <Facts as super::shadow::Rules>::compare(&ours, d)),
+                );
             }
             if let Some(Err(why)) = &asked {
                 if args.strict_policy {

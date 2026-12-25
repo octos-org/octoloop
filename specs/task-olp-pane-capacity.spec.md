@@ -17,3 +17,8 @@
 - `adaptive_ranking_sees_unreserved_busy_panes_and_review_pressure` includes role pressure without double-counting reservations and prioritizes a shorter review queue on a tie. The default stays alphabetical.
 - `external_pane_preference_must_be_eligible_and_revalidated` allows an offered primary pane. An occupied pane cannot be requested even with a busy override. Recheck under the log lock and preserve strict refusal vs ordinary fallback.
 - `shipped_dispatch_crate_obeys_eligibility_and_adaptive_ranking` checks the shipped example against native selection for combinations of load, review pressure and eligibility, including no candidates.
+
+## Holder-aware monitoring
+
+- `a_busy_neighbor_does_not_hide_a_stall_and_stale_holders_are_unknown` counts only the matching current holder, marks stale telemetry unknown, and preserves both the last phase and reservation.
+- `shipped_stall_crate_respects_observed_holders_and_lease_expiry` compares the example with native rules for 16 combinations, including an overdue reservation with a working heartbeat.

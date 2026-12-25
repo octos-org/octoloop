@@ -62,6 +62,22 @@ pub(super) enum Outcome {
     Refused,
 }
 
+/// Shared by live diagnostics and offline comparisons. Only a finite
+/// vocabulary is persisted, never a policy's message or untrusted output.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Comparison {
+    Same,
+    Selection,
+    Pane,
+    Defer,
+    Notification,
+    Targets,
+    Owner,
+    Wording,
+    Failed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Observation {
     at: chrono::DateTime<chrono::Utc>,
@@ -71,6 +87,8 @@ struct Observation {
     applied: Option<Engine>,
     outcome: Outcome,
     failure: Option<Failure>,
+    #[serde(default)]
+    comparison: Option<Comparison>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,6 +154,7 @@ impl Hook {
         start: Instant,
         outcome: Outcome,
         failure: Option<&str>,
+        comparison: Option<Comparison>,
     ) {
         let Some(file) = self.file() else { return };
         let requested = Engine::of(source);
@@ -153,6 +172,11 @@ impl Hook {
             applied,
             outcome,
             failure: failure.map(Failure::of),
+            comparison: if failure.is_some() {
+                Some(Comparison::Failed)
+            } else {
+                comparison
+            },
             policy_sha256: source.and_then(source_digest),
         };
         if let Err(e) = serde_json::to_vec(&o)
@@ -266,8 +290,19 @@ impl Status {
         let one = |h: &HookStatus| {
             let last = match &h.last {
                 Some(o) => format!(
-                    "{} {:?} → {:?}, {:?}, {} ms, {:?}",
-                    o.at, o.requested, o.applied, o.outcome, o.elapsed_ms, o.failure
+                    "{} {:?} → {}, {:?}, {} ms{}{}",
+                    o.at,
+                    o.requested,
+                    o.applied
+                        .map_or_else(|| "拒绝".into(), |e| format!("{e:?}")),
+                    o.outcome,
+                    o.elapsed_ms,
+                    o.comparison
+                        .map(|c| format!("，对照 {c:?}"))
+                        .unwrap_or_default(),
+                    o.failure
+                        .map(|c| format!("，故障 {c:?}"))
+                        .unwrap_or_default()
                 ),
                 None if h.unreadable => "记录不可读".to_string(),
                 None if h.recording => "尚无记录".to_string(),

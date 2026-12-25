@@ -211,6 +211,7 @@ pub(super) struct UnitView {
     pub backlog: Backlog,
     review_backlog_max: usize,
     pub synced_seq: Option<u64>,
+    pub telemetry_known: bool,
     #[serde(skip)]
     pub anchor: Option<String>,
     pub reasons: Vec<&'static str>,
@@ -247,10 +248,43 @@ impl Backlog {
         }
     }
 }
+/// Observed ownership is separate from the reservation. Without a
+/// matching, current heartbeat a busy indicator cannot suppress a stall.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub(super) struct Ownership {
+    pub confirmed: bool,
+    pub holders: Vec<Slot>,
+    pub working: bool,
+    pub expired: bool,
+}
+
 impl UnitView {
+    fn ownership(&self, number: u64, seq: u64) -> Ownership {
+        let mut out = Ownership::default();
+        let reliable = self.telemetry_known
+            && self
+                .reasons
+                .iter()
+                .all(|s| matches!(*s, "unit_limit" | "review_limit" | "reconcile_expired"));
+        for p in self.panes.iter().filter(|p| {
+            p.reserved
+                .as_ref()
+                .is_some_and(|h| h.number == number && h.attempt_seq == seq)
+        }) {
+            out.expired |= p.expired;
+            if reliable && p.reserved == p.reported {
+                out.confirmed = true;
+                out.working |= p.status == "working";
+                out.holders.push(p.spec.clone());
+            }
+        }
+        out
+    }
+
     fn new(pool: &Pool, beat: &Value) -> Self {
         let mut v = Self {
             unit: pool.unit.clone(),
+            telemetry_known: beat["state"] == "healthy" && beat["dispatchable"] == true,
             generation: pool.generation,
             max_active: pool.max_active,
             review_backlog_max: pool.review_backlog_max,
@@ -289,6 +323,7 @@ impl UnitView {
                 .filter(|a| a["pane"] == slot.pane);
             let candidate = matching.next();
             let status = match candidate {
+                _ if !v.telemetry_known => "unknown",
                 None => "missing",
                 Some(_) if matching.next().is_some() => "ambiguous",
                 Some(a)
@@ -519,6 +554,14 @@ impl Request<'_> {
 }
 
 impl Report {
+    pub(super) fn ownership(&self, unit: &str, number: u64, seq: u64) -> Option<Ownership> {
+        self.enabled.then(|| {
+            self.units
+                .get(unit)
+                .map(|v| v.ownership(number, seq))
+                .unwrap_or_default()
+        })
+    }
     pub(super) fn build(dir: &Path, events: &[Event], records: &[Value]) -> Result<Self, String> {
         let profile = Profile::read(dir)?;
         let mut report = Self {

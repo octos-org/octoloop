@@ -65,6 +65,7 @@ fn policy_status_separates_capability_configuration_and_last_outcome() {
     assert_eq!(last["requested"], "command");
     assert_eq!(last["outcome"], "notify");
     assert_eq!(last["failure"], "launch");
+    assert_eq!(last["comparison"], "failed");
     assert_eq!(last["policy_sha256"].as_str().unwrap().len(), 64);
     assert!(
         !std::fs::read_to_string(d.join("state/stall.json"))
@@ -109,4 +110,44 @@ fn strict_dispatch_failure_is_observed_without_claiming_fallback() {
     assert!(last["applied"].is_null());
     assert_eq!(last["failure"], "launch");
     assert!(Log::at(d.join("events")).read().unwrap().is_empty());
+}
+
+#[test]
+fn doctor_reports_a_typed_comparison_without_candidate_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let log = Log::at(d.join("logs"));
+    log.append(Draft {
+        card: Some(1),
+        kind: "dispatched".into(),
+        unit: Some("m01".into()),
+        actor: "test".into(),
+        data: json!({"title":"private"}),
+        ..Default::default()
+    })
+    .unwrap();
+    std::fs::write(d.join("rule.py"), "print('{\"stalled\":false}')").unwrap();
+    let output = command(d)
+        .args([
+            "board",
+            "stall",
+            "logs",
+            "--policy",
+            "python3 rule.py",
+            "--quiet",
+            "0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let status = read(d);
+    assert_eq!(status["stall"]["last"]["comparison"], "notification");
+    assert_eq!(status["stall"]["last"]["outcome"], "quiet");
+    assert_eq!(status["stall"]["last"]["applied"], "command");
+    assert!(!status.to_string().contains("rule.py"));
 }

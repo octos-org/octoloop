@@ -703,3 +703,50 @@ print(json.dumps({'unit':'m01','pane':'w1:p1' if sys.argv[1]=='race' else 'w1:p2
         "w1:p1"
     );
 }
+
+#[test]
+fn a_busy_neighbor_does_not_hide_a_stall_and_stale_holders_are_unknown() {
+    let h = Hub::new();
+    let u = pool("m01", 2);
+    h.adaptive(json!([u]));
+    h.beat(&u, state("m01"));
+    ok(h.dispatch("auto", "test", &[]));
+    let quiet = || {
+        ok(h.call(
+            &[
+                "board", "stall", "events", "--peek", "--json", "--quiet", "0",
+            ],
+            "",
+        ))
+    };
+    let mut observed = u.clone();
+    observed["panes"][1]["status"] = json!("working");
+    h.beat(&observed, state("m01"));
+    let r = quiet();
+    assert_eq!(r["stalled"], true, "{r}");
+    assert_eq!(r["alerts"][0]["phase"], "waiting");
+    assert_eq!(r["alerts"][0]["ownership"]["confirmed"], false);
+    h.add(1, "progress", json!({"node":"claimed","attempt_seq":1}));
+    let mut local = state("m01");
+    local["synced_seq"] = json!(2);
+    local["holders"] = json!([{"pane":"w1:p1","number":1,"attempt_seq":1}]);
+    h.beat(&observed, local.clone());
+    let r = quiet();
+    assert_eq!(r["alerts"][0]["ownership"]["holders"][0]["pane"], "w1:p1");
+    assert_eq!(r["alerts"][0]["ownership"]["working"], false);
+    observed["panes"][0]["status"] = json!("working");
+    h.beat(&observed, local);
+    assert_eq!(quiet()["stalled"], false);
+    let path = h.dir.path().join("units/heartbeat/m01.json");
+    let mut raw: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    raw["received_at"] = json!(1);
+    fs::write(path, raw.to_string()).unwrap();
+    let v = &h.status()["units"]["m01"];
+    assert_eq!(v["panes"][0]["status"], "unknown");
+    assert_eq!(v["telemetry_known"], false);
+    assert_eq!(v["panes"][0]["reserved"]["number"], 1);
+    let alert = &quiet()["alerts"][0];
+    assert_eq!(alert["telemetry_unknown"], true);
+    assert_eq!(alert["phase"], "claimed");
+    assert_eq!(alert["ownership"]["holders"], json!([]));
+}

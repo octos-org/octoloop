@@ -163,6 +163,19 @@ button, input { font: inherit; color: inherit; }
 .topo-cards-row { display: flex; flex-wrap: wrap; gap: 5px; }
 
 /* Units & Cluster Details */
+.units-layout.pooled { display: grid; grid-template-columns: minmax(250px, 300px) minmax(0, 1fr); }
+.units-layout.pooled #units-body { grid-column: 1; grid-row: 1; }
+.units-layout.pooled #capacity-body { grid-column: 2; min-width: 0; }
+.units-layout.pooled .unit-grid { grid-template-columns: 1fr; }
+#capacity-body .group-label { margin: 12px 0 8px; }
+#capacity-body .unit-card + .unit-card { margin-top: 10px; }
+#capacity-body .unit-top { flex-wrap: wrap; }
+.pane-table { font-family: var(--mono); font-size: 11px; }
+.pane-table th, .pane-table td { padding: 6px 8px; }
+@media (max-width: 1120px) {
+  .units-layout.pooled { display: block; }
+  .units-layout.pooled .unit-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
+}
 .group-label { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin: 2px 0 8px; letter-spacing: 0.5px; }
 .group-label + .unit-grid { margin-bottom: 12px; }
 .unit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 10px; }
@@ -330,8 +343,10 @@ td.wrap { white-space: normal; max-width: 320px; }
       <h2>Cluster &amp; Units Details</h2>
       <span id="units-sub" class="meta-txt"></span>
     </div>
-    <div id="capacity-body" class="panel-bd" hidden></div>
-    <div id="units-body" class="panel-bd"><div class="empty">Loading units…</div></div>
+    <div id="units-layout" class="units-layout">
+      <div id="capacity-body" class="panel-bd" hidden></div>
+      <div id="units-body" class="panel-bd"><div class="empty">Loading units…</div></div>
+    </div>
   </section>
 
   <section class="panel">
@@ -678,7 +693,7 @@ td.wrap { white-space: normal; max-width: 320px; }
     const unitNodesHtml = units.length ? units.map((u) => {
       const uCards = openByUnit.get(u.unit) || [];
       const info = unitLinkInfo(u, uCards);
-      const agents = Array.isArray(u.agents) ? u.agents : [];
+      const agents = observedAgents(u);
       const perm = u.permission || "unknown";
       const isSelected = state.selectedUnit === u.unit;
       const isDimmed = state.selectedUnit != null && !isSelected;
@@ -781,7 +796,7 @@ td.wrap { white-space: normal; max-width: 320px; }
   }
 
   function renderUnitCard(u, isCluster) {
-    const agents = Array.isArray(u.agents) ? u.agents : [];
+    const agents = observedAgents(u);
     const reviewers = Array.isArray(u.reviewers) ? u.reviewers : [];
     const openNums = Array.isArray(u.open_card_numbers) ? u.open_card_numbers : [];
     const reasons = Array.isArray(u.reasons) ? u.reasons : [];
@@ -837,8 +852,15 @@ td.wrap { white-space: normal; max-width: 320px; }
     </div>`;
   }
 
+  function observedAgents(u) {
+    const agents = Array.isArray(u.agents) ? u.agents : [];
+    return u.state === "stale" || u.state === "offline"
+      ? agents.map(a => ({...a, status: "unknown"})) : agents;
+  }
+
   function renderCapacity(c) {
     const target = $("capacity-body");
+    $("units-layout").classList.toggle("pooled", Boolean(c?.enabled && !c.error));
     target.hidden = !c;
     if (!c) return;
     if (c.error) {
@@ -847,28 +869,40 @@ td.wrap { white-space: normal; max-width: 320px; }
     }
     const b = c.backlog || {};
     const age = b.oldest_review_at ? fmtDur((Date.now() - Date.parse(b.oldest_review_at)) / 1000) : fmtDur(b.oldest_review_seconds);
-    const holder = (h) => h ? `#${esc(h.number)} · attempt ${esc(h.attempt_seq)}` : "—";
+    const holder = (h, label) => h ? `<span class="tag clickable" data-card="${esc(h.number)}" title="Open card">${label} #${esc(h.number)} · ${esc(h.attempt_seq)}</span>` : "—";
     const panes = (u) => (u.panes || []).map(p => {
       const tone = p.expired ? "bad" : p.available ? "ok" : p.reserved ? "info" : "warn";
-      return `<div class="unit-row"><span class="tag ${tone}">${esc(p.role)} · ${esc(p.pane)} · ${esc(p.kind)}</span>
-        <span class="meta-txt">${esc(p.status)} · ${p.expired ? "expired" : p.available ? "available" : esc(p.phase || "unavailable")}</span></div>
-        <div class="unit-row meta-txt">Last dispatch ${esc(p.last_dispatch_seq || "—")} · Reserved ${holder(p.reserved)} · reported ${holder(p.reported)}</div>`;
+      const admission = p.expired ? "expired" : p.available ? "available" : p.phase || "paused";
+      return `<tr><td>${esc(p.pane)}</td><td>${esc(p.role)} · ${esc(p.kind)}</td>
+        <td>${esc(p.status)}</td><td><span class="tag ${tone}">${esc(admission)}</span></td>
+        <td>${holder(p.reserved, "Reserved")}</td><td>${holder(p.reported, u.telemetry_known ? "reported" : "last seen")}</td>
+        <td>${esc(p.last_dispatch_seq || "—")}</td></tr>`;
     }).join("");
+    const reasons = {
+      review_limit: "Review limit reached", unit_limit: "Card limit reached", unhealthy: "Check heartbeat",
+      holder_mismatch: "Holder mismatch", cursor_mismatch: "Check log cursor", reconcile_expired: "Lease expired",
+      generation_unconfirmed: "Confirm generation", reserved_pane_unconfirmed: "Check reserved pane"
+    };
     const pools = Object.values(c.units || {}).map(u => {
-      const free = ["host", "implement", "review"].map(role =>
-        `${role} ${u.panes.filter(p => p.available && p.role === role).length}`).join(" · ");
-      return `<div class="unit-card"><div class="unit-top"><span class="unit-name">${esc(u.unit)}</span>
-        <span class="tag info">${esc(u.open)} / ${esc(u.max_active)} cards</span></div>
-        <div class="unit-row meta-txt">Generation ${esc(u.generation)} · synced ${esc(u.synced_seq ?? "unknown")}</div>
-        <div class="unit-row meta-txt">Free · ${free}</div>
-        <div class="unit-row meta-txt">Review ${esc(u.backlog.review)}${u.review_backlog_max ? " / " + esc(u.review_backlog_max) : ""} · tools ${esc(u.tools?.join(", ") || "—")}</div>
-        <div class="unit-row">${u.reasons.map(r => `<span class="tag warn">${esc(r)}</span>`).join("")}</div>${panes(u)}</div>`;
+      const idle = u.panes.filter(p => p.status === "idle").length;
+      const eligible = u.panes.filter(p => p.available).length;
+      const byRole = ["host", "implement", "review"].filter(role => u.panes.some(p => p.role === role))
+        .map(role => `${role} ${u.panes.filter(p => p.available && p.role === role).length}`).join(" · ");
+      return `<div class="unit-card"><div class="unit-top"><div class="unit-row"><span class="unit-name">${esc(u.unit)}</span>
+        <span class="tag info">${esc(u.open)} / ${esc(u.max_active)} cards</span>
+        <span class="tag">Idle ${u.telemetry_known ? idle : "unknown"}</span><span class="tag ${eligible ? "ok" : "warn"}">Available ${eligible}</span>
+        ${u.reasons.map(r => `<span class="tag warn" title="${esc(r)}">${esc(reasons[r] || r)}</span>`).join("")}</div>
+        <span class="meta-txt">Generation ${esc(u.generation)} · synced ${esc(u.synced_seq ?? "unknown")}</span></div>
+        <div class="unit-row meta-txt">Available by role · ${byRole} &nbsp; | &nbsp; Review ${esc(u.backlog.review)}${u.review_backlog_max ? " / " + esc(u.review_backlog_max) : ""} &nbsp; | &nbsp; Tools ${esc(u.tools?.join(", ") || "—")}</div>
+        <div class="table-wrap"><table class="pane-table"><thead><tr>
+          <th>Pane</th><th>Role · Agent</th><th>Observed</th><th>Assignment</th><th>Hub · Attempt</th><th>Unit · Attempt</th><th>Last seq</th>
+        </tr></thead><tbody>${panes(u)}</tbody></table></div></div>`;
     }).join("");
     target.innerHTML = `<div class="unit-row">
       <span class="tag violet">Inner review ${esc(b.review)}${b.review ? " · oldest " + esc(age) : ""}</span>
       <span class="tag info">Rework ${esc(b.rework)}</span><span class="tag">Outer decision ${esc(b.outer)}</span>
       ${c.enabled ? "" : '<span class="meta-txt">Unit-level scheduling</span>'}</div>
-      ${pools ? `<div class="group-label">Pane capacity · ${c.strategy === "least_loaded" ? "Least loaded" : "First eligible"}</div><div class="unit-grid">${pools}</div>` : ""}`;
+      ${pools ? `<div class="group-label">Pane capacity · ${c.strategy === "least_loaded" ? "Least loaded" : "First eligible"}</div>${pools}` : ""}`;
   }
 
   function renderUnits(d) {
@@ -1043,7 +1077,7 @@ td.wrap { white-space: normal; max-width: 320px; }
     const engine = {builtin:"内置", command:"外部命令", relax:"Relax"};
     function hook(label, h) {
       const o = h.last;
-      const result = o ? `${fmtTime(o.at)} · ${engine[o.requested]} → ${engine[o.applied] || "拒绝"} · ${o.outcome} · ${o.elapsed_ms} ms${o.failure ? " · " + o.failure : ""}${o.policy_sha256 ? " · "+o.policy_sha256.slice(0, 12) : ""}`
+      const result = o ? `${fmtTime(o.at)} · ${engine[o.requested]} → ${engine[o.applied] || "拒绝"} · ${o.outcome} · ${o.elapsed_ms} ms${o.comparison ? " · " + o.comparison : ""}${o.failure ? " · " + o.failure : ""}${o.policy_sha256 ? " · "+o.policy_sha256.slice(0, 12) : ""}`
         : (h.unreadable ? "状态不可读" : (h.recording ? "尚无记录" : "未开启记录"));
       return `<div class="mkpi"><div class="mkpi-label">${label} · 默认${esc(engine[h.default_engine])}${h.shadow_outbox_configured ? " · 已配置旁路采样" : ""}</div>
         <div class="mkpi-sub">最近判定 ${esc(result)}</div></div>`;
