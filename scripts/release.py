@@ -20,6 +20,13 @@ REPO = "octos-org/octoloop"
 TARGETS = ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 DIST = ROOT / "target" / "dist"
 SUMS = "SHA256SUMS"
+# These are the only example files embedded at build time. Keep the allowlist
+# closed to site configurations, compiled outputs and extra policy programs.
+POLICY_TEMPLATES = {
+    f"examples/{kind}-policy/{file}"
+    for kind in ("dispatch", "stall")
+    for file in ("Cargo.toml.in", "Cargo.lock", "src/main.rs")
+}
 
 
 def require(ok, message):
@@ -111,6 +118,7 @@ def check_crate(path, version, sha):
             source = "Cargo.toml" if name == "Cargo.toml.orig" else name
             require(
                 re.fullmatch(r"src/.+\.rs|docs/(?:OCTOLOOP_|OLP_)[^/]+\.md", source)
+                or source in POLICY_TEMPLATES
                 or source
                 in {
                     "Cargo.toml",
@@ -126,6 +134,10 @@ def check_crate(path, version, sha):
             )
             expected = subprocess.check_output(["git", "show", f"{sha}:{source}"])
             require(archive.extractfile(entry).read() == expected, f"Changed crate source {source}")
+        # Older crates had no policy templates. Once present they form a
+        # single bundle, and every member must match its pinned source.
+        if names & POLICY_TEMPLATES:
+            require(POLICY_TEMPLATES <= names, "Incomplete policy templates")
         require(
             {
                 ".cargo_vcs_info.json",
