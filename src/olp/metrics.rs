@@ -90,7 +90,7 @@ pub struct Row {
 /// What the work cost, as the units reported it (`olp remote usage`).
 /// Told by whoever did the work, never measured here; cards without a
 /// report are simply not in it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct Usage {
     pub reports: u64,
     pub input_tokens: u64,
@@ -104,7 +104,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn count(&mut self, event: &Event) {
+    pub(super) fn count(&mut self, event: &Event) {
         let number = |field: &str| event.data.get(field).and_then(|v| v.as_u64()).unwrap_or(0);
         self.reports += 1;
         self.input_reports += u64::from(event.data["input_tokens"].is_u64());
@@ -119,7 +119,7 @@ impl Usage {
         }
     }
 
-    fn add(&mut self, other: &Usage) {
+    pub(super) fn add(&mut self, other: &Usage) {
         self.reports += other.reports;
         self.input_reports += other.input_reports;
         self.output_reports += other.output_reports;

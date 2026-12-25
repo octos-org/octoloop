@@ -236,7 +236,17 @@ pub(super) fn requirement(events: &[Event]) -> Result<Require> {
     Ok(pinned(events)?.map_or(Require::Marked, |p| p.require))
 }
 pub(super) fn required(events: &[Event], task: Option<&Task>, resource: bool) -> Result<bool> {
-    Ok(requirement(events)?.needs_signature(task, resource))
+    let external = task
+        .and_then(|t| t.plan.request_ref.as_deref())
+        .is_some_and(|r| {
+            events.iter().any(|e| {
+                super::project::durable(e)
+                    && e.data["op"] == "submitted"
+                    && e.data["request_ref"] == r
+                    && e.data["request"]["resources"].is_object()
+            })
+        });
+    Ok(requirement(events)?.needs_signature(task, resource || external))
 }
 
 fn epoch(events: &[Event], task: &str) -> u64 {
@@ -461,17 +471,21 @@ pub(super) fn preflight(events: &[Event], t: &Task, path: &Path) -> Result<Optio
     verified(events, t, &Purpose::Dispatch, path).map(Some)
 }
 
-pub(super) fn admit(
+/// External schedulers can wait longer than the approval TTL. Verify the
+/// detached signature outside the log lock, then compare the grant inside it.
+pub(super) fn job_proof(events: &[Event], task: &Task, path: &Path) -> Result<Option<Proof>> {
+    if required(events, Some(task), true)? {
+        return verified(events, task, &Purpose::Dispatch, path).map(Some);
+    }
+    Ok(None)
+}
+
+pub(super) fn check_grant(
     events: &[Event],
     task: Option<&Task>,
     resource: bool,
     proof: Option<&Proof>,
 ) -> Result<()> {
-    if let Some(t) = task {
-        if Task::get(events, &t.plan.id)? != *t || t.assigned(events).is_some() {
-            return fail(5, "任务已派发或计划发生变化");
-        }
-    }
     if !required(events, task, resource)? {
         return Ok(());
     }
@@ -487,26 +501,41 @@ pub(super) fn admit(
     Ok(())
 }
 
+pub(super) fn admit(
+    events: &[Event],
+    task: Option<&Task>,
+    resource: bool,
+    proof: Option<&Proof>,
+) -> Result<()> {
+    if let Some(t) = task {
+        if Task::get(events, &t.plan.id)? != *t || t.assigned(events).is_some() {
+            return fail(5, "任务已派发或计划发生变化");
+        }
+    }
+    check_grant(events, task, resource, proof)
+}
+
 /// Governance events remain live. Publication also needs the signed push
 /// history of already compacted cards, in original sequence order.
 fn history(log: &Log) -> Result<Vec<Event>> {
     Ok(log
         .page(0, usize::MAX, |e| {
-            matches!(
-                e.kind.as_str(),
-                "task_created"
-                    | "approved"
-                    | "evidence_attested"
-                    | "ack"
-                    | "archived"
-                    | "approval_revoked"
-                    | "approval_policy"
-                    | "dispatched"
-                    | "returned"
-                    | "accepted"
-                    | "voided"
-                    | "pushed"
-            )
+            super::project::durable(e)
+                || matches!(
+                    e.kind.as_str(),
+                    "task_created"
+                        | "approved"
+                        | "evidence_attested"
+                        | "ack"
+                        | "archived"
+                        | "approval_revoked"
+                        | "approval_policy"
+                        | "dispatched"
+                        | "returned"
+                        | "accepted"
+                        | "voided"
+                        | "pushed"
+                )
         })?
         .events)
 }
@@ -539,6 +568,7 @@ pub(super) fn promote(
     if let Some(t) = &task {
         // History includes archived cards, so do not splice in the floor a second time.
         let graph = Graph::read(&Log::at(log), &events, &Floor::default())?;
+        graph.admit(t)?;
         if !graph.completed(&t.plan.id) || candidate(&events, t)?.2 != head {
             return fail(5, "任务、交付证据或前置任务已失效，禁止发布");
         }

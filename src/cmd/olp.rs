@@ -35,6 +35,10 @@ const BUNDLE: &[(&str, &[u8])] = &[
         include_bytes!("../../docs/OLP_SCHEDULING.md"),
     ),
     (
+        "docs/OLP_PROJECTS.md",
+        include_bytes!("../../docs/OLP_PROJECTS.md"),
+    ),
+    (
         "docs/OLP_SESSION.md",
         include_bytes!("../../docs/OLP_SESSION.md"),
     ),
@@ -677,6 +681,18 @@ const COMMANDS: &[Entry] = &[
         help: "按 UUID 对账并续接已登记的会话",
     },
     Entry {
+        group: "request",
+        action: None,
+        target: Target::Rust(crate::olp::project::request::run),
+        help: "项目成员申请、撤权、受限 SSH 收件与分权查询",
+    },
+    Entry {
+        group: "job",
+        action: None,
+        target: Target::Rust(crate::olp::project::job::run),
+        help: "登记外部调度意图、核对作业实例与清场回执",
+    },
+    Entry {
         group: "task",
         action: None,
         target: Target::Rust(crate::olp::task::run),
@@ -745,7 +761,8 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         ("resource", Some("status")) => meta_of(Any, no, no),
         ("resource", Some("handoff")) => meta_of(Any, None, yes),
         ("session" | "resume", None) => meta_of(Any, None, None),
-        ("task" | "approval", None) => meta_of(Hub, None, None),
+        ("request", None) => meta_of(Any, None, None),
+        ("task" | "approval" | "job", None) => meta_of(Hub, None, None),
         ("reader", None) => meta_of(Any, None, no),
         ("board", Some("recover")) => meta_of(Hub, yes, yes),
         ("init", None) | ("skill", Some("install")) => meta_of(Any, yes, no),

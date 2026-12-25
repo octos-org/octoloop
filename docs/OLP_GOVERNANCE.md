@@ -42,6 +42,8 @@ octoloop approval init --log "$log" --allowed-signers "$trust" --require all
 
 任务可带 `depends_on`、`priority`、`required_evidence` 和 `go_once`。详见[任务依赖、验收证据与按需调度](OLP_SCHEDULING.md)。
 
+多成员项目的 `request_ref` 绑定申请人、任务输入和资源需求，进入计划签批摘要。启用 `--require resources` 时，声明外部资源的申请也需签批。排队后启动前重新核验。外部作业成功、清场并收到同一轮次的新回执后才可采认。见[项目成员与外部作业](OLP_PROJECTS.md)。
+
 `task add` 校验 JSON 文件并把规范化的计划和摘要写入日志，不执行正文。相同 ID 的相同计划可重试，变更计划请另立 ID。`task status` 返回待审计划。示例文件 `plan.json` 如下。
 
 ```json

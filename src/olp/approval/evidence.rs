@@ -277,7 +277,19 @@ pub(in crate::olp) fn commit(
     };
     let p = proof.ok_or_else(|| Fault(5, "缺少任务采认核对记录".into()))?;
     let t = &p.task;
-    Graph::read(log, events, floor)?.admit(t)?;
+    let graph = Graph::read(log, events, floor)?;
+    graph.admit(t)?;
+    if let Some(reference) = graph.project.accept_job(
+        t,
+        n,
+        p.delivery.attempt_seq,
+        p.delivery.push_seq,
+        p.delivery.head.as_deref(),
+        p.delivery.receipt_seq,
+    )? {
+        draft.data["job_ref"] = reference.into();
+        draft.data["push_seq"] = json!(p.delivery.push_seq);
+    }
     if e.data["task"] != t.binding()
         || Task::get(events, &t.plan.id)? != *t
         || delivery(events, t)? != p.delivery

@@ -41,6 +41,9 @@ pub(super) struct Pull {
     dry_run: bool,
     #[arg(long)]
     apply: bool,
+    /// 同优先级内优先未结派单少、距上次派单久的成员，默认保持原排序
+    #[arg(long)]
+    balance_members: bool,
     #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u32).range(1..=256))]
     limit: u32,
     /// 持续轮询，仅可在 --apply 下使用
@@ -165,7 +168,8 @@ fn round(log: &Log, path: &Path, pull: &Pull, expected: Option<u64>) -> Result<V
     let mut chosen = vec![];
     let mut blocked = vec![];
     let mut deferred = 0;
-    for task in ranked {
+    let mut queue = super::balance::Queue::new(&graph, ranked, pull.balance_members);
+    while let Some((task, owner, load)) = queue.pop() {
         let id = &task.plan.id;
         let unmet = graph.waiting(task);
         if !unmet.is_empty() {
@@ -197,6 +201,10 @@ fn round(log: &Log, path: &Path, pull: &Pull, expected: Option<u64>) -> Result<V
                 row["priority"] = json!(task.plan.priority);
                 row["unlocks"] = json!(gain(id));
                 row["created"] = json!(pull.apply);
+                if pull.balance_members {
+                    row["member_load"] = json!(load);
+                    queue.selected(owner, chosen.len() + 1);
+                }
                 if !pull.apply {
                     row["proposed_number"] = row["number"].take();
                     row.as_object_mut().unwrap().remove("number");

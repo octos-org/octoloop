@@ -1,5 +1,6 @@
 //! An immutable task is admitted once. Its assignment and progress are
 //! projections of dispatch/return/receipt events, never a parallel database.
+mod balance;
 pub(super) mod graph;
 pub(super) mod notifications;
 pub(super) mod schedule;
@@ -57,6 +58,9 @@ pub(super) struct Plan {
     pub after_experiments: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_gate: Option<approval::paired::Gate>,
+    /// A content-addressed request in this project's log. Part of the signed plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_ref: Option<String>,
 }
 
 impl Plan {
@@ -103,6 +107,13 @@ impl Plan {
 
     fn validate(&self, log: &Path) -> Result<()> {
         graph::validate(self)?;
+        if self
+            .request_ref
+            .as_deref()
+            .is_some_and(|r| !super::protect::valid_hash(r))
+        {
+            return fail(2, "request_ref 必须是项目申请的 64 位小写摘要");
+        }
         if self.require_tools.len() > 32
             || self
                 .require_tools
@@ -267,7 +278,8 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                 let digest = ops::digest(&serde_json::to_vec(&plan)?);
                 let mut previous = None;
                 let written = ops::mutate(&log, |events, floor| {
-                    Graph::read(&log, events, floor)?.check_parents(&plan)?;
+                    let graph = Graph::read(&log, events, floor)?;
+                    graph.check_parents(&plan)?;
                     if plan.paired_gate.is_some() {
                         approval::require_scorer(events)?;
                     }
@@ -282,6 +294,7 @@ pub(crate) fn run(argv: &[String]) -> i32 {
                         previous = Some(existing.seq);
                         return Ok(vec![]);
                     }
+                    graph.project.check_new_plan(&plan)?;
                     if log
                         .event_for_key(events, floor, &format!("task/{}", plan.id))?
                         .is_some()

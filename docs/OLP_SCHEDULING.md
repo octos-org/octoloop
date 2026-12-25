@@ -29,6 +29,8 @@ octoloop task pull --log "$log" --dry-run --limit 3
 
 ## 先预览，按项目决定是否启用
 
+多人项目可选 `task pull --balance-members`。同优先级下，先选未结派单少的成员，再选距上次派单轮次较远的成员，最后沿用直接解阻数和登记顺序。未绑定申请的计划同属一个分组。仅本轮成功选择的任务占一次轮次。排序依据单次读取的任务快照，实际写入仍核对最新权限、依赖和容量。成员负载与外部作业资源用量的区别见[项目成员与外部作业](OLP_PROJECTS.md)。
+
 默认手动模式。`task dispatch build --log "$log"` 派指定任务。`task pull` 默认只读，既不启动调度服务，也不写事件或样本。预览使用内置规则，跳过 `OLP_DISPATCH_POLICY` 选择程序，若跳过会标注 `external_policy_skipped`。实际单元、卡号和轮次以最终派单结果为准。
 
 可选的自动调度需同时满足日志中启用 `auto` 和调用方给出 `--apply`。`configure` 本身不启动进程。

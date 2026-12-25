@@ -25,6 +25,9 @@ OctoLoop = OLP(Outer-Loop Protocol,协议名,当前 olp/v3)之上的产品化封
 |---|---|---|
 | 用统一入口跑任何 OctoLoop 工具(不用找 `scripts/`) | `docs/OLP_CLI.md` | `octoloop <组> <动作>`,如 `octoloop dispatch`、`octoloop remote mirror` |
 | 核对派单、返工轮次与签批 | `docs/OLP_GOVERNANCE.md` | `octoloop remote inbox`、`octoloop approval` |
+| 以个人身份提交申请、看本人的进度或查看获准的项目汇总 | `docs/OLP_PROJECTS.md` | `octoloop request schema --json`、`octoloop request dashboard --hub ALIAS --project NAME --json` |
+| 主审核对待受理申请和待核销作业 | `docs/OLP_PROJECTS.md` | `octoloop request inbox --log DIR --json`。先核对输入，把批准的申请引用写入计划 |
+| 受信适配器核对外部调度器的作业回执 | `docs/OLP_PROJECTS.md` | `octoloop job schema --json`。遇到失联或未知结果停止重试启动，先对账 |
 | 检查任务依赖、验收证据与待人工核对项 | `docs/OLP_SCHEDULING.md` | `octoloop task status` |
 | 续接已登记的会话或核对 Rex 恢复条件 | `docs/OLP_SESSION.md` | `octoloop resume <UUID> --check --json` |
 | 在已登记的专用单元用 Octos 无头领卡或续跑 | `docs/OLP_HEADLESS.md` | `octoloop remote worker --help` |

@@ -296,6 +296,10 @@ pub fn run(action: &str, argv: &[String]) -> i32 {
                 )));
             }
             open_card(events, n)?;
+            if matches!(action, "return" | "void") {
+                super::project::Registry::check_transition(events, n, action == "return")
+                    .map_err(|e| Refusal::Rule(e.1))?;
+            }
             // A return of already settled work creates a new occupied
             // slot. A correction on an active card keeps its existing one.
             if action == "return"

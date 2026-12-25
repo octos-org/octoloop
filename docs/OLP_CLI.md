@@ -20,6 +20,8 @@ Octos 多提供方、跨级交付、冻结路径、独占交接与配对实验�
 
 [任务依赖与验收](OLP_SCHEDULING.md) 说明 `task configure`、`task pull`、`approval challenge --evidence` 和 `manual_review`。合约见 `.spec/task-olp-scheduler.spec.md`。
 
+[项目成员与外部作业](OLP_PROJECTS.md) 说明 `request send|dashboard`、`task pull --balance-members` 与 `job prepare|check|record|reconcile`。用 `request schema --json` 和 `job schema --json` 离线读取输入契约。行为合约见 `specs/task-olp-project-jobs.spec.md`。
+
 ## 1. 写入和迁移
 
 新项目运行 `octoloop init .`，先检查 `AGENTS.md`。迁移已有项目时保留原板、历史归档、

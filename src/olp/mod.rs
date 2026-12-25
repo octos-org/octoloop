@@ -44,6 +44,7 @@ pub mod phase;
 pub mod policy;
 pub mod policy_status;
 pub mod proc;
+pub(crate) mod project;
 pub(crate) mod protect;
 pub(crate) mod reader;
 mod reconcile;

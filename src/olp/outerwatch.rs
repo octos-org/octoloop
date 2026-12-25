@@ -303,7 +303,7 @@ pub fn run(argv: &[String]) -> i32 {
         }
     };
     loop {
-        let (mut events, _, mut head) = match store.snapshot() {
+        let (mut events, mut floor, mut head) = match store.snapshot() {
             Ok(snapshot) => snapshot,
             Err(e) => {
                 eprintln!("{prog}: {e}");
@@ -330,7 +330,7 @@ pub fn run(argv: &[String]) -> i32 {
             evolve(prog, log);
             cursor.evolved_on = today;
             changed = true;
-            (events, _, head) = match store.snapshot() {
+            (events, floor, head) = match store.snapshot() {
                 Ok(snapshot) => snapshot,
                 Err(e) => {
                     eprintln!("{prog}: {e}");
@@ -352,10 +352,18 @@ pub fn run(argv: &[String]) -> i32 {
             }
             _ => e.card.is_none_or(|n| !settled.contains(&n)),
         };
-        let waiting = events
-            .iter()
-            .filter(|e| e.seq > cursor.seen && for_outer(e) && still_open(e))
-            .count();
+        let project_waiting = match super::project::watch(&store, &events, &floor, cursor.seen) {
+            Ok(n) => n,
+            Err(_) => {
+                eprintln!("{prog}: 无法核对项目待办，保留游标");
+                return 4;
+            }
+        };
+        let waiting = project_waiting
+            + events
+                .iter()
+                .filter(|e| e.seq > cursor.seen && for_outer(e) && still_open(e))
+                .count();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -403,13 +411,20 @@ pub fn run(argv: &[String]) -> i32 {
             } else {
                 None
             };
+            let mut prompt = sentence(log);
+            if project_waiting > 0 {
+                prompt.push_str(&format!(
+                    "。项目待办请执行 octoloop request inbox --log {} --json",
+                    super::outer::quote(log)
+                ));
+            }
             let taken = idle
                 && herdr(
                     &[
                         "agent",
                         "prompt",
                         &pane,
-                        &sentence(log),
+                        &prompt,
                         "--wait",
                         "--until",
                         "working",
