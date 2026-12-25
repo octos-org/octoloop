@@ -200,6 +200,8 @@ pub enum EventKind {
     Dangling,
     /// The unit took the card (`进度(#N): claimed`).
     Claimed,
+    /// Recognised progress on an open attempt, never a verdict.
+    Progress(&'static str),
     /// The unit's watcher could not hand the card to its pane
     /// (`进度(#N): undelivered`).
     Undelivered,
@@ -409,6 +411,9 @@ pub fn scan(text: &str) -> Scan {
                 let node = detail.trim_start_matches([':', '：', ' ']);
                 let kind = match node.split_whitespace().next() {
                     Some("claimed") => Some(EventKind::Claimed),
+                    Some("review") => Some(EventKind::Progress("review")),
+                    Some("rework") => Some(EventKind::Progress("rework")),
+                    Some("worker_checkpoint") => Some(EventKind::Progress("worker_checkpoint")),
                     Some("undelivered") => Some(EventKind::Undelivered),
                     _ => None,
                 };

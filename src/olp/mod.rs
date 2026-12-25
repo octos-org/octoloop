@@ -39,6 +39,7 @@ pub(crate) mod notes;
 mod ops;
 pub mod outer;
 pub mod outerwatch;
+pub mod phase;
 pub mod policy;
 pub mod proc;
 pub(crate) mod protect;

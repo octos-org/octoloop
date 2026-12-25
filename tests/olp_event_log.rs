@@ -4,6 +4,8 @@
 //! `specs/task-olp-event-log.spec.md`): a Markdown board imported into a
 //! JSON Lines log is classified exactly as the board was.
 
+#[path = "support/inbox_parity.rs"]
+mod inbox_parity;
 #[path = "support/olp_env.rs"]
 mod olp_env;
 
@@ -119,6 +121,7 @@ impl Sandbox {
         let out = olp(&full);
         assert!(out.status.success(), "{}", stderr(&out));
         let mut report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        inbox_parity::omit_log_metadata(&mut report);
         let fields = report.as_object_mut().unwrap();
         fields.remove("warnings");
         if let Some(questions) = fields.get_mut("questions").and_then(|q| q.as_array_mut()) {

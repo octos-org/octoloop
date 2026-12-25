@@ -74,6 +74,9 @@ pub struct Row {
     pub total: Option<i64>,
     pub returns: u64,
     pub review_rounds: u64,
+    pub review_count: u64,
+    pub rework_count: u64,
+    pub has_claim: bool,
     pub blocked: u64,
     pub alerts: u64,
     pub snoozes: u64,
@@ -93,6 +96,10 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
+    pub cost_reports: u64,
+    pub input_reports: u64,
+    pub output_reports: u64,
+    pub duration_reports: u64,
     pub seconds: u64,
 }
 
@@ -100,22 +107,28 @@ impl Usage {
     fn count(&mut self, event: &Event) {
         let number = |field: &str| event.data.get(field).and_then(|v| v.as_u64()).unwrap_or(0);
         self.reports += 1;
+        self.input_reports += u64::from(event.data["input_tokens"].is_u64());
+        self.output_reports += u64::from(event.data["output_tokens"].is_u64());
+        self.duration_reports += u64::from(event.data["seconds"].is_u64());
         self.input_tokens += number("input_tokens");
         self.output_tokens += number("output_tokens");
         self.seconds += number("seconds");
-        self.cost_usd += event
-            .data
-            .get("cost_usd")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
+        if let Some(cost) = event.data.get("cost_usd").and_then(|v| v.as_f64()) {
+            self.cost_usd += cost;
+            self.cost_reports += 1;
+        }
     }
 
     fn add(&mut self, other: &Usage) {
         self.reports += other.reports;
+        self.input_reports += other.input_reports;
+        self.output_reports += other.output_reports;
+        self.duration_reports += other.duration_reports;
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
         self.seconds += other.seconds;
         self.cost_usd += other.cost_usd;
+        self.cost_reports += other.cost_reports;
     }
 }
 
@@ -213,6 +226,9 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
             total: None,
             returns: 0,
             review_rounds: 0,
+            review_count: 0,
+            rework_count: 0,
+            has_claim: false,
             blocked: 0,
             alerts: 0,
             snoozes: 0,
@@ -233,10 +249,11 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
                     *span = Some(span.unwrap_or(0) + (to - from).num_seconds().max(0));
                 }
             };
+        let mut attempt = first.seq;
         for event in &about {
             let now = at(event);
             match event.kind.as_str() {
-                "progress" => {
+                "progress" if super::phase::matches_attempt(event, attempt) => {
                     let node = word(event, "node");
                     if node != "claimed"
                         && node != "undelivered"
@@ -248,6 +265,7 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
                     }
                     match node {
                         "claimed" => {
+                            row.has_claim = true;
                             if claimed_at.is_none() {
                                 claimed_at = now;
                             }
@@ -257,7 +275,9 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
                                 mark = now.or(mark);
                             }
                         }
+                        "rework" => row.rework_count += 1,
                         "review" => {
+                            row.review_count += 1;
                             let round = event.data.get("round").and_then(|v| v.as_u64());
                             row.review_rounds = row.review_rounds.max(round.unwrap_or(1));
                         }
@@ -276,6 +296,7 @@ pub fn rows(events: &[Event]) -> Vec<Row> {
                     }
                 }
                 "returned" => {
+                    attempt = event.seq;
                     row.returns += 1;
                     if stage == Stage::AtOuter {
                         add(&mut row.outer_wait, mark, now);
@@ -357,6 +378,12 @@ pub fn spread(mut values: Vec<i64>) -> Spread {
 /// The numbers of a set of cards.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Summary {
+    /// Counts from inner progress, independent of the outer verdict.
+    pub claimed_cards: usize,
+    pub review_cards: usize,
+    pub review_events: u64,
+    pub rework_cards: usize,
+    pub rework_events: u64,
     pub cards: usize,
     pub accepted: usize,
     pub voided: usize,
@@ -396,6 +423,11 @@ pub fn summarize(rows: &[&Row]) -> Summary {
     };
     Summary {
         cards: rows.len(),
+        claimed_cards: rows.iter().filter(|r| r.has_claim).count(),
+        review_cards: rows.iter().filter(|r| r.review_count > 0).count(),
+        review_events: sum(|r| r.review_count),
+        rework_cards: rows.iter().filter(|r| r.rework_count > 0).count(),
+        rework_events: sum(|r| r.rework_count),
         accepted: count(Outcome::Accepted),
         voided: count(Outcome::Voided),
         open: count(Outcome::Open),
@@ -569,16 +601,45 @@ fn print_summary(label: &str, s: &Summary) {
             v.unmarked
         );
     }
+    println!(
+        "  内环 领取有记录 {}/{}  复核 {} 张/{} 次  返工 {} 张/{} 次",
+        s.claimed_cards, s.cards, s.review_cards, s.review_events, s.rework_cards, s.rework_events
+    );
     if s.usage_cards > 0 {
         let u = &s.usage;
+        let number = |v: u64, n: u64| {
+            if n > 0 {
+                v.to_string()
+            } else {
+                "未采集".to_owned()
+            }
+        };
         println!(
-            "  用量(单元自报,{}/{} 张卡报了):输入 {} token,输出 {} token,费用 ${:.2},耗时 {}",
+            "  用量(单元自报,{}/{} 张卡报了):输入 {} token,输出 {} token,费用 {},耗时 {}",
             s.usage_cards,
             s.cards,
-            u.input_tokens,
-            u.output_tokens,
-            u.cost_usd,
-            human(i64::try_from(u.seconds).unwrap_or(i64::MAX))
+            number(u.input_tokens, u.input_reports),
+            number(u.output_tokens, u.output_reports),
+            if u.cost_reports > 0 {
+                format!("${:.2}", u.cost_usd)
+            } else {
+                "未采集".to_owned()
+            },
+            if u.duration_reports > 0 {
+                human(i64::try_from(u.seconds).unwrap_or(i64::MAX))
+            } else {
+                "未采集".to_owned()
+            }
+        );
+    }
+    if s.usage.reports > 0 {
+        println!(
+            "  已采集报告 费用 {}/{} 输入 {} 输出 {} 耗时 {}",
+            s.usage.cost_reports,
+            s.usage.reports,
+            s.usage.input_reports,
+            s.usage.output_reports,
+            s.usage.duration_reports
         );
     }
     println!("  派出→采认     {}", shown(&s.total));
@@ -814,6 +875,10 @@ mod tests {
             input_tokens: 150,
             output_tokens: 20,
             cost_usd: 0.5,
+            cost_reports: 1,
+            input_reports: 2,
+            output_reports: 1,
+            duration_reports: 1,
             seconds: 30,
         };
         assert_eq!(all[0].usage, want);

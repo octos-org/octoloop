@@ -257,17 +257,17 @@ pub fn plan(text: &str) -> Plan {
                     }
                     record
                 }
-                EventKind::Claimed | EventKind::Undelivered => {
+                EventKind::Claimed | EventKind::Progress(_) | EventKind::Undelivered => {
                     let unit = board::signature(board::strip_quote(raw[line - 1]), "单元")
                         .map(|(u, _)| u.to_owned());
                     if unit != scan.entries[number].unit {
                         scan.warnings
                             .push(format!("第 {line} 行的进度署名单元与 #{number} 不符"));
                     }
-                    let node = if event.kind == EventKind::Claimed {
-                        "claimed"
-                    } else {
-                        "undelivered"
+                    let node = match event.kind {
+                        EventKind::Claimed => "claimed",
+                        EventKind::Progress(node) => node,
+                        _ => "undelivered",
                     };
                     with(
                         draft("progress", Some(*number), unit, line),

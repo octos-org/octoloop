@@ -463,7 +463,7 @@ fn a_pane_that_cannot_take_a_card_is_reported_to_the_hub() {
         cmd.args(["olp", "inbox", what]);
         stdout(&site.run(cmd, ""))
     };
-    assert!(hub_inbox(&site.log()).contains("已派出,等内环 ACK"));
+    assert!(hub_inbox(&site.log()).contains("已派出，尚无领取记录"));
 
     // A dialog or an approval covers the agent's prompt: herdr says blocked.
     std::fs::write(site.dir.path().join("blocked"), "").unwrap();
@@ -479,7 +479,7 @@ fn a_pane_that_cannot_take_a_card_is_reported_to_the_hub() {
         stdout(&out)
     );
     // Not long enough to bother the hub yet.
-    assert!(hub_inbox(&site.log()).contains("已派出,等内环 ACK"));
+    assert!(hub_inbox(&site.log()).contains("已派出，尚无领取记录"));
 
     // Still blocked after the retry time: the hub is told, once.
     for _ in 0..2 {
@@ -509,7 +509,7 @@ fn a_pane_that_cannot_take_a_card_is_reported_to_the_hub() {
     assert!(site.unit(&["progress", "1", "claimed"]).status.success());
     let seen = hub_inbox(&site.log());
     assert!(!seen.contains("送达失败"), "{seen}");
-    assert!(seen.contains("已派出,等内环 ACK"), "{seen}");
+    assert!(seen.contains("内环已领取"), "{seen}");
 }
 
 /// Scenario: herdr 跟不上的 agent,值守带 --typed 时把短句敲进窗格并确认(critical)
@@ -606,7 +606,7 @@ fn a_card_the_agent_keeps_starting_on_but_never_claims_is_reported() {
         assert_eq!(site.prompts().len(), expected);
         assert!(!stdout(&out).contains("仍未领取"), "{}", stdout(&out));
     }
-    assert!(hub_inbox(&site.log()).contains("已派出,等内环 ACK"));
+    assert!(hub_inbox(&site.log()).contains("已派出，尚无领取记录"));
     // Not yet time for another nudge: nothing is reported early.
     let out = site.unit(&["watch", "w1:p1", "--once"]);
     assert!(!stdout(&out).contains("仍未领取"), "{}", stdout(&out));

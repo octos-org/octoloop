@@ -52,6 +52,11 @@ struct StallState {
 
 #[derive(Serialize)]
 struct Alert {
+    phase: Option<super::phase::Phase>,
+    attempt_seq: Option<u64>,
+    checkpoint_seq: Option<u64>,
+    heartbeat_age: Option<i64>,
+    telemetry_unknown: bool,
     number: u64,
     unit: String,
     /// Who can move it: `unit` or `outer`.
@@ -107,6 +112,14 @@ fn working_units(units: &BTreeSet<String>, stale_after: u64) -> (BTreeSet<String
 /// What a policy is told about one open card.
 #[derive(Serialize, Deserialize)]
 struct CardFact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<super::phase::Phase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heartbeat_age: Option<i64>,
     number: u64,
     unit: String,
     /// `inbox` (waiting on the outer loop) or `working`.
@@ -194,6 +207,7 @@ fn shape(sample: &Sample) -> serde_json::Value {
         {
             if let Some(card) = card.as_object_mut() {
                 card.remove("silent_seconds");
+                card.remove("heartbeat_age");
             }
         }
     }
@@ -344,6 +358,18 @@ fn builtin(facts: &Facts) -> Decision {
         .map(|c| {
             let (waits_on, cause) = match c.partition.as_str() {
                 "inbox" => ("outer", format!("等外环:{}", c.reason)),
+                _ if matches!(
+                    c.phase,
+                    Some(
+                        super::phase::Phase::Review
+                            | super::phase::Phase::Active
+                            | super::phase::Phase::Rework
+                            | super::phase::Phase::Returned
+                    )
+                ) =>
+                {
+                    ("unit", format!("{},{} 上该卡无进展", c.reason, c.unit))
+                }
                 _ if !c.claimed => ("unit", format!("派出后没有领取,{} 上该卡无进展", c.unit)),
                 _ => ("unit", format!("领取后没有回执,{} 上该卡无进展", c.unit)),
             };
@@ -527,9 +553,12 @@ pub fn run(argv: &[String]) -> i32 {
 
     let now = chrono::Utc::now();
     let mut scan = super::cards::scan(&events);
-    let open: Vec<_> = items(&mut scan, chrono::Local::now().date_naive(), |e| {
-        e.unit.is_some()
-    })
+    let open: Vec<_> = super::inbox::with_activity(
+        items(&mut scan, chrono::Local::now().date_naive(), |e| {
+            e.unit.is_some()
+        }),
+        &events,
+    )
     .into_iter()
     // A snoozed card waits on purpose.
     .filter(|i| matches!(i.partition, Partition::Inbox | Partition::Working))
@@ -548,7 +577,7 @@ pub fn run(argv: &[String]) -> i32 {
         cards: open
             .iter()
             .filter_map(|item| {
-                let last = super::cards::last_action(&events, item.number)?;
+                let last = item.activity.as_ref()?;
                 Some(CardFact {
                     number: item.number,
                     unit: item.unit.clone().unwrap_or_default(),
@@ -558,15 +587,21 @@ pub fn run(argv: &[String]) -> i32 {
                         "working".to_string()
                     },
                     reason: item.reason.clone(),
-                    claimed: events.iter().any(|e| {
-                        e.card == Some(item.number)
-                            && e.kind == "progress"
-                            && e.data.get("node").and_then(|n| n.as_str()) == Some("claimed")
-                    }),
-                    last_seq: last.seq,
-                    last_ts: last.ts.clone(),
-                    last_kind: last.kind.clone(),
-                    silent_seconds: seconds_since(&last.ts, now).unwrap_or(i64::MAX),
+                    claimed: last.claimed,
+                    phase: Some(last.phase),
+                    attempt_seq: Some(last.attempt_seq),
+                    checkpoint_seq: last.checkpoint_seq,
+                    heartbeat_age: item
+                        .unit
+                        .as_deref()
+                        .and_then(|n| unit::health(n, stale_after))
+                        .and_then(|h| h.beat)
+                        .and_then(|b| b.get("received_at")?.as_f64())
+                        .map(|at| now.timestamp().saturating_sub(at as i64).max(0)),
+                    last_seq: last.action_seq,
+                    last_ts: last.action_ts.clone(),
+                    last_kind: last.action_kind.clone(),
+                    silent_seconds: seconds_since(&last.action_ts, now).unwrap_or(i64::MAX),
                     agents: item
                         .unit
                         .as_deref()
@@ -638,6 +673,11 @@ pub fn run(argv: &[String]) -> i32 {
             seen.run = st.runs;
             seen.reports += 1;
             alerts.push(Alert {
+                phase: fact.phase,
+                attempt_seq: fact.attempt_seq,
+                checkpoint_seq: fact.checkpoint_seq,
+                heartbeat_age: fact.heartbeat_age,
+                telemetry_unknown: unknown.contains(&fact.unit),
                 number: fact.number,
                 unit: fact.unit.clone(),
                 waits_on: if verdict.waits_on == "outer" {

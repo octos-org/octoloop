@@ -168,6 +168,21 @@ pub fn classify(
         Some(date) => format!("(搁置已于 {date} 到期)"),
         None => String::new(),
     };
+    let progress = |initial: super::phase::Phase| {
+        let mut phase = initial;
+        for e in events.iter().filter(|e| e.line > last_line) {
+            let node = match e.kind {
+                EventKind::Claimed => "claimed",
+                EventKind::Progress(name) => name,
+                _ => continue,
+            };
+            phase = phase.progress(node);
+        }
+        state(
+            Partition::Working,
+            phase.working_label().expect("open phase"),
+        )
+    };
     let reason = match last {
         None if until.is_some() => "搁置到期,尚未 ACK",
         None => {
@@ -179,7 +194,7 @@ pub fn classify(
                     Partition::Inbox,
                     "送达失败:单元报告窗格没有接住提醒,请看一下该窗格",
                 ),
-                _ => state(Partition::Working, "已派出,等内环 ACK"),
+                _ => progress(super::phase::Phase::Waiting),
             };
         }
         Some(Last::AckDone) => "待复验:内环已 ACK(done)",
@@ -188,7 +203,7 @@ pub fn classify(
         // A later, unexpired snooze suspends rework. Once it expires the
         // original return still holds the unit and its original attempt.
         Some(Last::Returned) => {
-            return state(Partition::Working, "已打回,等单元返工后重新推送");
+            return progress(super::phase::Phase::Returned);
         }
         Some(Last::Pushed) | Some(Last::Accepted) => "待审核:单元已推送",
     };
@@ -197,6 +212,8 @@ pub fn classify(
 
 #[derive(Serialize, Clone)]
 pub struct Item {
+    #[serde(flatten)]
+    pub activity: Option<super::phase::Activity>,
     pub number: u64,
     pub title: String,
     pub unit: Option<String>,
@@ -277,6 +294,8 @@ fn open_alerts(events: &[super::log::Event], shown: &[Item]) -> Vec<AlertOut> {
 
 #[derive(Serialize)]
 struct OpenCard {
+    #[serde(flatten)]
+    activity: Option<super::phase::Activity>,
     number: u64,
     title: String,
     partition: Partition,
@@ -305,6 +324,7 @@ pub fn items(scan: &mut Scan, today: NaiveDate, wanted: impl Fn(&Entry) -> bool)
         let events = scan.events.get(number).map(Vec::as_slice).unwrap_or(&[]);
         let state = classify(*number, entry, events, today, &mut scan.warnings);
         out.push(Item {
+            activity: None,
             number: *number,
             title: entry.title.clone(),
             unit: entry.unit.clone(),
@@ -316,6 +336,19 @@ pub fn items(scan: &mut Scan, today: NaiveDate, wanted: impl Fn(&Entry) -> bool)
         });
     }
     out
+}
+
+/// Markdown has line numbers, no reliable timestamps or activation sequences.
+pub(super) fn with_activity(mut entries: Vec<Item>, events: &[super::log::Event]) -> Vec<Item> {
+    if !events.is_empty() {
+        let index = super::phase::by_card(events);
+        for item in &mut entries {
+            if let Some(history) = index.get(&item.number) {
+                item.activity = Some(super::phase::inspect(item.partition, history));
+            }
+        }
+    }
+    entries
 }
 
 struct Args {
@@ -447,7 +480,7 @@ pub fn run(argv: &[String]) -> i32 {
     };
 
     if args.units {
-        let all = items(&mut scan, today, |e| e.unit.is_some());
+        let all = with_activity(items(&mut scan, today, |e| e.unit.is_some()), &logged);
         // Every unit a card was dispatched to, with the cards it still holds.
         let mut load: BTreeMap<String, Vec<OpenCard>> = BTreeMap::new();
         for item in &all {
@@ -455,6 +488,7 @@ pub fn run(argv: &[String]) -> i32 {
             let cards = load.entry(unit.clone()).or_default();
             if item.partition != Partition::Settled {
                 cards.push(OpenCard {
+                    activity: item.activity.clone(),
                     number: item.number,
                     title: item.title.clone(),
                     partition: item.partition,
@@ -500,9 +534,12 @@ pub fn run(argv: &[String]) -> i32 {
         return 0;
     }
 
-    let shown = items(&mut scan, today, |e| {
-        args.unit.is_none() || e.unit == args.unit
-    });
+    let shown = with_activity(
+        items(&mut scan, today, |e| {
+            args.unit.is_none() || e.unit == args.unit
+        }),
+        &logged,
+    );
     let count = |p: Partition| shown.iter().filter(|i| i.partition == p).count();
     let counts = Counts {
         inbox: count(Partition::Inbox),
