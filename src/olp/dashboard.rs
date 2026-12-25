@@ -180,6 +180,7 @@ pub struct DashboardMetrics {
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
     pub policy: super::policy_status::Status,
+    pub capacity: super::capacity::Report,
     pub generated_at: String,
     pub log_dir: String,
     pub head_seq: u64,
@@ -835,6 +836,13 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
     // Units enriched with open card counts & numbers.
     let units_dir = cfg.units_dir.clone().unwrap_or_else(unit::units_dir);
     let mut units = unit::report_at(&units_dir, cfg.stale_after);
+    let capacity =
+        super::capacity::Report::build(&cfg.log_dir, &events, &units).unwrap_or_else(|_| {
+            super::capacity::Report {
+                error: Some("容量配置不可用，检查 unit status --log".into()),
+                ..Default::default()
+            }
+        });
     counts.units_total = units.len();
     for u in &mut units {
         match u.get("state").and_then(Value::as_str) {
@@ -910,6 +918,7 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
         oldest_inbox_activity_at: oldest_inbox_activity
             .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Millis, true)),
         policy: super::policy_status::inspect(),
+        capacity,
         metrics: DashboardMetrics {
             summary,
             by_unit,
@@ -1125,6 +1134,10 @@ fn build_snapshot_state(cfg: &Config) -> Result<SnapshotState, String> {
     // Compute fingerprint excluding `generated_at` and `heartbeat_age_seconds`
     // so unchanged state does not emit noisy SSE frames on every poll tick.
     snap.generated_at.clear();
+    snap.capacity.backlog.oldest_review_seconds = None;
+    for v in snap.capacity.units.values_mut() {
+        v.backlog.oldest_review_seconds = None;
+    }
     for u in &mut snap.units {
         if let Some(obj) = u.as_object_mut() {
             obj.remove("heartbeat_age_seconds");

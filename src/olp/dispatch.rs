@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::capacity;
 use super::card::is_pane;
 use super::inbox::{Partition, items};
 use super::log::{AppendError, Draft, Event, Floor, Log};
@@ -32,7 +33,8 @@ use super::unit;
 const USAGE: &str = "用法: octoscode olp card dispatch <单元号|auto> --log <日志目录> --title <标题> [选项]  (正文从 stdin)
       octoscode olp card dispatch --replay <样本文件> [--policy 命令 | --policy-crate 目录] [--json]
 
-  --resource ID --generation N  绑定已确认释放的资源及其代次\n  --protect-manifest FILE  在项目清单基础上增加资源限制\n  --impl AGENT        单元里由哪种内环实现
+  --resource ID --generation N  绑定已确认释放的资源及其代次\n  --protect-manifest FILE  在项目清单基础上增加资源限制\n  --require-tool NAME  要求 capacity.json 为该单元登记此工具，可重复
+  --impl AGENT        单元里由哪种内环实现
   --review A[,B…]     单元里由哪些内环对抗复验
   --avoid 文本        冻结相对路径或目录(含空格用 path: 前缀)，可重复；含空格的普通说明仅供复验
   --verify-of M       这是 #M 的回测卡:不能派给做 #M 的那台单元
@@ -88,7 +90,19 @@ struct Candidate {
     open_cards: usize,
     #[serde(default)]
     missing_reviewers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    capacity: Option<Offer>,
     eligible: bool,
+}
+
+/// An external policy may choose a unit, never add or edit a route.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Offer {
+    max_active: usize,
+    review_backlog: usize,
+    free_panes: usize,
+    allocation: Option<capacity::Allocation>,
+    refusal: Option<String>,
 }
 
 /// What a dispatch rule or policy decides.
@@ -278,7 +292,9 @@ fn gather_facts(
     };
     let open_items = items(&mut scan, today, |_| true);
     let mut candidates = Vec::new();
-    for record in unit::report(args.stale_after) {
+    let records = unit::report(args.stale_after);
+    let capacity = args.capacity(events, &records)?;
+    for record in records {
         let Some(name) = record.get("unit").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -343,7 +359,23 @@ fn gather_facts(
         } else {
             missing_roles(&record, args)
         };
-        let eligible = dispatchable && missing.is_empty() && (args.allow_busy || open_cards == 0);
+        let offer = capacity.as_ref().map(|r| {
+            let unit = r.units.get(name);
+            let selected = r.allocation(name, &args.request());
+            Offer {
+                max_active: unit.map_or(0, |u| u.max_active),
+                review_backlog: unit.map_or(0, |u| u.backlog.review),
+                free_panes: unit.map_or(0, |u| u.panes.iter().filter(|p| p.available).count()),
+                refusal: selected.as_ref().err().cloned(),
+                allocation: selected.ok(),
+            }
+        });
+        let available = offer
+            .as_ref()
+            .map_or(args.allow_busy || open_cards == 0, |o| {
+                o.allocation.is_some()
+            });
+        let eligible = dispatchable && missing.is_empty() && available;
         candidates.push(Candidate {
             unit: name.to_string(),
             state,
@@ -353,6 +385,7 @@ fn gather_facts(
             reviewers,
             open_cards,
             missing_reviewers: missing,
+            capacity: offer,
             eligible,
         });
     }
@@ -384,7 +417,9 @@ fn no_eligible_summary(facts: &Facts, reason: Option<&str>) -> String {
             if !c.missing_reviewers.is_empty() {
                 why.push(format!("缺复验方({})", c.missing_reviewers.join("、")));
             }
-            if c.open_cards > 0 {
+            if let Some(why_not) = c.capacity.as_ref().and_then(|o| o.refusal.as_ref()) {
+                why.push(why_not.clone());
+            } else if c.capacity.is_none() && c.open_cards > 0 {
                 why.push(format!("正忙({} 张未了结)", c.open_cards));
             }
             if why.is_empty() {
@@ -418,6 +453,7 @@ struct Args {
     stale_after: u64,
     skip_health: bool,
     allow_busy: bool,
+    tools: Vec<String>,
     allow_backlog: bool,
     allow_reviewers: bool,
     json: bool,
@@ -465,6 +501,13 @@ fn parse(argv: &[String], opening: bool) -> Result<Option<Args>, String> {
                 }
             }
             "--skip-health" => args.skip_health = true,
+            "--require-tool" => {
+                let name = value()?;
+                if !capacity::token(&name) {
+                    return Err("--require-tool 需要一个合法工具名".into());
+                }
+                args.tools.push(name);
+            }
             "--allow-busy" => args.allow_busy = true,
             "--allow-backlog" => args.allow_backlog = true,
             "--allow-reviewers" => args.allow_reviewers = true,
@@ -554,6 +597,13 @@ fn parse(argv: &[String], opening: bool) -> Result<Option<Args>, String> {
             || args.date.is_some())
     {
         return Err("card open 使用 --log 和可选的 --unit 指定目标".into());
+    }
+    args.tools.sort();
+    args.tools.dedup();
+    if !args.tools.is_empty()
+        && (args.board.is_some() || args.replay.is_some() || (opening && args.unit.is_empty()))
+    {
+        return Err("--require-tool 只用于事件日志的派单".into());
     }
     if args.strict_policy && (args.policy.is_none() || rest.as_slice() != ["auto"]) {
         return Err("--strict-policy 要求 auto 以及显式或已配置的策略".into());
@@ -914,6 +964,7 @@ fn same_log_request(first: &Event, args: &Args, key: &str, data: &serde_json::Va
         "review",
         "avoid",
         "verify_of",
+        "tools",
         "parent",
         "resource",
         "task",
@@ -1176,6 +1227,9 @@ fn dispatch_key(scope: &str, args: &Args, body: &str, avoid: &[String]) -> Strin
             args.review.join(",")
         ));
     }
+    for tool in &args.tools {
+        said.push_str(&format!("\ntool={tool}"));
+    }
     for avoid in avoid {
         said.push_str(&format!("\navoid={avoid}"));
     }
@@ -1195,6 +1249,45 @@ fn dispatch_key(scope: &str, args: &Args, body: &str, avoid: &[String]) -> Strin
 }
 
 impl Args {
+    fn request(&self) -> capacity::Request<'_> {
+        capacity::Request {
+            implementer: self.implementer.as_deref(),
+            review: &self.review,
+            pane: self.pane.as_deref(),
+            tools: &self.tools,
+        }
+    }
+
+    fn capacity(
+        &self,
+        events: &[Event],
+        records: &[serde_json::Value],
+    ) -> Result<Option<capacity::Report>, String> {
+        let dir = Path::new(&self.log);
+        if dir
+            .join("capacity.json")
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && !events
+                .iter()
+                .any(|e| e.kind == "dispatched" && e.data.get("allocation").is_some())
+            && self.tools.is_empty()
+        {
+            return Ok(None);
+        }
+        let report = capacity::Report::build(dir, events, records)?;
+        if !report.enabled {
+            if !self.tools.is_empty() {
+                return Err("--require-tool 需要日志目录下的 capacity.json".into());
+            }
+            return Ok(None);
+        }
+        if self.skip_health || self.allow_reviewers {
+            return Err("启用窗格容量后不能跳过心跳或复验资格检查".into());
+        }
+        Ok(Some(report))
+    }
+
     fn resource_check(&self, target: &str, key: &str, number: Option<u64>) -> Result<(), String> {
         let cards: Vec<_> = number.into_iter().chain(self.verify_of).collect();
         self.protection
@@ -1307,7 +1400,7 @@ fn run_mode(argv: &[String], opening: bool, task: Option<&super::task::Task>) ->
         if let Some(reason) = &sent.reason {
             println!("策略理由:{reason}");
         }
-        if let Some(pane) = &args.pane {
+        if let Some(pane) = &sent.pane {
             println!("已进 {target} 的收件箱(窗格 {pane}),由单元值守唤醒");
         }
     } else {
@@ -1377,6 +1470,8 @@ fn submit(
         None
     };
     let mut policy_reason: Option<String> = None;
+    let mut offered = None;
+    let mut destination = args.pane.clone();
     let (target, key) = if args.unit == "auto" {
         // Compute the effective key WITHOUT the chosen unit so retrying the
         // same `auto` command reuses the original card instead of picking
@@ -1462,6 +1557,11 @@ fn submit(
                     ),
                 );
             };
+            offered = facts
+                .candidates
+                .iter()
+                .find(|c| c.unit == chosen)
+                .and_then(|c| c.capacity.as_ref()?.allocation.clone());
             policy_reason = decision.reason.filter(|r| !r.is_empty());
             chosen
         };
@@ -1482,6 +1582,9 @@ fn submit(
         "review": args.review,
         "pane": args.pane,
     });
+    if !args.tools.is_empty() {
+        data["tools"] = json!(args.tools);
+    }
     if let Some(b) = &args.resource {
         data["resource"] = json!(b);
     }
@@ -1537,6 +1640,7 @@ fn submit(
                 ));
             }
             args.resource_check(target, &key, Some(number))?;
+            destination = first.data["pane"].as_str().map(str::to_owned);
             original_seq = Some(first.seq);
             reused = Some(number);
             return Ok(Vec::new());
@@ -1616,7 +1720,26 @@ fn submit(
                 ));
             }
         }
-        if !args.allow_busy {
+        // Rebuild under the same lock as approval and graph checks. A
+        // stale policy result cannot select a different pane on retry.
+        let report = if offered.is_some() || Path::new(&args.log).join("capacity.json").exists() {
+            unit::report(args.stale_after)
+        } else {
+            Vec::new()
+        };
+        if let Some(capacity) = args.capacity(events, &report)? {
+            let reserved = capacity
+                .allocation(target, &args.request())
+                .map_err(|why| format!("{target} 窗格不可用 ({why})"))?;
+            if args.unit == "auto" && offered.as_ref() != Some(&reserved) {
+                return Err("窗格占用或代次已变化，请用原键重试".into());
+            }
+            destination = Some(reserved.destination().to_owned());
+            data["pane"] = json!(destination);
+            data["allocation"] = json!(reserved);
+        } else if offered.is_some() {
+            return Err("容量配置已变化，请核对后用原键重试".into());
+        } else if !args.allow_busy {
             let held: Vec<String> = items(&mut scan, today, |e| e.unit.as_deref() == Some(target))
                 .into_iter()
                 .filter(|i| i.partition != Partition::Settled)
@@ -1737,7 +1860,7 @@ fn submit(
         key,
         created: event.is_some(),
         unit: target.clone(),
-        pane: args.pane.clone(),
+        pane: destination,
         reason: policy_reason,
         event,
     })
@@ -1777,6 +1900,7 @@ mod tests {
             reviewers: vec!["codex".to_string()],
             open_cards: 0,
             missing_reviewers: Vec::new(),
+            capacity: None,
             eligible,
         }
     }

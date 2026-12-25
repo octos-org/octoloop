@@ -45,6 +45,9 @@ pub(super) struct Plan {
     pub go_once: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub depends_on: Vec<String>,
+    /// Opt in to the Hub's declared tool inventory, preserving legacy digests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub require_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_evidence: Vec<String>,
     #[serde(default, skip_serializing_if = "zero")]
@@ -81,6 +84,9 @@ impl Plan {
         if !self.review.is_empty() {
             out.extend(["--review".into(), self.review.join(",")]);
         }
+        for name in &self.require_tools {
+            out.extend(["--require-tool".into(), name.clone()]);
+        }
         for item in &self.avoid {
             out.extend(["--avoid".into(), item.clone()]);
         }
@@ -97,7 +103,12 @@ impl Plan {
 
     fn validate(&self, log: &Path) -> Result<()> {
         graph::validate(self)?;
-        if self.go_once.len() > 32
+        if self.require_tools.len() > 32
+            || self
+                .require_tools
+                .iter()
+                .any(|s| !super::capacity::token(s))
+            || self.go_once.len() > 32
             || self
                 .go_once
                 .iter()

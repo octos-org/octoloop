@@ -143,3 +143,55 @@ octoloop approval challenge "$task" --log "$log" --principal judge \
 A 是基线，B 是候选。六个运行编号互异，三对交替，`milli_tps` 为每秒输出 token 数乘 1000，`p95_us` 为预先约定的 P95 延迟微秒数。所有指标用正整数。逐对吞吐均提高，三对提升中位数至少 3%，且每对 P95 都不超过其基线的 105%，才标为通过。每次登记和采认复算签名请求中的原始报告。站点独立核对实机身份、候选、计数、时间窗和原始记录，再用隔离判分密钥签署实际结论。密钥、采样和完整原件留在受信端。合规的负收益报告也应签署，不能伪装成通过。
 
 `card accept` 确认本轮实验交付与证据齐备。任务状态 `experiment_complete=true` 表示可供汇总，`paired_passed` 表示是否达标。后续任务用 `"after_experiments":["trial"]` 等待试验完成，允许采认的负结果。用 `"depends_on":["trial"]` 等待达标，负结果禁止直接发布。两类边均只能指向既有任务，同一条边不能兼用。`wontdo`、缺证据、签名撤销和返工均不解锁汇总。依赖汇总的发布任务仍需列出所有必需的正收益前置项。上级 Hub 要重新核对原始记录并签发绑定上级提交的证据，`relay deliver --ack` 仅传回执。
+
+## 窗格容量与复核积压
+
+默认沿用单元级派单。`octoloop unit status --log DIR --json` 和 Dashboard 从日志的全部未结卡计算 `capacity.backlog`，即使没有开启窗格容量也可查看。`review` 是当前轮次正在内环复核的卡，`oldest_review_seconds` 从进入复核起算，`rework` 包含内环返工与外环打回，`outer` 是等待外环处理的回执。它们与项目原先的总量和外环积压限制分别生效。
+
+### 在隔离日志试用
+
+先将所有写入该日志的程序升级到支持容量的版本。旧版本不会读取该文件。只对直接连接的 Herdr 单元启用，联邦和 worker 传输尚不支持此模式。每个物理窗格只分配给一个日志、一个单元。不同日志之间没有共享锁。
+
+在 Hub 的日志目录原子放置 `capacity.json`。只有 Hub 操作者可以维护这份配置，不能接受策略或内环传来的清单。示例需要两名主持、一名实现者和一名复核者，最多同时有两张未结卡。
+
+```json
+{
+  "version": 1,
+  "units": [{
+    "unit": "m01", "generation": 7, "max_active": 2,
+    "lease_seconds": 3600, "review_backlog_max": 1,
+    "tools": ["cargo", "kicad"],
+    "panes": [
+      {"pane":"w1:p1","role":"host","kind":"codex"},
+      {"pane":"w1:p2","role":"host","kind":"codex"},
+      {"pane":"w1:p3","role":"implement","kind":"codex"},
+      {"pane":"w1:p4","role":"review","kind":"agy"}
+    ]
+  }]
+}
+```
+
+用实际窗格和已获准的代理名称替换示例值。工具是 Hub 核实的能力声明，未作在线探测。`review_backlog_max` 为 0 或省略时只监测。`lease_seconds` 为 1 至 604800 秒。更换资源前先结清占用，再递增 `generation` 并重新确认两端。只有清单里的单元能接单。
+
+在内环端维护独立的 `pane-state.json`。仅在确认没有本地任务时用空清单初始化。`synced_seq` 是最后核对的 Hub 序号。
+
+```json
+{"unit":"m01","generation":7,"synced_seq":0,"holders":[]}
+```
+
+```sh
+octoloop unit heartbeat --unit m01 --pane-state ./pane-state.json
+```
+
+按既有受限通道送到 Hub。也可给心跳进程设置 `OLP_PANE_STATE` 为绝对路径。看板把 Hub 预留的 `reserved` 与本地实测的 `reported` 分开显示。主持或集成程序根据真实持有情况更新文件，例如 `"holders":[{"pane":"w1:p1","number":8,"attempt_seq":25}]`，同时将 `synced_seq` 更新为已核对且不小于 25 的序号。空数组不释放任何预留。不要从忙碌标志推测正在处理哪张卡。
+
+在 Hub 试派一张有明确工具要求的卡。
+
+```sh
+printf '%s\n' 'Run tests' | octoloop card dispatch auto --title check --log DIR --require-tool cargo --json
+octoloop unit status --log DIR --json
+```
+
+任务计划可写 `"require_tools":["cargo"]`。无 `--impl` 时选择一个 `host`，有 `--impl` 时选择同类 `implement`，每个 `--review` 角色另占同类 `review` 窗格。`--pane` 限定首个窗格。内环仍需按预留组织执行，派单不会自动启动新代理。只有最近心跳中唯一、同类、空闲且获准的窗格可用。`--allow-busy` 与 `--allow-backlog` 不绕过窗格限制，`--skip-health` 和 `--allow-reviewers` 不能用于新容量派单。
+
+写入前在事件日志锁内重新核对分配、任务依赖、签批、资源与上限。若策略执行期间提议的窗格或代次变了，用原键重试。成功后同一请求返回同一卡号和窗格。直到外环正式结清或作废，每张卡都继续占用预留，包括交回、暂停与返工。长时间无本轮有效进度只冻结单元，重传同一心跳不能延期。核实真实进度后提交本轮进度或处理回执。不得用改代次、删配置或伪造心跳来解锁。

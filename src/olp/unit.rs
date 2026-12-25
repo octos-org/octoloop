@@ -42,11 +42,11 @@ const USAGE: &str = "用法: octoscode olp unit <动作>
     set-state <单元号> online|offline
     set-worker <单元号> report|push|octos-deepseek|octos-kimi|off
     receive [--unit <单元号>] [--expect-nonce N]   从 stdin 读一条心跳并落盘
-    status [--json] [--stale-after 秒]             汇总每个单元的状态
+    status [--json] [--log 事件目录] [--stale-after 秒]             汇总每个单元的状态
     check <单元号> [--stale-after 秒] [--expect-nonce N]  派卡前的检查:只有“正常”退出 0
     where <单元号>                                 输出 local 或 remote
   单元上:
-    heartbeat --unit <单元号> [--require agent,disk,full] [--disk-min-free 百分比]
+    heartbeat --unit <单元号> [--pane-state 文件] [--require agent,disk,full] [--disk-min-free 百分比]
               [--nonce N] [--strict-codex] [--cluster <本集群的日志目录> [--duty-project <项目目录>]]
         --strict-codex:Codex 按生产严格启动文法判定完全访问(也可用 OLP_STRICT_CODEX=1)。
         --cluster:这台单元是一整个下级集群的 hub(docs/OLP_FEDERATION.md)。心跳另报本集群有几台单元、
@@ -1820,6 +1820,7 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
             "--unit",
             "--require",
             "--disk-min-free",
+            "--pane-state",
             "--ps-output",
             "--nonce",
             "--cluster",
@@ -1834,6 +1835,17 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
         return usage_err("heartbeat 需要 --unit <单元号>");
     };
     let unit = check_unit_name(unit)?;
+    let pane_path = env("OLP_PANE_STATE");
+    let pane_state = args
+        .get("--pane-state")
+        .or(pane_path.as_deref())
+        .map(|path| {
+            let state =
+                super::capacity::PaneState::read(Path::new(path)).map_err(|e| Fail(2, e))?;
+            state.validate(unit).map_err(|e| Fail(2, e))?;
+            Ok::<_, Fail>(state)
+        })
+        .transpose()?;
     let strict_codex = args.flags.iter().any(|f| f == "--strict-codex")
         || env("OLP_STRICT_CODEX").as_deref() == Some("1");
     let min_free = match args.get("--disk-min-free") {
@@ -1918,6 +1930,9 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
         }).collect::<Vec<Value>>(),
         "reviewers": reviewer_status(),
     });
+    if let Some(state) = pane_state {
+        beat["pane_state"] = json!(state);
+    }
     if let Some(nonce) = args.get("--nonce").filter(|n| !n.is_empty()) {
         beat["nonce"] = json!(nonce);
     }
@@ -2221,6 +2236,12 @@ fn store_heartbeat(
         // The hub's clock: staleness is judged by it alone.
         "received_at": now_seconds(),
     });
+    if let Some(raw) = beat.get("pane_state") {
+        let state: super::capacity::PaneState = serde_json::from_value(raw.clone())
+            .map_err(|_| Fail(REJECTED, "心跳 pane_state 格式无效".into()))?;
+        state.validate(unit).map_err(|e| Fail(REJECTED, e))?;
+        stored["pane_state"] = json!(state);
+    }
     if let Some(cluster) = cluster {
         stored["cluster"] = cluster;
     }
@@ -2478,6 +2499,9 @@ pub fn report_at(dir: &Path, stale_after: u64) -> Vec<Value> {
                     }
                 }
             }
+            if let Some(state) = beat.and_then(|b| b.get("pane_state")) {
+                record["pane_state"] = state.clone();
+            }
             if let Some(cluster) = beat.and_then(|b| b.get("cluster")) {
                 record["cluster"] = cluster.clone();
             }
@@ -2510,18 +2534,50 @@ pub fn kinds_text(record: &Value) -> String {
 }
 
 fn status(argv: &[String]) -> Result<i32, Fail> {
-    let args = parse(argv, &["--stale-after"], &["--json"])?;
+    let args = parse(argv, &["--stale-after", "--log"], &["--json"])?;
     if !args.rest.is_empty() {
         return usage_err(format!("多余的参数: {}", args.rest.join(" ")));
     }
     let report = report(args.stale_after()?);
+    let capacity = args
+        .get("--log")
+        .map(|path| {
+            let events = super::log::Log::at(path)
+                .read()
+                .map_err(|e| Fail(4, e.to_string()))?;
+            super::capacity::Report::build(Path::new(path), &events, &report)
+                .map_err(|e| Fail(4, e))
+        })
+        .transpose()?;
     if args.flags.iter().any(|f| f == "--json") {
-        let doc = json!({ "units": report });
+        let mut doc = json!({ "units": report });
+        if let Some(c) = capacity {
+            doc["capacity"] = json!(c);
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&doc).unwrap_or_else(|_| doc.to_string())
         );
         return Ok(0);
+    }
+    if let Some(cap) = capacity {
+        println!(
+            "内环复核 {}（最老 {}s） 返工 {} 外环待办 {}",
+            cap.backlog.review,
+            cap.backlog.oldest_review_seconds.unwrap_or(0),
+            cap.backlog.rework,
+            cap.backlog.outer
+        );
+        for (name, v) in cap.units {
+            println!(
+                "{name} 已占 {}/{} 可用窗格 {} 复核 {} {}",
+                v.open,
+                v.max_active,
+                v.panes.iter().filter(|p| p.available).count(),
+                v.backlog.review,
+                v.reasons.join(",")
+            );
+        }
     }
     if report.is_empty() {
         println!("没有登记任何单元");

@@ -330,6 +330,7 @@ td.wrap { white-space: normal; max-width: 320px; }
       <h2>Cluster &amp; Units Details</h2>
       <span id="units-sub" class="meta-txt"></span>
     </div>
+    <div id="capacity-body" class="panel-bd" hidden></div>
     <div id="units-body" class="panel-bd"><div class="empty">Loading units…</div></div>
   </section>
 
@@ -836,7 +837,42 @@ td.wrap { white-space: normal; max-width: 320px; }
     </div>`;
   }
 
+  function renderCapacity(c) {
+    const target = $("capacity-body");
+    target.hidden = !c;
+    if (!c) return;
+    if (c.error) {
+      target.innerHTML = `<div class="tag bad">Capacity unavailable · ${esc(c.error)}</div>`;
+      return;
+    }
+    const b = c.backlog || {};
+    const age = b.oldest_review_at ? fmtDur((Date.now() - Date.parse(b.oldest_review_at)) / 1000) : fmtDur(b.oldest_review_seconds);
+    const holder = (h) => h ? `#${esc(h.number)} · attempt ${esc(h.attempt_seq)}` : "—";
+    const panes = (u) => (u.panes || []).map(p => {
+      const tone = p.expired ? "bad" : p.available ? "ok" : p.reserved ? "info" : "warn";
+      return `<div class="unit-row"><span class="tag ${tone}">${esc(p.role)} · ${esc(p.pane)} · ${esc(p.kind)}</span>
+        <span class="meta-txt">${esc(p.status)} · ${p.expired ? "expired" : p.available ? "available" : esc(p.phase || "unavailable")}</span></div>
+        <div class="unit-row meta-txt">Reserved ${holder(p.reserved)} · reported ${holder(p.reported)}</div>`;
+    }).join("");
+    const pools = Object.values(c.units || {}).map(u => {
+      const free = ["host", "implement", "review"].map(role =>
+        `${role} ${u.panes.filter(p => p.available && p.role === role).length}`).join(" · ");
+      return `<div class="unit-card"><div class="unit-top"><span class="unit-name">${esc(u.unit)}</span>
+        <span class="tag info">${esc(u.open)} / ${esc(u.max_active)} cards</span></div>
+        <div class="unit-row meta-txt">Generation ${esc(u.generation)} · synced ${esc(u.synced_seq ?? "unknown")}</div>
+        <div class="unit-row meta-txt">Free · ${free}</div>
+        <div class="unit-row meta-txt">Review ${esc(u.backlog.review)}${u.review_backlog_max ? " / " + esc(u.review_backlog_max) : ""} · tools ${esc(u.tools?.join(", ") || "—")}</div>
+        <div class="unit-row">${u.reasons.map(r => `<span class="tag warn">${esc(r)}</span>`).join("")}</div>${panes(u)}</div>`;
+    }).join("");
+    target.innerHTML = `<div class="unit-row">
+      <span class="tag violet">Inner review ${esc(b.review)}${b.review ? " · oldest " + esc(age) : ""}</span>
+      <span class="tag info">Rework ${esc(b.rework)}</span><span class="tag">Outer decision ${esc(b.outer)}</span>
+      ${c.enabled ? "" : '<span class="meta-txt">Unit-level scheduling</span>'}</div>
+      ${pools ? `<div class="group-label">Pane capacity</div><div class="unit-grid">${pools}</div>` : ""}`;
+  }
+
   function renderUnits(d) {
+    renderCapacity(d.capacity);
     const units = Array.isArray(d.units) ? d.units : [];
     const c = d.counts || {};
     $("units-sub").textContent = `${c.units_healthy ?? 0} healthy · ${c.units_degraded ?? 0} degraded · ${c.units_stale ?? 0} stale`;

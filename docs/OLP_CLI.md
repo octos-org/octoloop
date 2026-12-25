@@ -340,7 +340,7 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 |---|---|---|
 | `olp unit register\|set-state\|status\|check [--expect-nonce N]\|where …` | Rust(`src/olp/unit.rs`),原 `olp-unit.py` 同名子命令 | hub |
 | `olp unit receive [--unit U] [--expect-nonce N]` | Rust,原 `olp-unit.py receive`(校验 `sent_at` ≤ 120s 偏差与防重放) | hub(ssh 强制命令) |
-| `olp unit heartbeat --unit U [--require …] [--nonce N] [--strict-codex] [--cluster <日志目录> [--duty-project <项目>]]` | Rust,原 `olp-unit.py heartbeat` | 单元 |
+| `olp unit heartbeat --unit U [--pane-state FILE] [--require …] [--nonce N] [--strict-codex] [--cluster <日志目录> [--duty-project <项目>]]` | Rust,原 `olp-unit.py heartbeat` | 单元 |
 | `olp unit panes [--json] [--strict-codex]` | Rust(`src/olp/unit.rs`):只读列出本机 herdr 内环窗格(状态、权限、是否需关注) | 单元 |
 | `olp unit host --pane <窗格> \| --label <标签> … -- <主持的启动命令>` | Rust(`src/olp/unithost.rs`,新增):主持的窗格里没有程序时重新启动它并送接班提示 | 单元 |
 
@@ -354,6 +354,8 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 (`--strict-codex` 或 `OLP_STRICT_CODEX=1`,按生产严格启动文法支持 `--no-daemon`/`--cd`/任意位置 `resume <uuid>`/`exec`
 与白名单 `-c` 键,显式沙箱/审批限制判 `sandboxed`,其余判 `unknown`)。心跳插件巡检名一律带 `plugin:` 前缀,hub 要求必选内置项 `disk`、`full` 与 `agent`/`serve` 齐备,`receive` 在每单元锁内按 `sent_at`(±120s)与 `nonce` 防乱序与重放。
 **Antigravity 内环。** 按 [Google 条款第 6 条](https://antigravity.google/terms/)与[官方 FAQ](https://antigravity.google/docs/faq/)（2026-12-18 核对），允许把完整任务交给本人登录、未经修改的官方 CLI。支持 `agy`、`antigravity`、`antigravity-cli` 作为实现和复验方。凭据由官方运行时管理，禁止提取令牌、多人共用个人订阅、修改运行时或转作通用模型代理。权限巡检独立执行，缺少明确启动证据时为 `unknown`，启用沙箱时不会判为 `full`。请保留项目自身的生产审批与资源授权检查。
+
+启用[窗格容量与复核监测](OLP_SCHEDULING.md)时，用 `unit status --log DIR --json` 区分 Hub 的预留与内环报告的持有者。未启用时仍按单元派单。
 
 `unit heartbeat` 通过 `agy login --status` 探测本地 CLI（可用 `OLP_AGY` 指定可执行文件）。只上报是否安装和登录状态，不传账号或登录输出。0 表示已登录，1 表示未登录，超时和其他退出码表示未知。已登录时，显式派卡和自动选单元都不需要提前常驻复验窗格。仅凭安装且登录未知时不自动选作 agy 复验方。已有运行窗格可作为能力证据，明确未登录仍会拒绝。
 启动权限识别支持项目、附加目录、日志文件和运行模式的分隔或等号写法。`--mode auto` 本身不证明完整权限，沙箱、计划模式和参数歧义不会授予完整权限。

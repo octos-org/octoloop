@@ -9,6 +9,7 @@ pub mod append;
 pub(crate) mod approval;
 pub mod archive;
 pub mod board;
+pub mod capacity;
 pub mod card;
 pub mod cards;
 pub mod client;
