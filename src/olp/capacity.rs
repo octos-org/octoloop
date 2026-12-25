@@ -31,6 +31,23 @@ pub(super) enum Role {
     Review,
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Strategy {
+    #[default]
+    FirstEligible,
+    LeastLoaded,
+}
+
+/// Ranking data contains only pre-approved, interchangeable primary
+/// panes. Reviewer capacity is a constraint, never a policy choice.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Load {
+    pub pressure_bps: u32,
+    pub last_dispatch_seq: u64,
+    pub choices: Vec<Slot>,
+}
+
 /// The Hub operator assigns roles. A heartbeat can only narrow this list.
 #[derive(Debug, Clone, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +85,8 @@ struct Pool {
 #[serde(deny_unknown_fields)]
 pub(super) struct Profile {
     version: u64,
+    #[serde(default)]
+    strategy: Strategy,
     units: Vec<Pool>,
 }
 pub(super) fn token(s: &str) -> bool {
@@ -173,6 +192,7 @@ pub(super) struct SlotView {
     #[serde(flatten)]
     spec: Slot,
     status: String,
+    last_dispatch_seq: u64,
     pub reserved: Option<Holder>,
     pub reported: Option<Holder>,
     expired: bool,
@@ -183,6 +203,9 @@ pub(super) struct SlotView {
 pub(super) struct UnitView {
     pub unit: String,
     pub generation: u64,
+    #[serde(skip)]
+    strategy: Strategy,
+    last_dispatch_seq: u64,
     pub max_active: usize,
     pub open: usize,
     pub backlog: Backlog,
@@ -197,6 +220,7 @@ pub(super) struct UnitView {
 #[derive(Debug, Default, Serialize, Clone)]
 pub struct Report {
     pub enabled: bool,
+    pub(super) strategy: Strategy,
     pub backlog: Backlog,
     pub(super) units: BTreeMap<String, UnitView>,
     pub error: Option<String>,
@@ -287,6 +311,7 @@ impl UnitView {
             v.panes.push(SlotView {
                 spec: slot.clone(),
                 status: status.into(),
+                last_dispatch_seq: 0,
                 reserved: None,
                 expired: false,
                 phase: None,
@@ -372,6 +397,61 @@ impl UnitView {
         }
     }
 
+    fn observe_dispatch(&mut self, e: &Event) {
+        self.last_dispatch_seq = e.seq;
+        if e.data["allocation"]["generation"] != self.generation {
+            return;
+        }
+        for slot in e.data["allocation"]["slots"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(p) = self.panes.iter_mut().find(|p| slot["pane"] == p.spec.pane) {
+                p.last_dispatch_seq = e.seq;
+            }
+        }
+    }
+
+    pub(super) fn load(&self, request: &Request<'_>) -> Option<Load> {
+        if self.strategy != Strategy::LeastLoaded {
+            return None;
+        }
+        // Take the bottleneck, not a sum. A busy pane and the reservation
+        // for the same card must not count twice. All pools have <= 64 panes.
+        fn bps(used: usize, total: usize) -> u32 {
+            (used.min(total) * 10_000)
+                .checked_div(total)
+                .unwrap_or(10_000) as u32
+        }
+        let mut pressure = bps(self.open, self.max_active);
+        let mut choices = Vec::new();
+        let mut role_pressure = |role, kind: Option<&str>| {
+            let mut total = 0;
+            let mut free = 0;
+            for p in self.panes.iter().filter(|p| p.matches(role, kind)) {
+                total += 1;
+                if p.available {
+                    free += 1;
+                    if role != Role::Review && request.pane.is_none_or(|name| p.spec.pane == name) {
+                        choices.push(p.spec.clone());
+                    }
+                }
+            }
+            pressure = pressure.max(bps(total - free, total));
+        };
+        role_pressure(request.primary(), request.implementer);
+        for kind in request.review {
+            role_pressure(Role::Review, Some(kind));
+        }
+        choices.sort_by(|a, b| a.pane.cmp(&b.pane));
+        Some(Load {
+            pressure_bps: pressure,
+            last_dispatch_seq: self.last_dispatch_seq,
+            choices,
+        })
+    }
+
     pub(super) fn allocate(&self, request: &Request<'_>) -> Result<Allocation, String> {
         if !self.reasons.is_empty() {
             return Err(self.reasons.join(","));
@@ -385,26 +465,26 @@ impl UnitView {
                 .panes
                 .iter()
                 .filter(|p| {
-                    p.spec.role == role
+                    p.matches(role, kind)
                         && p.available
-                        && kind.is_none_or(|k| canonical_agent(k) == canonical_agent(&p.spec.kind))
                         && pane.is_none_or(|wanted| wanted == p.spec.pane)
                         && !slots.iter().any(|s| s.pane == p.spec.pane)
                 })
-                .min_by_key(|p| &p.spec.pane)
+                .min_by_key(|p| {
+                    (
+                        if self.strategy == Strategy::LeastLoaded {
+                            p.last_dispatch_seq
+                        } else {
+                            0
+                        },
+                        &p.spec.pane,
+                    )
+                })
                 .ok_or_else(|| format!("no_{role:?}_pane").to_ascii_lowercase())?;
             slots.push(found.spec.clone());
             Ok(())
         };
-        add(
-            if request.implementer.is_some() {
-                Role::Implement
-            } else {
-                Role::Host
-            },
-            request.implementer,
-            request.pane,
-        )?;
+        add(request.primary(), request.implementer, request.pane)?;
         for kind in request.review {
             add(Role::Review, Some(kind), None)?;
         }
@@ -422,11 +502,28 @@ pub(super) struct Request<'a> {
     pub tools: &'a [String],
 }
 
+impl SlotView {
+    fn matches(&self, role: Role, kind: Option<&str>) -> bool {
+        self.spec.role == role
+            && kind.is_none_or(|k| canonical_agent(k) == canonical_agent(&self.spec.kind))
+    }
+}
+impl Request<'_> {
+    fn primary(&self) -> Role {
+        if self.implementer.is_some() {
+            Role::Implement
+        } else {
+            Role::Host
+        }
+    }
+}
+
 impl Report {
     pub(super) fn build(dir: &Path, events: &[Event], records: &[Value]) -> Result<Self, String> {
         let profile = Profile::read(dir)?;
         let mut report = Self {
             enabled: profile.is_some(),
+            strategy: profile.as_ref().map(|p| p.strategy).unwrap_or_default(),
             ..Default::default()
         };
         let pools = profile.as_ref().map_or(&[][..], |p| p.units.as_slice());
@@ -435,9 +532,16 @@ impl Report {
                 .iter()
                 .find(|r| r["unit"] == pool.unit)
                 .unwrap_or(&Value::Null);
-            report
-                .units
-                .insert(pool.unit.clone(), UnitView::new(pool, record));
+            let mut unit = UnitView::new(pool, record);
+            unit.strategy = report.strategy;
+            report.units.insert(pool.unit.clone(), unit);
+        }
+        if report.enabled {
+            for e in events.iter().filter(|e| e.kind == "dispatched") {
+                if let Some(v) = e.unit.as_ref().and_then(|name| report.units.get_mut(name)) {
+                    v.observe_dispatch(e);
+                }
+            }
         }
         let now = Utc::now();
         let index = super::phase::by_card(events);

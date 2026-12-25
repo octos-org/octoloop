@@ -586,3 +586,120 @@ fn shadow_outbox_only_appends_to_its_own_complete_rows() {
         b"{\"mode\":\"shadow\",\"hook\":\"dispatch\",\"schema\":1}"
     );
 }
+
+impl Hub {
+    fn adaptive(&self, units: Value) {
+        self.configure(json!({"version":1,"strategy":"least_loaded","units":units}));
+    }
+}
+
+#[test]
+fn adaptive_selection_normalizes_pressure_and_rotates_free_panes() {
+    let h = Hub::new();
+    let (a, b) = (pool("m01", 2), pool("m02", 4));
+    h.beat(&a, state("m01"));
+    h.beat(&b, state("m02"));
+    h.adaptive(json!([a, b]));
+    let d = |title| ok(h.dispatch("auto", title, &["--shadow-outbox", "facts.jsonl"]));
+    let first = d("one");
+    assert_eq!(first["unit"], "m01");
+    let second = d("two");
+    assert_eq!(second["unit"], "m02");
+    let third = d("three");
+    assert_eq!(third["unit"], "m02"); // one of four vs one of two
+    assert_eq!(third["pane"], "w1:p2");
+    let trace = fs::read_to_string(h.dir.path().join("facts.jsonl")).unwrap();
+    let sample: Value = serde_json::from_str(trace.lines().last().unwrap()).unwrap();
+    for (i, amount) in [(0, 5000), (1, 2500)] {
+        assert_eq!(
+            sample["facts"]["candidates"][i]["capacity"]["load"]["pressure_bps"],
+            amount
+        );
+    }
+    assert_eq!(d("four")["unit"], "m01"); // equal pressure, older grant
+    let again = d("three");
+    assert_eq!(again["number"], third["number"]);
+    assert_eq!(again["pane"], third["pane"]);
+    assert_eq!(again["created"], false);
+    let single = Hub::new();
+    single.adaptive(json!([a]));
+    single.beat(&a, state("m01"));
+    assert_eq!(ok(single.dispatch("auto", "first", &[]))["pane"], "w1:p1");
+    single.add(1, "accepted", json!({}));
+    assert_eq!(ok(single.dispatch("auto", "second", &[]))["pane"], "w1:p2");
+}
+
+#[test]
+fn adaptive_ranking_sees_unreserved_busy_panes_and_review_pressure() {
+    let h = Hub::new();
+    let a = pool("m01", 3);
+    let b = pool("m02", 3);
+    h.adaptive(json!([a, b]));
+    let mut busy = a.clone();
+    busy["panes"][1]["status"] = json!("working");
+    h.beat(&busy, state("m01"));
+    h.beat(&b, state("m02"));
+    assert_eq!(ok(h.dispatch("auto", "first", &[]))["unit"], "m02");
+    h.beat(&a, state("m01"));
+    assert_eq!(ok(h.dispatch("auto", "second", &[]))["unit"], "m01");
+    h.log()
+        .append(Draft {
+            card: Some(1),
+            unit: Some("m02".into()),
+            actor: "fixture".to_string(),
+            kind: "progress".to_owned(),
+            data: json!({"attempt_seq":1,"node":"review","round":1}),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ok(h.dispatch("auto", "third", &[]))["unit"], "m01");
+    // Alphabetical remains the default in the absence of an explicit choice.
+    h.config(json!([a, b]));
+    assert_eq!(ok(h.dispatch("auto", "fourth", &[]))["unit"], "m01");
+}
+
+#[test]
+fn external_pane_preference_must_be_eligible_and_revalidated() {
+    let h = Hub::new();
+    let u = pool("m01", 3);
+    h.adaptive(json!([u]));
+    h.beat(&u, state("m01"));
+    fs::write(
+        h.dir.path().join("pick.py"),
+        r#"import json,sys
+f=json.load(sys.stdin)
+if sys.argv[1]=='race':
+    s=json.load(open('events/capacity.json'))
+    s['units'][0]['panes'][0]['kind']='other'
+    json.dump(s,open('events/capacity.json','w'))
+print(json.dumps({'unit':'m01','pane':'w1:p1' if sys.argv[1]=='race' else 'w1:p2'}))"#,
+    )
+    .unwrap();
+    let p = "python3 pick.py second";
+    assert_eq!(
+        ok(h.dispatch("auto", "choice", &["--policy", p, "--strict-policy"]))["pane"],
+        "w1:p2"
+    );
+    refused(
+        h.dispatch(
+            "auto",
+            "other",
+            &["--policy", p, "--strict-policy", "--allow-busy"],
+        ),
+        "窗格",
+    );
+    assert_eq!(h.log().read().unwrap().len(), 1);
+    let attempt = h.dispatch(
+        "auto",
+        "race",
+        &["--policy", "python3 pick.py race", "--strict-policy"],
+    );
+    assert!(!attempt.status.success());
+    assert_eq!(h.log().read().unwrap().len(), 1);
+    h.adaptive(json!([u]));
+    // Invalid preference in ordinary mode follows the verified built-in route.
+    assert_eq!(
+        ok(h.dispatch("auto", "other", &["--policy", p]))["pane"],
+        "w1:p1"
+    );
+}

@@ -95,7 +95,8 @@ struct Candidate {
     eligible: bool,
 }
 
-/// An external policy may choose a unit, never add or edit a route.
+/// The Hub supplies an immutable assignment and, in adaptive mode, the
+/// interchangeable primary panes. Policies cannot add capacity or reviewers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Offer {
     max_active: usize,
@@ -103,12 +104,16 @@ struct Offer {
     free_panes: usize,
     allocation: Option<capacity::Allocation>,
     refusal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    load: Option<capacity::Load>,
 }
 
 /// What a dispatch rule or policy decides.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Decision {
     unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pane: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
 }
@@ -125,17 +130,43 @@ struct Sample {
     policy_error: Option<String>,
 }
 
-/// Built-in selection rule: pick the first eligible candidate sorted by unit name.
+impl Candidate {
+    fn rank(&self) -> (u32, usize, u64, &str) {
+        let offer = self.capacity.as_ref();
+        match offer.and_then(|o| o.load.as_ref().map(|load| (o, load))) {
+            Some((o, load)) => (
+                load.pressure_bps,
+                o.review_backlog,
+                load.last_dispatch_seq,
+                &self.unit,
+            ),
+            None => (0, 0, 0, &self.unit),
+        }
+    }
+
+    fn default_pane(&self) -> Option<String> {
+        let offer = self.capacity.as_ref()?;
+        offer.load.as_ref()?;
+        offer
+            .allocation
+            .as_ref()?
+            .slots
+            .first()
+            .map(|s| s.pane.clone())
+    }
+}
+
+/// With no load data the first three sort keys are zero, retaining the
+/// historic alphabetical choice for unconfigured hubs and legacy samples.
 fn builtin(facts: &Facts) -> Decision {
     let chosen = facts
         .candidates
         .iter()
         .filter(|c| c.eligible)
-        .map(|c| c.unit.as_str())
-        .min()
-        .map(str::to_string);
+        .min_by_key(|c| c.rank());
     Decision {
-        unit: chosen,
+        unit: chosen.map(|c| c.unit.clone()),
+        pane: chosen.and_then(Candidate::default_pane),
         reason: None,
     }
 }
@@ -164,11 +195,11 @@ impl super::shadow::Rules for Facts {
         self.title.clear();
     }
     fn summary(d: &Decision) -> serde_json::Value {
-        json!({"unit":d.unit})
+        json!({"unit":d.unit,"pane":d.pane})
     }
     fn compare(a: &Decision, b: &Decision) -> &'static str {
         if a.unit == b.unit {
-            "same"
+            if a.pane == b.pane { "same" } else { "pane" }
         } else if b.unit.is_none() {
             "defer"
         } else {
@@ -183,10 +214,10 @@ fn validate_policy(facts: &Facts, line: &str) -> Result<Decision, String> {
     if !raw.as_object().is_some_and(|obj| obj.contains_key("unit")) {
         return Err("输出缺少 unit 字段".to_string());
     }
-    if raw.get("pane").is_some() || raw.get("allocation").is_some() {
+    if raw.get("allocation").is_some() {
         return Err("策略不可另行指定窗格或占用".into());
     }
-    let decision: Decision =
+    let mut decision: Decision =
         serde_json::from_value(raw).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
     if let Some(reason) = &decision.reason {
         if reason.chars().count() > 200 || reason.contains(['\n', '\r']) {
@@ -197,8 +228,18 @@ fn validate_policy(facts: &Facts, line: &str) -> Result<Decision, String> {
         match facts.candidates.iter().find(|c| &c.unit == unit) {
             None => return Err(format!("单元 {unit} 不在候选列表里")),
             Some(c) if !c.eligible => return Err(format!("单元 {unit} 不符合派卡条件")),
-            Some(_) => {}
+            Some(c) => match decision.pane.as_deref() {
+                None => decision.pane = c.default_pane(),
+                Some(pane)
+                    if c.capacity
+                        .as_ref()
+                        .and_then(|o| o.load.as_ref())
+                        .is_some_and(|load| load.choices.iter().any(|s| s.pane == pane)) => {}
+                Some(_) => return Err("策略选择了未获准的窗格".into()),
+            },
         }
+    } else if decision.pane.is_some() {
+        return Err("暂缓派单不能指定窗格".into());
     }
     Ok(decision)
 }
@@ -218,14 +259,20 @@ fn record_sample(path: &Path, sample: &Sample) -> Result<(), String> {
 
 /// How two dispatch decisions on the same facts differ.
 fn differences(ours: &Decision, theirs: &Decision, names: (&str, &str)) -> Vec<String> {
-    if ours.unit == theirs.unit {
+    if ours.unit == theirs.unit && ours.pane == theirs.pane {
         return Vec::new();
     }
-    let show = |d: &Decision| match (&d.unit, d.reason.as_deref().filter(|r| !r.is_empty())) {
-        (Some(unit), Some(reason)) => format!("{unit}({reason})"),
-        (Some(unit), None) => unit.clone(),
-        (None, Some(reason)) => format!("不派({reason})"),
-        (None, None) => "不派".to_string(),
+    let show = |d: &Decision| {
+        let unit = d.unit.as_ref().map(|name| match &d.pane {
+            Some(p) => format!("{name}/{p}"),
+            None => name.clone(),
+        });
+        match (&unit, d.reason.as_deref().filter(|r| !r.is_empty())) {
+            (Some(unit), Some(reason)) => format!("{unit}({reason})"),
+            (Some(unit), None) => unit.clone(),
+            (None, Some(reason)) => format!("不派({reason})"),
+            (None, None) => "不派".to_string(),
+        }
     };
     vec![format!(
         "{}选 {},{}选 {}",
@@ -401,6 +448,11 @@ fn gather_facts(
                 review_backlog: unit.map_or(0, |u| u.backlog.review),
                 free_panes: unit.map_or(0, |u| u.panes.iter().filter(|p| p.available).count()),
                 refusal: selected.as_ref().err().cloned(),
+                load: if selected.is_ok() && dispatchable && missing.is_empty() {
+                    unit.and_then(|v| v.load(&args.request()))
+                } else {
+                    None
+                },
                 allocation: selected.ok(),
             }
         });
@@ -1522,6 +1574,7 @@ fn submit(
     };
     let mut policy_reason: Option<String> = None;
     let mut offered = None;
+    let mut adaptive = false;
     let mut destination = args.pane.clone();
     let (target, key) = if args.unit == "auto" {
         // Compute the effective key WITHOUT the chosen unit so retrying the
@@ -1611,11 +1664,25 @@ fn submit(
                     ),
                 );
             };
-            offered = facts
+            if let Some(offer) = facts
                 .candidates
                 .iter()
                 .find(|c| c.unit == chosen)
-                .and_then(|c| c.capacity.as_ref()?.allocation.clone());
+                .and_then(|c| c.capacity.as_ref())
+            {
+                offered = offer.allocation.clone();
+                adaptive = offer.load.is_some();
+                if let (Some(alloc), Some(pane)) = (&mut offered, decision.pane.as_deref()) {
+                    let Some(slot) = offer
+                        .load
+                        .as_ref()
+                        .and_then(|l| l.choices.iter().find(|p| p.pane == pane))
+                    else {
+                        return ops::fail(1, "指定窗格不在合格候选中，未写入");
+                    };
+                    alloc.slots[0] = slot.clone();
+                }
+            }
             policy_reason = decision.reason.filter(|r| !r.is_empty());
             chosen
         };
@@ -1782,8 +1849,17 @@ fn submit(
             Vec::new()
         };
         if let Some(capacity) = args.capacity(events, &report)? {
+            if args.unit == "auto"
+                && adaptive != (capacity.strategy == capacity::Strategy::LeastLoaded)
+            {
+                return Err("容量策略已变化，请核对后重试".into());
+            }
+            let mut request = args.request();
+            if adaptive {
+                request.pane = offered.as_ref().map(capacity::Allocation::destination);
+            }
             let reserved = capacity
-                .allocation(target, &args.request())
+                .allocation(target, &request)
                 .map_err(|why| format!("{target} 窗格不可用 ({why})"))?;
             if args.unit == "auto" && offered.as_ref() != Some(&reserved) {
                 return Err("窗格占用或代次已变化，请用原键重试".into());
@@ -1791,6 +1867,7 @@ fn submit(
             destination = Some(reserved.destination().to_owned());
             data["pane"] = json!(destination);
             data["allocation"] = json!(reserved);
+            data["capacity_strategy"] = json!(capacity.strategy);
         } else if offered.is_some() {
             return Err("容量配置已变化，请核对后用原键重试".into());
         } else if !args.allow_busy {
@@ -1921,6 +1998,11 @@ fn submit(
 }
 
 #[cfg(test)]
+#[path = "../../examples/dispatch-policy/src/main.rs"]
+#[allow(dead_code)]
+mod reference;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2000,6 +2082,50 @@ mod tests {
             ]
             .map(str::to_string);
             assert!(parse(&cli, false).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn shipped_dispatch_crate_obeys_eligibility_and_adaptive_ranking() {
+        for i in 0..4 {
+            for j in 0..4 {
+                for mask in 0..4 {
+                    let mut candidates = Vec::new();
+                    for (idx, busy) in [(1, i), (2, j)] {
+                        let mut c = candidate(&format!("m0{idx}"), mask & idx != 0);
+                        let slot = capacity::Slot {
+                            role: capacity::Role::Host,
+                            pane: "w1:p2".to_owned(),
+                            kind: "codex".to_owned(),
+                        };
+                        c.capacity = Some(Offer {
+                            max_active: 4,
+                            free_panes: 4 - busy,
+                            review_backlog: usize::from(idx == 1),
+                            load: Some(capacity::Load {
+                                pressure_bps: busy as u32 * 2500,
+                                last_dispatch_seq: idx,
+                                choices: vec![slot.clone()],
+                            }),
+                            refusal: None,
+                            allocation: Some(capacity::Allocation {
+                                generation: 1,
+                                slots: vec![slot],
+                            }),
+                        });
+                        candidates.push(c);
+                    }
+                    let facts = Facts {
+                        title: String::new(),
+                        impl_by: None,
+                        review: vec![],
+                        candidates,
+                    };
+                    let output = reference::decide(json!(facts));
+                    let decision = validate_policy(&facts, &output.to_string()).unwrap();
+                    assert_eq!(decision, builtin(&facts));
+                }
+            }
         }
     }
 
@@ -2107,14 +2233,17 @@ mod tests {
             candidates: vec![candidate("m07", true), candidate("m08", true)],
         };
         let d1 = Decision {
+            pane: None,
             unit: Some("m07".to_string()),
             reason: None,
         };
         let d2 = Decision {
+            pane: None,
             unit: Some("m07".to_string()),
             reason: Some("same unit".to_string()),
         };
         let d3 = Decision {
+            pane: None,
             unit: Some("m08".to_string()),
             reason: Some("prefer m08".to_string()),
         };

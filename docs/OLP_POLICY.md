@@ -79,9 +79,17 @@ stdout:最后一行以 `{` 开头的内容当作回答。
 
 - `unit`:选中的单元名,必须是 `candidates` 里 `eligible == true` 的单元;也可以显式返回 `null` 表示不派(如没有合格单元或全部不满足策略条件)。缺少 `unit` 字段算格式不合规。
 - `reason`:可选,不超过 200 字的单行说明。
-- 内置规则:选按单元名排序最前的 `eligible` 单元;没有时拒绝派卡并列出各单元不可派的原因。
+- 默认规则选择按名称排序的首个 `eligible` 单元。开启[按负载选择](OLP_SCHEDULING.md)后，内置规则按 `capacity.load.pressure_bps`、复核积压、上次派单序号与名称依次排序。没有合格单元时拒绝派卡并列出原因。
+- 只有在 `least_loaded` 模式下才可以返回 `{"unit":"m01","pane":"w1:p2"}`。主窗格必须列在该候选的 `capacity.load.choices` 内。省略 `pane` 表示保留主程序选择。不得返回 `allocation` 或复核分配，暂缓时也不能指定窗格。
 - 策略失败、超时、回答不合规或选中了不合格/未知单元时,在 stderr 说明原因并退回内置规则。写入前仍在日志锁内复核健康、复验方与占用。
 - 样本与重放同 `board stall`:`--samples <文件>`(或环境变量 `OLP_DISPATCH_SAMPLES`,最多 2000 行)记录 `ts`、`facts`、`builtin`、`policy`、`policy_error`;`octoscode olp card dispatch --replay <样本文件> [--policy 命令 | --policy-crate 目录] [--json]` 离线重算并比对(全同退出码 0,有不同退出码 1)。
+
+[派单示例包](../examples/dispatch-policy/src/main.rs) 按合格候选的压力、复核积压和最近派单序号排序，把窗格选择交给主程序。对没有压力字段的旧样本，示例优先未结卡较少的单元。先离线观察这些选择与原来按名称排序的差异。
+
+```sh
+target/release/octoloop policy shadow dispatch --replay "$DISPATCH_SAMPLES" \
+  --policy-crate examples/dispatch-policy --batch 32 --json
+```
 
 ## 可回放的基线
 

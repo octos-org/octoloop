@@ -852,7 +852,7 @@ td.wrap { white-space: normal; max-width: 320px; }
       const tone = p.expired ? "bad" : p.available ? "ok" : p.reserved ? "info" : "warn";
       return `<div class="unit-row"><span class="tag ${tone}">${esc(p.role)} · ${esc(p.pane)} · ${esc(p.kind)}</span>
         <span class="meta-txt">${esc(p.status)} · ${p.expired ? "expired" : p.available ? "available" : esc(p.phase || "unavailable")}</span></div>
-        <div class="unit-row meta-txt">Reserved ${holder(p.reserved)} · reported ${holder(p.reported)}</div>`;
+        <div class="unit-row meta-txt">Last dispatch ${esc(p.last_dispatch_seq || "—")} · Reserved ${holder(p.reserved)} · reported ${holder(p.reported)}</div>`;
     }).join("");
     const pools = Object.values(c.units || {}).map(u => {
       const free = ["host", "implement", "review"].map(role =>
@@ -868,7 +868,7 @@ td.wrap { white-space: normal; max-width: 320px; }
       <span class="tag violet">Inner review ${esc(b.review)}${b.review ? " · oldest " + esc(age) : ""}</span>
       <span class="tag info">Rework ${esc(b.rework)}</span><span class="tag">Outer decision ${esc(b.outer)}</span>
       ${c.enabled ? "" : '<span class="meta-txt">Unit-level scheduling</span>'}</div>
-      ${pools ? `<div class="group-label">Pane capacity</div><div class="unit-grid">${pools}</div>` : ""}`;
+      ${pools ? `<div class="group-label">Pane capacity · ${c.strategy === "least_loaded" ? "Least loaded" : "First eligible"}</div><div class="unit-grid">${pools}</div>` : ""}`;
   }
 
   function renderUnits(d) {

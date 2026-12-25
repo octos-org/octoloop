@@ -10,3 +10,10 @@
 - `recovery_blocks_conflicting_holders_missing_config_and_lost_links` suppresses unsafe delivery, rejects wrong-unit queries and leaves the cursor intact.
 - `recovery_connection_loss_keeps_local_state` simulates SSH transport failure and requires exit 75 without any file or ledger mutation.
 - `reused_sequences_cannot_resume_a_different_log` requires checking the stored log cursor anchor even when numbers and allocation match.
+
+## Adaptive ranking
+
+- `adaptive_selection_normalizes_pressure_and_rotates_free_panes` compares occupied fractions and uses oldest assignments for ties between units and panes. Retries keep their original assignment.
+- `adaptive_ranking_sees_unreserved_busy_panes_and_review_pressure` includes role pressure without double-counting reservations and prioritizes a shorter review queue on a tie. The default stays alphabetical.
+- `external_pane_preference_must_be_eligible_and_revalidated` allows an offered primary pane. An occupied pane cannot be requested even with a busy override. Recheck under the log lock and preserve strict refusal vs ordinary fallback.
+- `shipped_dispatch_crate_obeys_eligibility_and_adaptive_ranking` checks the shipped example against native selection for combinations of load, review pressure and eligibility, including no candidates.

@@ -13,6 +13,8 @@ include = [
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/build.rs",
     "/examples/stall-policy/Cargo.toml", "/examples/stall-policy/Cargo.lock",
     "/examples/stall-policy/src/main.rs",
+    "/examples/dispatch-policy/Cargo.toml", "/examples/dispatch-policy/Cargo.lock",
+    "/examples/dispatch-policy/src/main.rs",
     "/src/**/*.rs", "/src/olp/dashboard.html", "/skills/octoloop/AGENTS.md",
     "/docs/OCTOLOOP_*.md", "/docs/OLP_*.md", "/docs/OUTER_LOOP_PROTOCOL.md",
 ]

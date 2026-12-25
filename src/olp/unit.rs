@@ -2561,6 +2561,12 @@ fn status(argv: &[String]) -> Result<i32, Fail> {
         return Ok(0);
     }
     if let Some(cap) = capacity {
+        if cap.enabled {
+            println!(
+                "容量策略 {}",
+                json!(cap.strategy).as_str().unwrap_or_default()
+            );
+        }
         println!(
             "内环复核 {}（最老 {}s） 返工 {} 外环待办 {}",
             cap.backlog.review,
