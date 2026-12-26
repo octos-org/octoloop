@@ -25,6 +25,9 @@ OctoLoop = OLP(Outer-Loop Protocol,协议名,当前 olp/v3)之上的产品化封
 |---|---|---|
 | 用统一入口跑任何 OctoLoop 工具(不用找 `scripts/`) | `docs/OLP_CLI.md` | `octoloop <组> <动作>`,如 `octoloop dispatch`、`octoloop remote mirror` |
 | 核对派单、返工轮次与签批 | `docs/OLP_GOVERNANCE.md` | `octoloop remote inbox`、`octoloop approval` |
+| 以个人身份提交申请、看本人的进度或查看获准的项目汇总 | `docs/OLP_PROJECTS.md` | `octoloop request schema --json`、`octoloop request dashboard --hub ALIAS --project NAME --json` |
+| 主审核对待受理申请和待核销作业 | `docs/OLP_PROJECTS.md` | `octoloop request inbox --log DIR --json`。先核对输入，把批准的申请引用写入计划 |
+| 受信适配器核对外部调度器的作业回执 | `docs/OLP_PROJECTS.md` | `octoloop job schema --json`。遇到失联或未知结果停止重试启动，先对账 |
 | 检查任务依赖、验收证据与待人工核对项 | `docs/OLP_SCHEDULING.md` | `octoloop task status` |
 | 续接已登记的会话或核对 Rex 恢复条件 | `docs/OLP_SESSION.md` | `octoloop resume <UUID> --check --json` |
 | 在已登记的专用单元用 Octos 无头领卡或续跑 | `docs/OLP_HEADLESS.md` | `octoloop remote worker --help` |
@@ -45,7 +48,7 @@ OctoLoop = OLP(Outer-Loop Protocol,协议名,当前 olp/v3)之上的产品化封
 | 黑板太长、归档已了结的卡 | `docs/OLP_OUTER_BOOT.md` §7 | `octoloop board archive` |
 | 进化环:采集摩擦信号、出 retro 简报 | `docs/OLP_OUTER_BOOT.md` §7,本文件 outer 模式第 5 步 | `octoloop evo harvest`、`octoloop evo retro` |
 | 两个 octos peer 审查员的初审结论不一致,用实际执行的测试裁决(只适用于以 octos peer 方式跑的审查,不是通用的人工仲裁) | `docs/OLP_REVIEW_EVIDENCE.md` | `octoloop review`;只读的进度视图 `octoloop review monitor` |
-| 想改一条判定规则(目前是"什么算集群静默、每张卡在等谁")而不重新构建 octoscode | `docs/OLP_POLICY.md` | `octoloop board stall --policy <命令>`;带 `relax` feature 的构建另有 `--policy-crate <目录>` |
+| 逐卡检查停滞、比较自动派卡决策、核对 Relax 实际状态 | `docs/OLP_POLICY.md` | `octoloop doctor --json`、`octoloop policy shadow`。启用 `relax` 构建后可用 `--policy-crate`。 |
 | 把另一个集群当成一个单元接进来(两级集群:下级把上级的卡拆成本地卡再交回、通知没有窗格的主持、按单元设阈值) | `docs/OLP_FEDERATION.md`,命令见 `docs/OLP_CLI.md` §2.4b | `octoloop relay open\|status\|deliver\|watch\|init`、`octoloop remote watch --notify <命令>`、`octoloop tune set <旋钮> <值> --unit <单元>` |
 | 给落地项目的 agent 一张自包含的上岗卡 | `docs/OCTOLOOP_AGENTS.zh-CN.md`(英文 `docs/OCTOLOOP_AGENTS.md`),由 `octoloop init` 铺成项目的 `AGENTS.md` | `octoloop init` |
 | 想通读原理,或查某项能力的缺省状态 | `docs/OCTOLOOP_GUIDE.md`、`docs/OCTOLOOP_FEATURES.md` | — |

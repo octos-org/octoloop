@@ -1,5 +1,7 @@
 #[path = "support/olp_env.rs"]
 mod olp_env;
+#[path = "support/olp_project_cases.rs"]
+mod project_cases;
 #[path = "support/olp_schedule_cases.rs"]
 mod schedule_cases;
 #[path = "support/olp_site_cases.rs"]

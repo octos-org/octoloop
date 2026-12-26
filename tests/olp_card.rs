@@ -4,6 +4,8 @@
 //! and `octoscode olp board render` (SDD spec:
 //! `specs/task-olp-card-writes.spec.md`): a card's life written as events.
 
+#[path = "support/inbox_parity.rs"]
+mod inbox_parity;
 #[path = "support/olp_env.rs"]
 mod olp_env;
 
@@ -76,6 +78,7 @@ impl Sandbox {
             .unwrap();
         assert!(out.status.success(), "{}", stderr(&out));
         let mut report: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        inbox_parity::omit_log_metadata(&mut report);
         report.as_object_mut().unwrap().remove("warnings");
         report
     }

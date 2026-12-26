@@ -11,6 +11,7 @@ Built around a **dual-loop architecture**—an **Outer Loop** that plans, dispat
 - **Multi-Machine & 2-Tier Federation**: Restricted SSH forced commands, anti-replay heartbeats (`--nonce`, clock-skew & monotonic checks), fail-closed executor permission inspection (Codex, Pi, Claude Code, Kimi, Octos, Antigravity), project-level executor restrictions (`OLP_DENY_AGENTS`), and federated sub-clusters (`relay open` / `deliver` with batched usage forwarding).
 - **Task governance** binds delivery, review evidence and optional signed approvals to the plan and attempt. Dependency scheduling starts in manual mode.
 - **Session recovery** checks the original machine, workspace, agent session and current hub assignment before reconnecting. Rex integration is opt-in.
+- **Project requests** let members submit work through restricted SSH accounts. The Hub can balance requests and track external jobs through reconciliation and cleanup.
 - **OS-Enforced Outer Duty Lock**: Death-coupled exclusive lock (`PR_SET_PDEATHSIG` on Linux, lock-holding supervisor on macOS) preventing split-brain outer loops.
 - **Metrics & Self-Evolving Policies**: End-to-end latency & cost metrics (`to_claim`, `to_first_progress`, `work`, `outer_wait`, first-pass rate) plus hot-swappable external policies (`--policy` / Relax JIT `--policy-crate`) with `--samples` and offline `--replay` verification.
 - **Built-In Panoramic Web Dashboard**: Zero-dependency, strictly read-only HTTP/SSE live topology & review timeline UI with HTTP Basic Auth (`octoloop dashboard`).
@@ -52,6 +53,7 @@ Both `octoloop <command> ...` and `octoloop olp <command> ...` (for drop-in comp
 - [Architecture & Overall Design](https://github.com/octos-org/octoloop/blob/main/Design/ARCHITECTURE.md) / [Interactive Feature Overview](https://github.com/octos-org/octoloop/blob/main/Design/octoloop-features.html)
 - [CLI Reference](https://github.com/octos-org/octoloop/blob/main/docs/OLP_CLI.md)
 - [Dispatch, attempts and approvals](https://github.com/octos-org/octoloop/blob/main/docs/OLP_GOVERNANCE.md) / [Scheduling and evidence](https://github.com/octos-org/octoloop/blob/main/docs/OLP_SCHEDULING.md)
+- [Project access, scoped dashboards and external job receipts](docs/OLP_PROJECTS.md)
 - [Session recovery and Rex](https://github.com/octos-org/octoloop/blob/main/docs/OLP_SESSION.md)
 - [Headless Octos workers, turn recovery and reviewed Git delivery](https://github.com/octos-org/octoloop/blob/main/docs/OLP_HEADLESS.md)
 - [Quickstart (English)](https://github.com/octos-org/octoloop/blob/main/docs/OLP_QUICKSTART.en.md) / [快速入门 (中文)](https://github.com/octos-org/octoloop/blob/main/docs/OLP_QUICKSTART.md)

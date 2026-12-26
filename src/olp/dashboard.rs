@@ -101,6 +101,8 @@ pub struct OuterInfo {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Counts {
+    pub phases: BTreeMap<super::phase::Phase, usize>,
+    pub settled_by_unit: BTreeMap<String, usize>,
     pub total_cards: usize,
     pub inbox: usize,
     pub working: usize,
@@ -142,7 +144,10 @@ pub struct CardView {
     pub parent: Option<u64>,
     pub partition: Partition,
     pub reason: String,
-    pub claimed: bool,
+    #[serde(flatten)]
+    pub activity: super::phase::Activity,
+    pub rework_count: u64,
+    pub review_count: u64,
     pub blocked: bool,
     pub returns: u64,
     pub review_rounds: u64,
@@ -174,6 +179,8 @@ pub struct DashboardMetrics {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Snapshot {
+    pub policy: super::policy_status::Status,
+    pub capacity: super::capacity::Report,
     pub generated_at: String,
     pub log_dir: String,
     pub head_seq: u64,
@@ -191,6 +198,8 @@ pub struct Snapshot {
 
 #[derive(Clone)]
 struct SnapshotState {
+    head_seq: u64,
+    started: std::time::Instant,
     fingerprint: [u8; 32],
     json: Arc<String>,
 }
@@ -636,19 +645,6 @@ fn event_summary(event: &Event) -> String {
     truncate_single_line(&raw)
 }
 
-fn card_is_blocked(partition: Partition, card_events: &[&Event]) -> bool {
-    if partition == Partition::Settled {
-        return false;
-    }
-    let last_decision = card_events.iter().rev().find(|e| {
-        matches!(
-            e.kind.as_str(),
-            "ack" | "accepted" | "returned" | "voided" | "pushed"
-        )
-    });
-    last_decision.is_some_and(|e| e.kind == "ack" && data_str(e, "result") == "blocked")
-}
-
 fn card_is_pushed(card_events: &[&Event]) -> bool {
     let last_return_seq = card_events
         .iter()
@@ -680,12 +676,7 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
     let mut oldest_inbox_activity = None;
 
     // Group events by card number for timeline & per-card metadata.
-    let mut by_card: BTreeMap<u64, Vec<&Event>> = BTreeMap::new();
-    for ev in &events {
-        if let Some(card_num) = ev.card {
-            by_card.entry(card_num).or_default().push(ev);
-        }
-    }
+    let by_card = super::phase::by_card(&events);
 
     // Card state classification via cards::scan + inbox::classify.
     let mut scan = cards::scan(&events);
@@ -696,6 +687,8 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
     let metric_by_card: BTreeMap<u64, &Row> = metric_rows.iter().map(|r| (r.number, r)).collect();
 
     let mut counts = Counts {
+        phases: BTreeMap::new(),
+        settled_by_unit: BTreeMap::new(),
         total_cards: 0,
         inbox: 0,
         working: 0,
@@ -721,10 +714,15 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
         let state = inbox::classify(number, entry, board_events, today, &mut scan.warnings);
         let card_events = by_card.get(&number).map(Vec::as_slice).unwrap_or_default();
 
-        let claimed = card_events
-            .iter()
-            .any(|e| e.kind == "progress" && data_str(e, "node") == "claimed");
-        let blocked = card_is_blocked(state.partition, card_events);
+        let activity = super::phase::inspect(state.partition, card_events);
+        *counts.phases.entry(activity.phase).or_default() += 1;
+        if state.partition == Partition::Settled {
+            *counts
+                .settled_by_unit
+                .entry(entry.unit.clone().unwrap_or_default())
+                .or_default() += 1;
+        }
+        let blocked = activity.phase == super::phase::Phase::Blocked;
         let pushed = card_is_pushed(card_events);
         let parent = card_parent(card_events);
 
@@ -805,7 +803,9 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
             parent,
             partition: state.partition,
             reason: state.reason,
-            claimed,
+            activity,
+            rework_count: row.map_or(0, |r| r.rework_count),
+            review_count: row.map_or(0, |r| r.review_count),
             blocked,
             returns,
             review_rounds,
@@ -836,6 +836,13 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
     // Units enriched with open card counts & numbers.
     let units_dir = cfg.units_dir.clone().unwrap_or_else(unit::units_dir);
     let mut units = unit::report_at(&units_dir, cfg.stale_after);
+    let capacity =
+        super::capacity::Report::build(&cfg.log_dir, &events, &units).unwrap_or_else(|_| {
+            super::capacity::Report {
+                error: Some("容量配置不可用，检查 unit status --log".into()),
+                ..Default::default()
+            }
+        });
     counts.units_total = units.len();
     for u in &mut units {
         match u.get("state").and_then(Value::as_str) {
@@ -910,6 +917,8 @@ pub fn build_snapshot(cfg: &Config) -> Result<Snapshot, String> {
         storage,
         oldest_inbox_activity_at: oldest_inbox_activity
             .map(|ts| ts.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        policy: super::policy_status::inspect(),
+        capacity,
         metrics: DashboardMetrics {
             summary,
             by_unit,
@@ -1118,12 +1127,17 @@ fn resolve_outer_info(
 }
 
 fn build_snapshot_state(cfg: &Config) -> Result<SnapshotState, String> {
+    let started = std::time::Instant::now();
     let mut snap = build_snapshot(cfg)?;
     let full_json =
         serde_json::to_string(&snap).map_err(|e| format!("序列化快照 JSON 失败: {e}"))?;
     // Compute fingerprint excluding `generated_at` and `heartbeat_age_seconds`
     // so unchanged state does not emit noisy SSE frames on every poll tick.
     snap.generated_at.clear();
+    snap.capacity.backlog.oldest_review_seconds = None;
+    for v in snap.capacity.units.values_mut() {
+        v.backlog.oldest_review_seconds = None;
+    }
     for u in &mut snap.units {
         if let Some(obj) = u.as_object_mut() {
             obj.remove("heartbeat_age_seconds");
@@ -1135,9 +1149,24 @@ fn build_snapshot_state(cfg: &Config) -> Result<SnapshotState, String> {
     let mut fingerprint = [0u8; 32];
     fingerprint.copy_from_slice(&digest);
     Ok(SnapshotState {
+        head_seq: snap.head_seq,
+        started,
         fingerprint,
         json: Arc::new(full_json),
     })
+}
+
+// Manual refreshes and polling can finish out of order. Keep the newest
+// complete view even when only its heartbeat ages changed (no SSE churn).
+fn publish(tx: &watch::Sender<SnapshotState>, next: SnapshotState) {
+    tx.send_if_modified(|old| {
+        if (next.head_seq, next.started) < (old.head_seq, old.started) {
+            return false;
+        }
+        let changed = old.fingerprint != next.fingerprint;
+        *old = next;
+        changed
+    });
 }
 
 // --- Pure Tokio HTTP/1.1 + SSE server -------------------------------------
@@ -1393,11 +1422,8 @@ async fn handle_connection(
             let built = tokio::task::spawn_blocking(move || build_snapshot_state(&cfg_bg)).await;
             match built {
                 Ok(Ok(fresh)) => {
-                    let body = fresh.json.clone();
-                    let changed = snap_tx.borrow().fingerprint != fresh.fingerprint;
-                    if changed {
-                        let _ = snap_tx.send(fresh);
-                    }
+                    publish(&snap_tx, fresh);
+                    let body = snap_tx.borrow().json.clone();
                     let _ = write_response(
                         &mut stream,
                         "200 OK",
@@ -1522,10 +1548,7 @@ async fn serve(cfg: Config, ready: impl FnOnce()) -> Result<bool, String> {
                     let cfg_tick = Arc::clone(&refresher_cfg);
                     match tokio::task::spawn_blocking(move || build_snapshot_state(&cfg_tick)).await {
                         Ok(Ok(next)) => {
-                            let changed = refresher_tx.borrow().fingerprint != next.fingerprint;
-                            if changed {
-                                let _ = refresher_tx.send(next);
-                            }
+                            publish(&refresher_tx,next);
                         }
                         Ok(Err(why)) => {
                             eprintln!("{PROG}: 刷新快照失败: {why}");
@@ -1884,6 +1907,25 @@ mod tests {
     }
 
     #[test]
+    fn slow_refresh_never_overwrites_a_newer_log_or_a_later_heartbeat() {
+        let start = std::time::Instant::now();
+        let make = |head_seq, ms, fingerprint| SnapshotState {
+            head_seq,
+            started: start + std::time::Duration::from_millis(ms),
+            fingerprint: [fingerprint; 32],
+            json: Arc::new(format!("{head_seq}-{ms}")),
+        };
+        let (tx, mut rx) = watch::channel(make(10, 1, 1));
+        publish(&tx, make(21, 2, 2));
+        publish(&tx, make(19, 4, 3));
+        publish(&tx, make(21, 1, 4));
+        assert_eq!(rx.borrow_and_update().json.as_str(), "21-2");
+        publish(&tx, make(21, 5, 2));
+        assert!(!rx.has_changed().unwrap());
+        assert_eq!(rx.borrow().json.as_str(), "21-5");
+    }
+
+    #[test]
     fn build_snapshot_produces_expected_contract_and_is_read_only() {
         let dir = tempfile::tempdir().unwrap();
         let log_dir = dir.path().join("log");
@@ -1965,7 +2007,7 @@ mod tests {
         assert_eq!(c.number, 1);
         assert_eq!(c.impl_by.as_deref(), Some("codex"));
         assert_eq!(c.parent, Some(99));
-        assert!(c.claimed);
+        assert!(c.activity.claimed);
         assert!(c.blocked);
         assert_eq!(c.timeline.len(), 3);
         assert_eq!(snap.events.len(), 3);

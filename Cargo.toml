@@ -1,6 +1,6 @@
 [package]
 name = "octoloop"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.85.0"
 license = "Apache-2.0"
@@ -11,6 +11,12 @@ categories = ["command-line-utilities", "development-tools"]
 # deployments, local configuration, tests and historical boards stay out.
 include = [
     "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/build.rs",
+    # Cargo skips nested packages. The installed reference bundle gives the
+    # two templates their real manifest names without running either example.
+    "/examples/stall-policy/Cargo.toml.in", "/examples/stall-policy/Cargo.lock",
+    "/examples/stall-policy/src/main.rs",
+    "/examples/dispatch-policy/Cargo.toml.in", "/examples/dispatch-policy/Cargo.lock",
+    "/examples/dispatch-policy/src/main.rs",
     "/src/**/*.rs", "/src/olp/dashboard.html", "/skills/octoloop/AGENTS.md",
     "/docs/OCTOLOOP_*.md", "/docs/OLP_*.md", "/docs/OUTER_LOOP_PROTOCOL.md",
 ]

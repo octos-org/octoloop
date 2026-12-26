@@ -81,7 +81,7 @@ class ReleaseTests(unittest.TestCase):
         path = self.root / "package.crate"
         prefix = f"octoloop-{VERSION}/"
 
-        def pack(sha=SHA, extra=None):
+        def pack(sha=SHA, extra=None, templates=()):
             parts = [(".cargo_vcs_info.json", json.dumps({"git": {"sha1": sha}}).encode())]
             parts.extend(
                 (name, b"source")
@@ -94,6 +94,7 @@ class ReleaseTests(unittest.TestCase):
                     "skills/octoloop/AGENTS.md",
                 )
             )
+            parts.extend((name, b"source") for name in templates)
             if extra:
                 parts.append(extra)
             write_tar(path, [(prefix + n, raw) for n, raw in parts])
@@ -101,8 +102,24 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release.subprocess, "check_output", return_value=b"source"):
             pack()
             release.check_crate(path, VERSION, SHA)
+            templates = [
+                f"examples/{kind}-policy/{name}"
+                for kind in ("stall", "dispatch")
+                for name in ("Cargo.toml.in", "Cargo.lock", "src/main.rs")
+            ]
+            pack(templates=templates)
+            release.check_crate(path, VERSION, SHA)
+            pack(templates=templates[:-1])
+            with self.assertRaisesRegex(SystemExit, "Incomplete policy templates"):
+                release.check_crate(path, VERSION, SHA)
+            pack(templates=templates[:-1], extra=(templates[-1], b"substitution"))
+            with self.assertRaisesRegex(SystemExit, "Changed crate source"):
+                release.check_crate(path, VERSION, SHA)
             for item in [
                 ("deploy/edgepod/client.json", b"source"),
+                ("examples/stall-policy/Cargo.toml", b"source"),
+                ("examples/dispatch-policy/private.json", b"source"),
+                ("examples/local-policy/src/main.rs", b"source"),
                 ("docs/OUTER_LOOP_REVIEW.md", b"source"),
                 ("src/main.rs", b"source"),
                 ("src/../../oops.rs", b"source"),

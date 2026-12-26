@@ -401,6 +401,17 @@ fn read_card(board: &Path, number: u64, head: &str) -> Result<Card, String> {
         let dispatch = events
             .iter()
             .find(|e| e.card == Some(number) && e.kind == "dispatched");
+        if let Some(id) = dispatch.and_then(|d| d.data["task"]["id"].as_str()) {
+            let t = super::task::Task::get(&events, id).map_err(|e| e.1)?;
+            if t.plan.request_ref.is_some() {
+                super::task::graph::Graph::read(&Log::at(board), &events, &floor)
+                    .and_then(|graph| graph.admit(&t))
+                    .and_then(|()| {
+                        super::approval::resume(&events, Some(&t), t.plan.resource.is_some(), board)
+                    })
+                    .map_err(|_| "项目申请、前置任务或签批已失效，拒绝推送".to_owned())?;
+            }
+        }
         if let Some(d) = dispatch.filter(|d| !d.data["worker"].is_null()) {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             super::session::worker::authorize_push(

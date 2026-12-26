@@ -64,6 +64,8 @@ pub(in crate::olp) fn project(events: &[Event]) -> BTreeMap<u64, TaskOutcome> {
                         decision_seq: None,
                         head: None,
                         evidence: vec![],
+                        external_job: None,
+                        unit_usage: None,
                     },
                 );
             }
@@ -72,6 +74,12 @@ pub(in crate::olp) fn project(events: &[Event]) -> BTreeMap<u64, TaskOutcome> {
         let Some(item) = state.get_mut(&n) else {
             continue;
         };
+        if e.kind == "usage" {
+            item.unit_usage
+                .get_or_insert_with(Default::default)
+                .count(e);
+            continue;
+        }
         if item.state == "voided" {
             continue;
         }
@@ -79,6 +87,14 @@ pub(in crate::olp) fn project(events: &[Event]) -> BTreeMap<u64, TaskOutcome> {
             "voided" | "accepted" => {
                 item.state = e.kind.clone();
                 item.decision_seq = Some(e.seq);
+                item.external_job =
+                    e.data["job_ref"]
+                        .as_str()
+                        .map(|reference| crate::olp::log::JobDecision {
+                            job_ref: reference.to_owned(),
+                            receipt_seq: e.data["receipt_seq"].as_u64().unwrap_or(0),
+                            push_seq: e.data["push_seq"].as_u64(),
+                        });
                 item.evidence = e.data["evidence"]
                     .as_array()
                     .into_iter()
@@ -91,6 +107,7 @@ pub(in crate::olp) fn project(events: &[Event]) -> BTreeMap<u64, TaskOutcome> {
                 item.state = "returned".into();
                 item.decision_seq = None;
                 item.head = None;
+                item.external_job = None;
                 item.evidence.clear();
             }
             _ if item.state == "accepted" => (),
@@ -158,6 +175,7 @@ fn evidence_matches(
 }
 
 pub(in crate::olp) struct Graph {
+    pub project: crate::olp::project::Registry,
     pub plans: BTreeMap<String, Task>,
     pub assignments: BTreeMap<String, (u64, TaskOutcome)>,
     completed: BTreeSet<String>,
@@ -166,6 +184,7 @@ pub(in crate::olp) struct Graph {
 
 impl Graph {
     pub fn read(log: &Log, events: &[Event], floor: &Floor) -> Result<Self> {
+        let registry = crate::olp::project::Registry::read(events)?;
         let mut plans: BTreeMap<String, Task> = BTreeMap::new();
         let mut order = Vec::new();
         let mut revoked = BTreeMap::new();
@@ -222,6 +241,7 @@ impl Graph {
                 return fail(4, "任务的派单记录重复或与登记计划不符");
             }
         }
+        registry.check_assignments(&plans, &assignments)?;
         // Registration order is topological. A parent withdrawn, returned
         // or re-accepted after its child invalidates the entire downstream
         // chain until each affected decision is reviewed again.
@@ -234,10 +254,14 @@ impl Graph {
             let Some(decision) = row.decision_seq else {
                 continue;
             };
-            if row.state != "accepted" || decision <= revoked.get(&id).copied().unwrap_or(0) {
+            if row.state != "accepted" {
                 continue;
             }
             let t = &plans[&id];
+            registry.verify_decision(t, *card, row, decision)?;
+            if decision <= revoked.get(&id).copied().unwrap_or(0) {
+                continue;
+            }
             if !evidence_matches(events, t, *card, row, decision) {
                 return fail(4, "采认记录引用的证据与任务、交付或轮次不符");
             }
@@ -266,6 +290,7 @@ impl Graph {
             }
         }
         Ok(Self {
+            project: registry,
             plans,
             assignments,
             completed,
@@ -312,7 +337,7 @@ impl Graph {
         if let Some(id) = self.waiting(t).first() {
             return fail(5, format!("前置任务 {id} 尚未有效采认"));
         }
-        Ok(())
+        self.project.admit(t)
     }
     /// Rank by the number of tasks this one alone can unblock right now.
     /// Do not count already dispatched children or still-blocked diamonds.

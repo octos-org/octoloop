@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-/// Agent instructions and their reference documents, with repository-relative paths.
+/// Instructions, documentation and inert example sources. Policy manifests
+/// are templates in the source tree so Cargo includes the complete examples.
 const BUNDLE: &[(&str, &[u8])] = &[
     (
         "docs/OCTOLOOP_AGENTS.md",
@@ -32,6 +33,10 @@ const BUNDLE: &[(&str, &[u8])] = &[
     (
         "docs/OLP_SCHEDULING.md",
         include_bytes!("../../docs/OLP_SCHEDULING.md"),
+    ),
+    (
+        "docs/OLP_PROJECTS.md",
+        include_bytes!("../../docs/OLP_PROJECTS.md"),
     ),
     (
         "docs/OLP_SESSION.md",
@@ -88,6 +93,30 @@ const BUNDLE: &[(&str, &[u8])] = &[
     (
         "docs/OLP_POLICY.md",
         include_bytes!("../../docs/OLP_POLICY.md"),
+    ),
+    (
+        "examples/stall-policy/Cargo.toml",
+        include_bytes!("../../examples/stall-policy/Cargo.toml.in"),
+    ),
+    (
+        "examples/stall-policy/Cargo.lock",
+        include_bytes!("../../examples/stall-policy/Cargo.lock"),
+    ),
+    (
+        "examples/stall-policy/src/main.rs",
+        include_bytes!("../../examples/stall-policy/src/main.rs"),
+    ),
+    (
+        "examples/dispatch-policy/Cargo.toml",
+        include_bytes!("../../examples/dispatch-policy/Cargo.toml.in"),
+    ),
+    (
+        "examples/dispatch-policy/Cargo.lock",
+        include_bytes!("../../examples/dispatch-policy/Cargo.lock"),
+    ),
+    (
+        "examples/dispatch-policy/src/main.rs",
+        include_bytes!("../../examples/dispatch-policy/src/main.rs"),
     ),
     (
         "docs/OLP_FEDERATION.md",
@@ -266,10 +295,16 @@ const COMMANDS: &[Entry] = &[
         help: "事件日志:外环搁置到某一天",
     },
     Entry {
+        group: "policy",
+        action: Some("shadow"),
+        target: Target::Rust(crate::olp::shadow::run),
+        help: "离线对照候选策略，只报告建议与差异",
+    },
+    Entry {
         group: "board",
         action: Some("stall"),
         target: Target::Rust(crate::olp::stall::run),
-        help: "事件日志:集群是否整体静默(有卡未结、没有内环在工作、日志无新事件)",
+        help: "按本轮进度逐卡提示在等谁，另报集群静默状态",
     },
     Entry {
         group: "log",
@@ -646,6 +681,18 @@ const COMMANDS: &[Entry] = &[
         help: "按 UUID 对账并续接已登记的会话",
     },
     Entry {
+        group: "request",
+        action: None,
+        target: Target::Rust(crate::olp::project::request::run),
+        help: "项目成员申请、撤权、受限 SSH 收件与分权查询",
+    },
+    Entry {
+        group: "job",
+        action: None,
+        target: Target::Rust(crate::olp::project::job::run),
+        help: "登记外部调度意图、核对作业实例与清场回执",
+    },
+    Entry {
         group: "task",
         action: None,
         target: Target::Rust(crate::olp::task::run),
@@ -714,7 +761,8 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
         ("resource", Some("status")) => meta_of(Any, no, no),
         ("resource", Some("handoff")) => meta_of(Any, None, yes),
         ("session" | "resume", None) => meta_of(Any, None, None),
-        ("task" | "approval", None) => meta_of(Hub, None, None),
+        ("request", None) => meta_of(Any, None, None),
+        ("task" | "approval" | "job", None) => meta_of(Hub, None, None),
         ("reader", None) => meta_of(Any, None, no),
         ("board", Some("recover")) => meta_of(Hub, yes, yes),
         ("init", None) | ("skill", Some("install")) => meta_of(Any, yes, no),
@@ -727,7 +775,7 @@ fn meta(group: &str, action: Option<&str>) -> Option<Meta> {
             meta_of(Hub, yes, yes)
         }
         ("card", Some("ack")) => meta_of(Any, yes, no),
-        ("board", Some("render" | "stall")) => meta_of(Hub, no, no),
+        ("policy", Some("shadow")) | ("board", Some("render" | "stall")) => meta_of(Hub, no, no),
         ("log", Some("note")) => meta_of(Hub, yes, yes),
         ("log", Some("compact")) => meta_of(Hub, yes, no),
         ("log", Some("history" | "tail" | "lookup" | "status")) => meta_of(Hub, no, no),

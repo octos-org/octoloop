@@ -101,6 +101,11 @@ pub(super) fn report(
             continue;
         }
         let mut row = task.binding();
+        if let Some(reference) = &task.plan.request_ref {
+            row["request"] = graph
+                .project
+                .task_view(reference, current.map(|(_, s)| s.attempt_seq))?;
+        }
         let missing = graph.waiting(task);
         row["card"] = json!(current.map(|(n, _)| n));
         row["assigned_unit"] = json!(current.and_then(|(n, _)| owners.get(n)));
@@ -129,7 +134,10 @@ pub(super) fn report(
         row["head"] = json!(current.and_then(|(_, s)| s.head.as_ref()));
         row["accepted_evidence"] = json!(current.map(|(_, s)| &s.evidence));
         row["requires_human_approval"] = require
-            .needs_signature(Some(task), task.plan.resource.is_some())
+            .needs_signature(
+                Some(task),
+                task.plan.resource.is_some() || graph.project.needs_resources(task)?,
+            )
             .into();
         row["recorded_approval_seq"] = json!(grants.get(key.as_str()));
         row["session_bindings"] = json!(
@@ -150,8 +158,10 @@ pub(super) fn report(
     if id.is_some() && tasks.is_empty() {
         return fail(5, "找不到任务");
     }
-    Ok(
-        json!({"head_seq":head,"tasks":tasks,"scheduler":schedule::policy(events)?,
-        "unclosed_session_bindings":unclosed}),
-    )
+    let mut value = json!({"head_seq":head,"tasks":tasks,"scheduler":schedule::policy(events)?,
+        "unclosed_session_bindings":unclosed});
+    if brief && graph.project.initialized() {
+        value["request_inbox"] = graph.project.inbox(&graph, head);
+    }
+    Ok(value)
 }

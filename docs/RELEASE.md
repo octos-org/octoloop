@@ -18,10 +18,10 @@ To preview one native binary, run `./scripts/release.py build aarch64-apple-darw
 
 ## One-command release
 
-Review the change to `package.version` in `Cargo.toml` and the corresponding `Cargo.lock` entry in a PR. After CI passes and the PR merges, update a clean local `main` to the exact upstream commit. For version 0.2.0 run the following once.
+Review the change to `package.version` in `Cargo.toml` and the corresponding `Cargo.lock` entry in a PR. After CI passes and the PR merges, update a clean local `main` to the exact upstream commit. For version 0.3.0 run the following once.
 
 ```sh
-./scripts/release.py publish v0.2.0
+./scripts/release.py publish v0.3.0
 ```
 
 1. The script verifies the version, current upstream `main`, local branch, push destination, package contents and availability of the registry version. A conflicting version or tag stops the release.
@@ -41,11 +41,11 @@ Download `SHA256SUMS` and the archive for your platform from the same GitHub rel
 
 ```sh
 set -eu
-file=octoloop-v0.2.0-aarch64-apple-darwin.tar.gz
+file=octoloop-v0.3.0-aarch64-apple-darwin.tar.gz
 grep -F "  $file" SHA256SUMS | shasum -a 256 -c -
-mkdir octoloop-0.2.0
-tar -xzf "$file" -C octoloop-0.2.0
-./octoloop-0.2.0/octoloop --version
+mkdir octoloop-0.3.0
+tar -xzf "$file" -C octoloop-0.3.0
+./octoloop-0.3.0/octoloop --version
 ```
 
-Linux users can substitute the Linux filename and use `sha256sum -c -`. The source installation is `cargo install octoloop --version 0.2.0 --locked`. Both forms report the release version and the first 12 characters of the source commit. A plain source archive without Git metadata reports only the version.
+Linux users can substitute the Linux filename and use `sha256sum -c -`. The source installation is `cargo install octoloop --version 0.3.0 --locked`. Both forms report the release version and the first 12 characters of the source commit. A plain source archive without Git metadata reports only the version.

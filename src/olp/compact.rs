@@ -94,17 +94,18 @@ pub struct Retention {
 /// These non-card events define durable governance. A retention window
 /// must never erase a trust anchor, signed plan or revocation.
 fn governance(e: &Event) -> bool {
-    matches!(
-        e.kind.as_str(),
-        "approval_policy"
-            | "task_created"
-            | "approved"
-            | "approval_revoked"
-            | "session_bound"
-            | "session_closed"
-            | "scheduler_configured"
-            | "evidence_attested"
-    )
+    super::project::durable(e)
+        || matches!(
+            e.kind.as_str(),
+            "approval_policy"
+                | "task_created"
+                | "approved"
+                | "approval_revoked"
+                | "session_bound"
+                | "session_closed"
+                | "scheduler_configured"
+                | "evidence_attested"
+        )
 }
 
 fn associated_card(e: &Event) -> Option<u64> {

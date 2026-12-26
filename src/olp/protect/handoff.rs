@@ -146,6 +146,9 @@ fn prepare(path: &Path, id: &str, seq: u64, plan_path: &Path, manifest: &Path) -
     let graph = Graph::read(&log, &events, &floor)?;
     let t = Task::get(&events, id)?;
     graph.admit(&t)?;
+    graph
+        .project
+        .check_handoff(&t, a.card, seq, &plan_sha256, plan.timeout_secs, &events)?;
     let sent = t
         .assigned(&events)
         .ok_or_else(|| Fault(5, "任务尚未投递".into()))?;

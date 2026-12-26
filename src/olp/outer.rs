@@ -907,6 +907,9 @@ fn render_brief(b: &Value) -> String {
         out.extend(notes.iter().map(|n| format!("  {n}")));
     }
     let tasks = &b["task_handoff"];
+    if let Some(pending) = tasks["request_inbox"]["count"].as_u64().filter(|&n| n > 0) {
+        out.push(format!("项目尚有 {pending} 项申请、取消或核销待处理。请用 octoloop request inbox --log <日志目录> --json 核对。"));
+    }
     if let Some(why) = tasks["unavailable"].as_str() {
         out.push(format!("无法核对任务与会话，请暂停自动接班。{why}"));
     } else if let Some(open) = tasks["tasks"].as_array() {

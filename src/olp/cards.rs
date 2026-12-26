@@ -3,8 +3,7 @@
 //! pending questions — with an event's sequence number where the board had
 //! a line number, so every command judges both stores by the same rules.
 //!
-//! Event kinds read here (others are ignored; of `progress`, only the
-//! `claimed` and `undelivered` nodes are read):
+//! Only recognised progress on the current attempt contributes to the view.
 //!
 //! | kind | card | data |
 //! |---|---|---|
@@ -27,6 +26,7 @@ fn text<'a>(event: &'a Event, field: &str) -> &'a str {
 /// The board picture of a log: `line` everywhere is the event's `seq`.
 pub fn scan(events: &[Event]) -> Scan {
     let mut scan = Scan::default();
+    let mut attempts = std::collections::BTreeMap::new();
     for event in events {
         let at = event.seq as usize;
         let Some(card) = event.card else { continue };
@@ -45,6 +45,7 @@ pub fn scan(events: &[Event]) -> Scan {
                     ));
                     continue;
                 }
+                attempts.insert(card, event.seq);
                 let review = event
                     .data
                     .get("review")
@@ -87,15 +88,27 @@ pub fn scan(events: &[Event]) -> Scan {
                 }
             }
             "accepted" => verdict(EventKind::Accepted),
-            "returned" => verdict(EventKind::Returned),
+            "returned" => {
+                attempts.insert(card, event.seq);
+                verdict(EventKind::Returned)
+            }
             "voided" => verdict(EventKind::Voided),
             "snoozed" => verdict(EventKind::Snooze(text(event, "text").to_string())),
             "pushed" => verdict(EventKind::Pushed(event.unit.clone().unwrap_or_default())),
-            "progress" => match text(event, "node") {
-                "claimed" => verdict(EventKind::Claimed),
-                "undelivered" => verdict(EventKind::Undelivered),
-                _ => {}
-            },
+            "progress"
+                if attempts
+                    .get(&card)
+                    .is_some_and(|n| super::phase::matches_attempt(event, *n)) =>
+            {
+                match text(event, "node") {
+                    "review" => verdict(EventKind::Progress("review")),
+                    "rework" => verdict(EventKind::Progress("rework")),
+                    "worker_checkpoint" => verdict(EventKind::Progress("worker_checkpoint")),
+                    "claimed" => verdict(EventKind::Claimed),
+                    "undelivered" => verdict(EventKind::Undelivered),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -200,8 +213,10 @@ fn response(event: &Event) -> bool {
 /// Monitoring, usage, questions and failed deliveries are not work. This
 /// watermark is also the identity of a follow-up, even after an alert.
 pub(super) fn last_action(events: &[Event], n: u64) -> Option<&Event> {
+    let start = activation(events, n)?;
     events.iter().rev().find(|e| {
         e.card == Some(n)
+            && (e.kind != "progress" || super::phase::matches_attempt(e, start.seq))
             && (matches!(e.kind.as_str(), "dispatched" | "returned" | "pushed") || response(e))
     })
 }

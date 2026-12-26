@@ -278,6 +278,24 @@ fn olp_bundle_matches_the_repository_and_is_reused() {
             "{rel} differs from the repository"
         );
     }
+    // A nested Cargo.toml would silently drop that example from cargo
+    // package. Installation turns templates into standalone crates.
+    for package in ["stall-policy", "dispatch-policy"] {
+        let rel = Path::new("examples").join(package);
+        let source = repo_root().join(&rel);
+        assert!(!source.join("Cargo.toml").exists());
+        for (installed, template) in [
+            ("Cargo.toml", "Cargo.toml.in"),
+            ("Cargo.lock", "Cargo.lock"),
+            ("src/main.rs", "src/main.rs"),
+        ] {
+            assert_eq!(
+                std::fs::read(bundle.join(&rel).join(installed)).unwrap(),
+                std::fs::read(source.join(template)).unwrap(),
+                "{package}/{installed}"
+            );
+        }
+    }
     // A second run reuses the same directory without rewriting bundled files.
     let before = std::fs::metadata(bundle.join("skills/octoloop/AGENTS.md"))
         .unwrap()
@@ -947,14 +965,29 @@ fn olp_doctor_flags_a_process_running_a_replaced_binary() {
     let octos = bin.join("octos");
     let me = env!("CARGO_BIN_EXE_octoloop");
     std::fs::copy(me, &octos).unwrap();
-    let mut child = Command::new(&octos)
+    let mut launch = Command::new(&octos);
+    launch
         .arg("olp-mcp-serve")
         .env("HOME", sb.p("home"))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    // A sibling test can fork during copy(), briefly inheriting the writable
+    // descriptor until exec. ETXTBSY means this fixture never started. Retry
+    // only that pre-exec failure, never the process or the doctor's verdict.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut child = loop {
+        match launch.spawn() {
+            Ok(child) => break child,
+            Err(e)
+                if e.raw_os_error() == Some(libc::ETXTBSY)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("launch copied doctor fixture: {e}"),
+        }
+    };
     // An upgrade replaces the file (new inode, newer mtime) under the
     // running process.
     std::thread::sleep(std::time::Duration::from_millis(1500));

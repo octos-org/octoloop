@@ -11,13 +11,15 @@ use serde_json::json;
 
 use super::inbox::{Partition, items};
 use super::log::Log;
+use super::policy_status::{Comparison, Hook, Outcome};
 use super::{policy, unit};
 
 const USAGE: &str = "用法: octoscode olp board stall <日志目录> [--quiet 秒] [--stale-after 秒] [--state 文件] [--policy 命令 | --policy-crate 目录] [--samples 文件] [--json] [--peek]
       octoscode olp board stall --replay <样本文件> [--policy 命令 | --policy-crate 目录] [--json]
 
 按每张卡最近的派发、返工和有效进度计算静默，默认取 stall_quiet（600 秒）。
-同一单元只有一张进行中的卡时，工作心跳可延后该卡告警。cluster_silent 单独表示集群整体静默。
+默认单元级模式下，仅一张进行中的卡时，工作心跳可延后该卡告警。
+窗格模式只认可当前轮次持有者的工作状态，租期已过时提示核对。cluster_silent 单独表示集群整体静默。
 --policy:把事实(JSON)从 stdin 交给这条命令,由它判定是否静默、每张卡在等谁(stdout 一行 JSON);
 命令失败、超时或输出不合规时改用内置规则并在 stderr 说明。也可用环境变量 OLP_STALL_POLICY。
 --policy-crate:策略是一个 Rust 包,由 Relax 从源码直接运行(需要带 relax feature 的构建;relax 取 OLP_RELAX 或 PATH)。
@@ -26,7 +28,7 @@ const USAGE: &str = "用法: octoscode olp board stall <日志目录> [--quiet �
 --replay:不读日志,把样本文件里的事实逐份重算,比较两个判定:带策略时拿内置规则对这个策略,
 不带时拿这个版本的内置规则对样本里当时的判定。全部一致退出码 0,有不同退出码 1。
 同一段沉默不连着报:卡的状态变了、或又过了 3 次运行才再报,最多 3 次。
---peek:只看不记——照常输出这次会报的卡,但不算一次运行、不占报告次数(外环值守这样问)。
+--shadow-outbox 文件:内置判定另存脱敏事实，离线使用 policy shadow\n--peek:只看不记——照常输出这次会报的卡,但不算一次运行、不占报告次数(外环值守这样问)。
 退出码:0(是否静默看输出;--replay 时为全部一致);1 --replay 发现不同;2 用法;4 日志或样本读不了";
 
 /// Runs between two reports of the same silence, and how many reports.
@@ -52,6 +54,13 @@ struct StallState {
 
 #[derive(Serialize)]
 struct Alert {
+    phase: Option<super::phase::Phase>,
+    attempt_seq: Option<u64>,
+    checkpoint_seq: Option<u64>,
+    heartbeat_age: Option<i64>,
+    telemetry_unknown: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ownership: Option<super::capacity::Ownership>,
     number: u64,
     unit: String,
     /// Who can move it: `unit` or `outer`.
@@ -68,45 +77,29 @@ fn seconds_since(ts: &str, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
 }
 
 /// The unit's last heartbeat, when it is recent enough to say anything.
-/// A unit marked offline keeps the heartbeat it last sent; how old that is
-/// decides, not the mark.
-fn fresh_beat(name: &str, stale_after: u64) -> Option<serde_json::Value> {
-    let beat = unit::health(name, stale_after)
-        .filter(|h| h.state != "stale")
-        .and_then(|h| h.beat)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64());
-    let age = now - beat.get("received_at")?.as_f64()?;
-    (age <= stale_after as f64).then_some(beat)
-}
-
-/// Units with a fresh heartbeat in which herdr saw a working inner loop.
-fn working_units(units: &BTreeSet<String>, stale_after: u64) -> (BTreeSet<String>, Vec<String>) {
-    let mut working = BTreeSet::new();
-    let mut unknown = Vec::new();
-    for name in units {
-        let Some(beat) = fresh_beat(name, stale_after) else {
-            unknown.push(name.clone());
-            continue;
-        };
-        let busy = beat
-            .get("agents")
-            .and_then(|v| v.as_array())
-            .is_some_and(|list| {
-                list.iter()
-                    .any(|a| a.get("status").and_then(|s| s.as_str()) == Some("working"))
-            });
-        if busy {
-            working.insert(name.clone());
-        }
-    }
-    (working, unknown)
+/// One health observation per registered unit for this entire decision.
+/// Preserve the old offline rule: a manually disabled unit may still be
+/// working, but an old heartbeat never proves work.
+fn fresh(record: &serde_json::Value, stale_after: u64) -> bool {
+    record["state"] != "stale"
+        && record["heartbeat_age_seconds"]
+            .as_i64()
+            .is_some_and(|seconds| seconds >= 0 && seconds as u64 <= stale_after)
 }
 
 /// What a policy is told about one open card.
 #[derive(Serialize, Deserialize)]
 struct CardFact {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phase: Option<super::phase::Phase>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    heartbeat_age: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ownership: Option<super::capacity::Ownership>,
     number: u64,
     unit: String,
     /// `inbox` (waiting on the outer loop) or `working`.
@@ -128,7 +121,7 @@ struct CardFact {
 
 /// Everything the decision may depend on. A policy sees exactly this.
 #[derive(Serialize, Deserialize)]
-struct Facts {
+pub(super) struct Facts {
     quiet: u64,
     silent_seconds: i64,
     working_units: Vec<String>,
@@ -144,7 +137,7 @@ struct Verdict {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct Decision {
+pub(super) struct Decision {
     stalled: bool,
     #[serde(default)]
     alerts: Vec<Verdict>,
@@ -194,6 +187,7 @@ fn shape(sample: &Sample) -> serde_json::Value {
         {
             if let Some(card) = card.as_object_mut() {
                 card.remove("silent_seconds");
+                card.remove("heartbeat_age");
             }
         }
     }
@@ -332,9 +326,16 @@ fn builtin(facts: &Facts) -> Decision {
         // busy pane cannot prove this card progressed. Keep the group signal
         // in the facts for operators and optional policies.
         .filter(|c| {
+            if c.partition == "inbox" {
+                return c.silent_seconds >= c.quiet.unwrap_or(facts.quiet) as i64;
+            }
+            if let Some(o) = &c.ownership {
+                return o.expired
+                    || (c.silent_seconds >= c.quiet.unwrap_or(facts.quiet) as i64
+                        && !(o.confirmed && o.working));
+            }
             c.silent_seconds >= c.quiet.unwrap_or(facts.quiet) as i64
-                && (c.partition == "inbox"
-                    || !facts.working_units.contains(&c.unit)
+                && (!facts.working_units.contains(&c.unit)
                     || facts.cards.iter().any(|other| {
                         other.unit == c.unit
                             && other.number != c.number
@@ -344,6 +345,21 @@ fn builtin(facts: &Facts) -> Decision {
         .map(|c| {
             let (waits_on, cause) = match c.partition.as_str() {
                 "inbox" => ("outer", format!("等外环:{}", c.reason)),
+                _ if c.ownership.as_ref().is_some_and(|o| o.expired) => {
+                    ("unit", format!("{} 窗格租期已过，请核对本轮进度", c.unit))
+                }
+                _ if matches!(
+                    c.phase,
+                    Some(
+                        super::phase::Phase::Review
+                            | super::phase::Phase::Active
+                            | super::phase::Phase::Rework
+                            | super::phase::Phase::Returned
+                    )
+                ) =>
+                {
+                    ("unit", format!("{},{} 上该卡无进展", c.reason, c.unit))
+                }
                 _ if !c.claimed => ("unit", format!("派出后没有领取,{} 上该卡无进展", c.unit)),
                 _ => ("unit", format!("领取后没有回执,{} 上该卡无进展", c.unit)),
             };
@@ -366,8 +382,49 @@ fn builtin(facts: &Facts) -> Decision {
 fn ask_policy(source: &policy::Source, facts: &Facts) -> Result<Decision, String> {
     let input = serde_json::to_vec(facts).map_err(|e| e.to_string())?;
     let line = policy::ask(source, input)?;
+    validate_policy(facts, &line)
+}
+
+impl super::shadow::Rules for Facts {
+    type Decision = Decision;
+    const HOOK: Hook = Hook::Stall;
+    fn builtin(&self) -> Decision {
+        builtin(self)
+    }
+    fn check(&self, raw: &str) -> Result<Decision, String> {
+        validate_policy(self, raw)
+    }
+
+    fn redact(&mut self) {} // Typed phase/reason, no event text or title.
+    fn summary(d: &Decision) -> serde_json::Value {
+        let alerts: Vec<_> = d
+            .alerts
+            .iter()
+            .map(|a| json!({"number":a.number,"waits_on":a.waits_on}))
+            .collect();
+        json!({"stalled":d.stalled,"alerts":alerts})
+    }
+    fn compare(a: &Decision, b: &Decision) -> Comparison {
+        let (left, right) = (a.outcome(), b.outcome());
+        if left == right {
+            return Comparison::Same;
+        }
+        let (Some(left), Some(right)) = (left, right) else {
+            return Comparison::Notification;
+        };
+        if left.keys().ne(right.keys()) {
+            Comparison::Targets
+        } else if left.iter().any(|(n, (owner, _))| right[n].0 != *owner) {
+            Comparison::Owner
+        } else {
+            Comparison::Wording
+        }
+    }
+}
+
+fn validate_policy(facts: &Facts, line: &str) -> Result<Decision, String> {
     let decision: Decision =
-        serde_json::from_str(&line).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
+        serde_json::from_str(line).map_err(|e| format!("输出不是约定的 JSON: {e}"))?;
     let open: BTreeSet<u64> = facts.cards.iter().map(|c| c.number).collect();
     let mut named = BTreeSet::new();
     for v in &decision.alerts {
@@ -388,16 +445,6 @@ fn ask_policy(source: &policy::Source, facts: &Facts) -> Result<Decision, String
     Ok(decision)
 }
 
-/// The status of every inner loop in a unit's fresh heartbeat.
-fn agent_statuses(name: &str, stale_after: u64) -> Vec<String> {
-    fresh_beat(name, stale_after)
-        .and_then(|beat| beat.get("agents").and_then(|v| v.as_array()).cloned())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|a| a.get("status").and_then(|s| s.as_str()).map(String::from))
-        .collect()
-}
-
 /// `argv` is what follows `olp board stall`.
 pub fn run(argv: &[String]) -> i32 {
     let prog = "olp board stall";
@@ -405,15 +452,13 @@ pub fn run(argv: &[String]) -> i32 {
     let mut quiet_given = false;
     let mut peek = false;
     let mut state_file: Option<PathBuf> = None;
-    let mut source = std::env::var("OLP_STALL_POLICY")
-        .ok()
-        .filter(|p| !p.is_empty())
-        .map(policy::Source::Command);
+    let mut source = policy::configured(Hook::Stall);
     let mut samples = std::env::var("OLP_STALL_SAMPLES")
         .ok()
         .filter(|p| !p.is_empty())
         .map(PathBuf::from);
     let mut replay_file: Option<String> = None;
+    let mut shadow = None;
     let mut rest = Vec::new();
     let mut words = argv.iter();
     while let Some(word) = words.next() {
@@ -449,6 +494,10 @@ pub fn run(argv: &[String]) -> i32 {
                 }
                 None => false,
             },
+            "--shadow-outbox" if shadow.is_none() => {
+                shadow = words.next().map(PathBuf::from);
+                shadow.is_some()
+            }
             "--samples" => match words.next() {
                 Some(path) => {
                     samples = Some(PathBuf::from(path));
@@ -492,6 +541,13 @@ pub fn run(argv: &[String]) -> i32 {
             return 2;
         }
     }
+    if shadow.is_some() && (source.is_some() || replay_file.is_some() || samples.is_some()) {
+        eprintln!("{prog}: --shadow-outbox 只用于内置判定，不能与在线策略、样本记录或回放同时使用");
+        return 2;
+    }
+    if shadow.is_none() && source.is_none() && samples.is_none() {
+        shadow = super::shadow::configured(Hook::Stall);
+    }
     if let Some(file) = &replay_file {
         if !rest.is_empty() {
             eprintln!("{prog}: --replay 不读日志,不要再给日志目录\n{USAGE}");
@@ -527,15 +583,48 @@ pub fn run(argv: &[String]) -> i32 {
 
     let now = chrono::Utc::now();
     let mut scan = super::cards::scan(&events);
-    let open: Vec<_> = items(&mut scan, chrono::Local::now().date_naive(), |e| {
-        e.unit.is_some()
-    })
+    let open: Vec<_> = super::inbox::with_activity(
+        items(&mut scan, chrono::Local::now().date_naive(), |e| {
+            e.unit.is_some()
+        }),
+        &events,
+    )
     .into_iter()
     // A snoozed card waits on purpose.
     .filter(|i| matches!(i.partition, Partition::Inbox | Partition::Working))
     .collect();
     let holders: BTreeSet<String> = open.iter().filter_map(|i| i.unit.clone()).collect();
-    let (working, unknown) = working_units(&holders, stale_after);
+    let records = unit::report(stale_after);
+    let profile = super::capacity::Report::build(std::path::Path::new(dir), &events, &records);
+    let mut unknown = Vec::new();
+    let mut working = BTreeSet::new();
+    let mut agents = BTreeMap::new();
+    let mut ages = BTreeMap::new();
+    let by_unit: BTreeMap<_, _> = records
+        .iter()
+        .filter_map(|r| Some((r["unit"].as_str()?, r)))
+        .collect();
+    for key in &holders {
+        let record = by_unit
+            .get(key.as_str())
+            .copied()
+            .unwrap_or(&serde_json::Value::Null);
+        ages.insert(key, record["heartbeat_age_seconds"].as_i64());
+        if !fresh(record, stale_after) {
+            unknown.push(key.clone());
+            continue;
+        }
+        let activity: Vec<_> = record["agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a["status"].as_str().map(String::from))
+            .collect();
+        if activity.iter().any(|s| s == "working") {
+            working.insert(key.clone());
+        }
+        agents.insert(key, activity);
+    }
     let silent_for = events
         .last()
         .and_then(|e| seconds_since(&e.ts, now))
@@ -548,7 +637,8 @@ pub fn run(argv: &[String]) -> i32 {
         cards: open
             .iter()
             .filter_map(|item| {
-                let last = super::cards::last_action(&events, item.number)?;
+                let last = item.activity.as_ref()?;
+                let name = item.unit.as_ref()?;
                 Some(CardFact {
                     number: item.number,
                     unit: item.unit.clone().unwrap_or_default(),
@@ -558,20 +648,20 @@ pub fn run(argv: &[String]) -> i32 {
                         "working".to_string()
                     },
                     reason: item.reason.clone(),
-                    claimed: events.iter().any(|e| {
-                        e.card == Some(item.number)
-                            && e.kind == "progress"
-                            && e.data.get("node").and_then(|n| n.as_str()) == Some("claimed")
-                    }),
-                    last_seq: last.seq,
-                    last_ts: last.ts.clone(),
-                    last_kind: last.kind.clone(),
-                    silent_seconds: seconds_since(&last.ts, now).unwrap_or(i64::MAX),
-                    agents: item
-                        .unit
-                        .as_deref()
-                        .map(|name| agent_statuses(name, stale_after))
-                        .unwrap_or_default(),
+                    claimed: last.claimed,
+                    phase: Some(last.phase),
+                    attempt_seq: Some(last.attempt_seq),
+                    checkpoint_seq: last.checkpoint_seq,
+                    heartbeat_age: ages.get(name).copied().flatten(),
+                    ownership: match &profile {
+                        Ok(r) => r.ownership(name, item.number, last.attempt_seq),
+                        Err(_) => Some(super::capacity::Ownership::default()),
+                    },
+                    last_seq: last.action_seq,
+                    last_ts: last.action_ts.clone(),
+                    last_kind: last.action_kind.clone(),
+                    silent_seconds: seconds_since(&last.action_ts, now).unwrap_or(i64::MAX),
+                    agents: agents.get(name).cloned().unwrap_or_default(),
                     quiet: item
                         .unit
                         .as_deref()
@@ -581,7 +671,34 @@ pub fn run(argv: &[String]) -> i32 {
             .collect(),
     };
     let ours = builtin(&facts);
+    let started = std::time::Instant::now();
     let asked = source.as_ref().map(|source| ask_policy(source, &facts));
+    if !peek {
+        if let Some(path) = shadow.filter(|_| !facts.cards.is_empty()) {
+            super::shadow::record(&path, &facts, &ours);
+        }
+        let effective = asked
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .unwrap_or(&ours);
+        Hook::Stall.record(
+            source.as_ref(),
+            started,
+            if effective.stalled {
+                Outcome::Notify
+            } else {
+                Outcome::Quiet
+            },
+            asked
+                .as_ref()
+                .and_then(|r| r.as_ref().err())
+                .map(String::as_str),
+            asked
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|d| <Facts as super::shadow::Rules>::compare(&ours, d)),
+        );
+    }
     if let Some(Err(why)) = &asked {
         eprintln!("{prog}: 策略没有给出可用的判定({why}),改用内置规则");
     }
@@ -638,6 +755,16 @@ pub fn run(argv: &[String]) -> i32 {
             seen.run = st.runs;
             seen.reports += 1;
             alerts.push(Alert {
+                phase: fact.phase,
+                attempt_seq: fact.attempt_seq,
+                checkpoint_seq: fact.checkpoint_seq,
+                heartbeat_age: fact.heartbeat_age,
+                telemetry_unknown: unknown.contains(&fact.unit)
+                    || fact
+                        .ownership
+                        .as_ref()
+                        .is_some_and(|o| fact.claimed && !o.confirmed),
+                ownership: fact.ownership.clone(),
                 number: fact.number,
                 unit: fact.unit.clone(),
                 waits_on: if verdict.waits_on == "outer" {
@@ -732,4 +859,70 @@ pub fn run(argv: &[String]) -> i32 {
         );
     }
     0
+}
+
+#[cfg(test)]
+#[path = "../../examples/stall-policy/src/main.rs"]
+#[allow(dead_code)]
+mod reference;
+
+#[test]
+fn shipped_stall_crate_matches_the_per_card_rule() {
+    for (partition, phase, claimed) in [
+        ("working", "waiting", false),
+        ("working", "claimed", true),
+        ("working", "active", true),
+        ("working", "review", false),
+        ("working", "rework", true),
+        ("working", "returned", false),
+        ("inbox", "inbox", false),
+        ("inbox", "blocked", true),
+    ] {
+        for local in [None, Some(120), Some(10)] {
+            for busy in [true, false] {
+                for peer in [true, false] {
+                    let mut card = json!({"number":9,"unit":"m01","partition":partition,"phase":phase,"reason":"probe","claimed":claimed,"last_seq":3,"last_ts":"ts","last_kind":"progress","silent_seconds":60,"agents":[],"quiet":local});
+                    let mut cards = vec![card.clone()];
+                    if peer {
+                        card["number"] = json!(10);
+                        card["partition"] = json!("working");
+                        card["silent_seconds"] = json!(1);
+                        cards.push(card);
+                    }
+                    let facts = json!({"cards":cards,"silent_seconds":1,"working_units":if busy{vec!["m01"]}else{vec![]},"unknown_units":[],"quiet":60});
+                    let expected = builtin(&serde_json::from_value(facts.clone()).unwrap());
+                    assert_eq!(
+                        reference::decide(facts.clone()),
+                        serde_json::to_value(expected).unwrap(),
+                        "{facts}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shipped_stall_crate_respects_observed_holders_and_lease_expiry() {
+    for working in [true, false] {
+        for confirmed in [true, false] {
+            for expired in [true, false] {
+                for quiet in [120, 60] {
+                    let facts = json!({"quiet":quiet,"working_units":["m01"],"unknown_units":[],"silent_seconds":60,
+                      "cards":[{"number":1,"unit":"m01","phase":"review","claimed":true,"partition":"working",
+                      "reason":"review","last_ts":"ts","last_seq":4,"last_kind":"progress","silent_seconds":60,
+                      "agents":["working"],"ownership":{"confirmed":confirmed,"holders":[],"working":working,"expired":expired}}]});
+                    let expected = builtin(&serde_json::from_value(facts.clone()).unwrap());
+                    assert_eq!(
+                        expected.stalled,
+                        expired || (quiet <= 60 && !(confirmed && working))
+                    );
+                    assert_eq!(
+                        reference::decide(facts),
+                        serde_json::to_value(expected).unwrap()
+                    );
+                }
+            }
+        }
+    }
 }

@@ -178,6 +178,20 @@ pub struct TaskOutcome {
     pub decision_seq: Option<u64>,
     pub head: Option<String>,
     pub evidence: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_job: Option<JobDecision>,
+    /// Cumulative across attempts. Unit telemetry and scheduler charges
+    /// have separate provenance and must never be summed into one bill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_usage: Option<super::metrics::Usage>,
+}
+
+/// A compacted decision must still be bound to the very same external run.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobDecision {
+    pub job_ref: String,
+    pub receipt_seq: u64,
+    pub push_seq: Option<u64>,
 }
 
 /// A card whose events a compaction moved to the archive. What is left of

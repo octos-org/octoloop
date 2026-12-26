@@ -29,6 +29,8 @@ octoloop task pull --log "$log" --dry-run --limit 3
 
 ## 先预览，按项目决定是否启用
 
+多人项目可选 `task pull --balance-members`。同优先级下，先选未结派单少的成员，再选距上次派单轮次较远的成员，最后沿用直接解阻数和登记顺序。未绑定申请的计划同属一个分组。仅本轮成功选择的任务占一次轮次。排序依据单次读取的任务快照，实际写入仍核对最新权限、依赖和容量。成员负载与外部作业资源用量的区别见[项目成员与外部作业](OLP_PROJECTS.md)。
+
 默认手动模式。`task dispatch build --log "$log"` 派指定任务。`task pull` 默认只读，既不启动调度服务，也不写事件或样本。预览使用内置规则，跳过 `OLP_DISPATCH_POLICY` 选择程序，若跳过会标注 `external_policy_skipped`。实际单元、卡号和轮次以最终派单结果为准。
 
 可选的自动调度需同时满足日志中启用 `auto` 和调用方给出 `--apply`。`configure` 本身不启动进程。
@@ -143,3 +145,77 @@ octoloop approval challenge "$task" --log "$log" --principal judge \
 A 是基线，B 是候选。六个运行编号互异，三对交替，`milli_tps` 为每秒输出 token 数乘 1000，`p95_us` 为预先约定的 P95 延迟微秒数。所有指标用正整数。逐对吞吐均提高，三对提升中位数至少 3%，且每对 P95 都不超过其基线的 105%，才标为通过。每次登记和采认复算签名请求中的原始报告。站点独立核对实机身份、候选、计数、时间窗和原始记录，再用隔离判分密钥签署实际结论。密钥、采样和完整原件留在受信端。合规的负收益报告也应签署，不能伪装成通过。
 
 `card accept` 确认本轮实验交付与证据齐备。任务状态 `experiment_complete=true` 表示可供汇总，`paired_passed` 表示是否达标。后续任务用 `"after_experiments":["trial"]` 等待试验完成，允许采认的负结果。用 `"depends_on":["trial"]` 等待达标，负结果禁止直接发布。两类边均只能指向既有任务，同一条边不能兼用。`wontdo`、缺证据、签名撤销和返工均不解锁汇总。依赖汇总的发布任务仍需列出所有必需的正收益前置项。上级 Hub 要重新核对原始记录并签发绑定上级提交的证据，`relay deliver --ack` 仅传回执。
+
+## 窗格容量与复核积压
+
+默认沿用单元级派单。`octoloop unit status --log DIR --json` 和 Dashboard 从日志的全部未结卡计算 `capacity.backlog`，即使没有开启窗格容量也可查看。`review` 是当前轮次正在内环复核的卡，`oldest_review_seconds` 从进入复核起算，`rework` 包含内环返工与外环打回，`outer` 是等待外环处理的回执。它们与项目原先的总量和外环积压限制分别生效。
+
+### 在隔离日志试用
+
+先将所有写入该日志的程序升级到支持容量的版本。旧版本不会读取该文件。只对直接连接的 Herdr 单元启用，联邦和 worker 传输尚不支持此模式。每个物理窗格只分配给一个日志、一个单元。不同日志之间没有共享锁。
+
+在 Hub 的日志目录原子放置 `capacity.json`。只有 Hub 操作者可以维护这份配置，不能接受策略或内环传来的清单。示例需要两名主持、一名实现者和一名复核者，最多同时有两张未结卡。
+
+```json
+{
+  "version": 1,
+  "units": [{
+    "unit": "m01", "generation": 7, "max_active": 2,
+    "lease_seconds": 3600, "review_backlog_max": 1,
+    "tools": ["cargo", "kicad"],
+    "panes": [
+      {"pane":"w1:p1","role":"host","kind":"codex"},
+      {"pane":"w1:p2","role":"host","kind":"codex"},
+      {"pane":"w1:p3","role":"implement","kind":"codex"},
+      {"pane":"w1:p4","role":"review","kind":"agy"}
+    ]
+  }]
+}
+```
+
+用实际窗格和已获准的代理名称替换示例值。工具是 Hub 核实的能力声明，未作在线探测。`review_backlog_max` 为 0 或省略时只监测。`lease_seconds` 为 1 至 604800 秒。更换资源前先结清占用，再递增 `generation` 并重新确认两端。只有清单里的单元能接单。
+
+在内环端维护独立的 `pane-state.json`。仅在确认没有本地任务时用空清单初始化。`synced_seq` 是最后核对的 Hub 序号。
+
+```json
+{"unit":"m01","generation":7,"synced_seq":0,"holders":[]}
+```
+
+```sh
+octoloop unit heartbeat --unit m01 --pane-state ./pane-state.json
+```
+
+按既有受限通道送到 Hub。也可给心跳进程设置 `OLP_PANE_STATE` 为绝对路径。看板把 Hub 预留的 `reserved` 与本地实测的 `reported` 分开显示。主持或集成程序根据真实持有情况更新文件，例如 `"holders":[{"pane":"w1:p1","number":8,"attempt_seq":25}]`，同时将 `synced_seq` 更新为已核对且不小于 25 的序号。看板中 `Idle` 按本次可信心跳统计，`Available` 还要扣除预留和复核积压等限制。上一份心跳失效后，保留派单和进度记录，窗格状态显示 `unknown`。空数组不释放任何预留。不要从忙碌标志推测正在处理哪张卡。
+
+在 Hub 试派一张有明确工具要求的卡。
+
+```sh
+printf '%s\n' 'Run tests' | octoloop card dispatch auto --title check --log DIR --require-tool cargo --json
+octoloop unit status --log DIR --json
+```
+
+任务计划可写 `"require_tools":["cargo"]`。无 `--impl` 时选择一个 `host`，有 `--impl` 时选择同类 `implement`，每个 `--review` 角色另占同类 `review` 窗格。`--pane` 限定首个窗格。内环仍需按预留组织执行，派单不会自动启动新代理。只有最近心跳中唯一、同类、空闲且获准的窗格可用。`--allow-busy` 与 `--allow-backlog` 不绕过窗格限制，`--skip-health` 和 `--allow-reviewers` 不能用于新容量派单。
+
+写入前在事件日志锁内重新核对分配、任务依赖、签批、资源与上限。若策略执行期间提议的窗格或代次变了，用原键重试。成功后同一请求返回同一卡号和窗格。直到外环正式结清或作废，每张卡都继续占用预留，包括交回、暂停与返工。长时间无本轮有效进度只冻结单元，重传同一心跳不能延期。核实真实进度后提交本轮进度或处理回执。不得用改代次、删配置或伪造心跳来解锁。
+
+### 断线后核对
+
+1. 内环先检查窗格实际持有的卡号和轮次，把真实状态写入本地文件，保留上次保存的 `synced_seq` 与 `anchor`。若是刚领取的任务，先按下文的步骤核对派单游标。把心跳送回原 Hub。不要用其他工程的心跳或状态文件。
+2. 使用正常的 `OLP_HUB` 和 `OLP_UNIT_ID` 运行以下命令。范围是完整单元，不能同时传窗格名。
+
+```sh
+octoloop remote inbox --reconcile ./pane-state.json --write-state ./checked-new.json
+```
+
+3. `waiting` 可按正常流程领取。第一次领取前保存派单所在的已核对游标，领取时使用当前 `attempt_seq`。`resume` 表示本机持有者与 Hub 当前轮次一致，先查看检查点和现有进程。`confirm_only` 只补收件，`paused` 继续暂停。`needs_review` 包括持有者冲突、打回的新轮次和需要核对的一次性票据。命令只输出恢复建议，省略正文、票据与操作命令。它不发送提示、执行任务或写回 Hub。
+4. 退出 0 时核对新文件后替换旧状态并重新发送心跳。`--write-state` 可省略，只创建新文件并拒绝覆盖。游标沿用事件日志的内容指纹，覆盖归档后的同一日志。首次手工建档没有指纹，必须核对工程和日志身份。换日志后不要复用旧状态文件。
+5. 退出 3 时先解决争议，保留旧游标。退出 2 表示本地参数问题，4 表示无法读取有效恢复信息或不能写新文件，75 表示连接失败。上述情况均不推进游标。若已接单却没有对应持有者，正常收件箱也先放入 `manual_review`，核对完成前不自动提示执行。
+
+### 选择自动派单规则
+
+`capacity.json` 顶层可以增加 `"strategy":"least_loaded"`。省略时仍用 `first_eligible`，在合格单元和窗格中按名称排序。规则只在通过硬性检查的候选中选择，不调换任务队列中已有的优先级与前置依赖。指定单元的派单仍只在指定单元内选择窗格。
+
+1. 对每台单元分别计算未结卡占上限的比例、该卡所需各角色与代理类型的窗格不可用比例，取最大值作为 `pressure_bps`。一万个基点表示 100%。例如 A 占用 1/2、B 占用 1/4，其他条件相同时优先 B。单元里与本任务无关的角色不影响该卡的窗格比例。
+2. 优先压力较低的单元。同压时按复核积压从小到大、最近派单序号从早到晚、单元名排序。每个角色先选最久没有预留的合格窗格，再按名称排序。历史只看当前日志仍保留的事件。换代后重新统计窗格，压缩历史可能重置平局顺序。
+3. `capacity.load.choices` 是可互换的主窗格。在线策略只能建议合格单元和其中一个主窗格，或明确暂缓。主程序固定角色、复核窗格、工具与代次。写锁下按最初选择重新核对资格和全部预留，发生竞争时原键重试。不会因其他单元负载刚刚降低而撤销已经合格的决策。
+4. 先查看 `unit status --log DIR --json`、看板和[策略对照](OLP_POLICY.md)，再由 Hub 操作者决定是否切换。策略不负责释放、搬迁或抢占已有预留。改变排序规则时不需要重启现有任务。

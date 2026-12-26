@@ -163,6 +163,19 @@ button, input { font: inherit; color: inherit; }
 .topo-cards-row { display: flex; flex-wrap: wrap; gap: 5px; }
 
 /* Units & Cluster Details */
+.units-layout.pooled { display: grid; grid-template-columns: minmax(250px, 300px) minmax(0, 1fr); }
+.units-layout.pooled #units-body { grid-column: 1; grid-row: 1; }
+.units-layout.pooled #capacity-body { grid-column: 2; min-width: 0; }
+.units-layout.pooled .unit-grid { grid-template-columns: 1fr; }
+#capacity-body .group-label { margin: 12px 0 8px; }
+#capacity-body .unit-card + .unit-card { margin-top: 10px; }
+#capacity-body .unit-top { flex-wrap: wrap; }
+.pane-table { font-family: var(--mono); font-size: 11px; }
+.pane-table th, .pane-table td { padding: 6px 8px; }
+@media (max-width: 1120px) {
+  .units-layout.pooled { display: block; }
+  .units-layout.pooled .unit-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); }
+}
 .group-label { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--muted); margin: 2px 0 8px; letter-spacing: 0.5px; }
 .group-label + .unit-grid { margin-bottom: 12px; }
 .unit-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(275px, 1fr)); gap: 10px; }
@@ -191,7 +204,7 @@ button, input { font: inherit; color: inherit; }
 .cluster-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 11px; font-family: var(--mono); color: #ddd6fe; }
 
 /* Swimlanes */
-.lanes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.lanes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .lane { background: rgba(11,15,23,0.55); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; min-height: 150px; }
 .lane-hd {
   display: flex; align-items: center; justify-content: space-between;
@@ -330,7 +343,10 @@ td.wrap { white-space: normal; max-width: 320px; }
       <h2>Cluster &amp; Units Details</h2>
       <span id="units-sub" class="meta-txt"></span>
     </div>
-    <div id="units-body" class="panel-bd"><div class="empty">Loading units…</div></div>
+    <div id="units-layout" class="units-layout">
+      <div id="capacity-body" class="panel-bd" hidden></div>
+      <div id="units-body" class="panel-bd"><div class="empty">Loading units…</div></div>
+    </div>
   </section>
 
   <section class="panel">
@@ -421,6 +437,14 @@ td.wrap { white-space: normal; max-width: 320px; }
     if (!ts || !Number.isFinite(Date.parse(ts))) return "—";
     return new Date(ts).toISOString().slice(0, 16).replace("T", " ") + " UTC";
   }
+  function reportTokens(u) {
+    if (!u.input_reports && !u.output_reports) return "未采集";
+    const total = (u.input_tokens || 0) + (u.output_tokens || 0);
+    return fmtNum(total) + (Math.min(u.input_reports, u.output_reports) < u.reports ? " · 部分" : "");
+  }
+  function reportCost(u) {
+    return u?.cost_reports > 0 ? fmtCost(u.cost_usd) + (u.cost_reports < u.reports ? " · 部分" : "") : "未采集";
+  }
   function fmtCost(v) { return "$" + (Number.isFinite(v) ? v : 0).toFixed(2); }
   function fmtTime(ts) {
     if (!ts) return "-";
@@ -487,7 +511,7 @@ td.wrap { white-space: normal; max-width: 320px; }
     dirEl.textContent = d.log_dir || "";
     dirEl.title = d.log_dir || "";
     $("head-seq").textContent = "seq #" + (d.head_seq ?? 0);
-    $("gen-at").textContent = fmtTime(d.generated_at);
+    $("gen-at").textContent = "最近同步 " + new Date(synced).toLocaleTimeString();
 
     const outerEl = $("outer-badge");
     if (outerEl) {
@@ -524,18 +548,26 @@ td.wrap { white-space: normal; max-width: 320px; }
     ].join("");
   }
 
+  // Prefer the full-log stage. Older backends only supply claimed.
+  function stageOf(card) {
+    return card.phase || card.work_stage || (card.claimed ? "claimed" : "waiting");
+  }
+
   function cardStatusChip(card) {
-    if (card.blocked) return { text: `#${card.number} blocked`, tone: "bad" };
-    if ((card.returns || 0) > 0 && card.partition !== "settled") {
-      return { text: `#${card.number} r${card.returns}打回`, tone: "bad" };
+    const prefix = "#" + card.number + " ";
+    if (card.blocked) return { text: prefix + "阻塞", tone: "bad" };
+    if (card.partition === "snoozed") return { text: prefix + "搁置", tone: "warn" };
+    if (card.partition === "inbox") return { text: prefix + "待外环处理", tone: "warn" };
+    if (card.partition === "settled") return { text: prefix +
+      (card.phase === "accepted" ? "已验收" : card.phase === "voided" ? "已作废" : "已结清"), tone: "ok" };
+    switch (stageOf(card)) {
+      case "review": return { text: prefix + "交叉复核", tone: "info" };
+      case "returned": return { text: prefix + "待返工", tone: "warn" };
+      case "rework": return { text: prefix + "返工中", tone: "warn" };
+      case "claimed": return { text: prefix + "已领取", tone: "info" };
+      case "waiting": return { text: prefix + "待领取", tone: "muted" };
+      default: return { text: prefix + "执行中", tone: "info" };
     }
-    if (card.partition === "inbox") return { text: `#${card.number} 复验中`, tone: "warn" };
-    if (card.partition === "snoozed") return { text: `#${card.number} 搁置`, tone: "warn" };
-    if (card.partition === "working" && card.claimed) {
-      const r = (card.review_rounds || 0) > 0 ? ` r${card.review_rounds}` : "";
-      return { text: `#${card.number} 开发中${r}`, tone: "info" };
-    }
-    return { text: `#${card.number} 待领取`, tone: "muted" };
   }
 
   function unitLinkInfo(u, openCards) {
@@ -661,7 +693,7 @@ td.wrap { white-space: normal; max-width: 320px; }
     const unitNodesHtml = units.length ? units.map((u) => {
       const uCards = openByUnit.get(u.unit) || [];
       const info = unitLinkInfo(u, uCards);
-      const agents = Array.isArray(u.agents) ? u.agents : [];
+      const agents = observedAgents(u);
       const perm = u.permission || "unknown";
       const isSelected = state.selectedUnit === u.unit;
       const isDimmed = state.selectedUnit != null && !isSelected;
@@ -764,7 +796,7 @@ td.wrap { white-space: normal; max-width: 320px; }
   }
 
   function renderUnitCard(u, isCluster) {
-    const agents = Array.isArray(u.agents) ? u.agents : [];
+    const agents = observedAgents(u);
     const reviewers = Array.isArray(u.reviewers) ? u.reviewers : [];
     const openNums = Array.isArray(u.open_card_numbers) ? u.open_card_numbers : [];
     const reasons = Array.isArray(u.reasons) ? u.reasons : [];
@@ -820,7 +852,61 @@ td.wrap { white-space: normal; max-width: 320px; }
     </div>`;
   }
 
+  function observedAgents(u) {
+    const agents = Array.isArray(u.agents) ? u.agents : [];
+    return u.state === "stale" || u.state === "offline"
+      ? agents.map(a => ({...a, status: "unknown"})) : agents;
+  }
+
+  function renderCapacity(c) {
+    const target = $("capacity-body");
+    $("units-layout").classList.toggle("pooled", Boolean(c?.enabled && !c.error));
+    target.hidden = !c;
+    if (!c) return;
+    if (c.error) {
+      target.innerHTML = `<div class="tag bad">Capacity unavailable · ${esc(c.error)}</div>`;
+      return;
+    }
+    const b = c.backlog || {};
+    const age = b.oldest_review_at ? fmtDur((Date.now() - Date.parse(b.oldest_review_at)) / 1000) : fmtDur(b.oldest_review_seconds);
+    const holder = (h, label) => h ? `<span class="tag clickable" data-card="${esc(h.number)}" title="Open card">${label} #${esc(h.number)} · ${esc(h.attempt_seq)}</span>` : "—";
+    const panes = (u) => (u.panes || []).map(p => {
+      const tone = p.expired ? "bad" : p.available ? "ok" : p.reserved ? "info" : "warn";
+      const admission = p.expired ? "expired" : p.available ? "available" : p.phase || "paused";
+      return `<tr><td>${esc(p.pane)}</td><td>${esc(p.role)} · ${esc(p.kind)}</td>
+        <td>${esc(p.status)}</td><td><span class="tag ${tone}">${esc(admission)}</span></td>
+        <td>${holder(p.reserved, "Reserved")}</td><td>${holder(p.reported, u.telemetry_known ? "reported" : "last seen")}</td>
+        <td>${esc(p.last_dispatch_seq || "—")}</td></tr>`;
+    }).join("");
+    const reasons = {
+      review_limit: "Review limit reached", unit_limit: "Card limit reached", unhealthy: "Check heartbeat",
+      holder_mismatch: "Holder mismatch", cursor_mismatch: "Check log cursor", reconcile_expired: "Lease expired",
+      generation_unconfirmed: "Confirm generation", reserved_pane_unconfirmed: "Check reserved pane"
+    };
+    const pools = Object.values(c.units || {}).map(u => {
+      const idle = u.panes.filter(p => p.status === "idle").length;
+      const eligible = u.panes.filter(p => p.available).length;
+      const byRole = ["host", "implement", "review"].filter(role => u.panes.some(p => p.role === role))
+        .map(role => `${role} ${u.panes.filter(p => p.available && p.role === role).length}`).join(" · ");
+      return `<div class="unit-card"><div class="unit-top"><div class="unit-row"><span class="unit-name">${esc(u.unit)}</span>
+        <span class="tag info">${esc(u.open)} / ${esc(u.max_active)} cards</span>
+        <span class="tag">Idle ${u.telemetry_known ? idle : "unknown"}</span><span class="tag ${eligible ? "ok" : "warn"}">Available ${eligible}</span>
+        ${u.reasons.map(r => `<span class="tag warn" title="${esc(r)}">${esc(reasons[r] || r)}</span>`).join("")}</div>
+        <span class="meta-txt">Generation ${esc(u.generation)} · synced ${esc(u.synced_seq ?? "unknown")}</span></div>
+        <div class="unit-row meta-txt">Available by role · ${byRole} &nbsp; | &nbsp; Review ${esc(u.backlog.review)}${u.review_backlog_max ? " / " + esc(u.review_backlog_max) : ""} &nbsp; | &nbsp; Tools ${esc(u.tools?.join(", ") || "—")}</div>
+        <div class="table-wrap"><table class="pane-table"><thead><tr>
+          <th>Pane</th><th>Role · Agent</th><th>Observed</th><th>Assignment</th><th>Hub · Attempt</th><th>Unit · Attempt</th><th>Last seq</th>
+        </tr></thead><tbody>${panes(u)}</tbody></table></div></div>`;
+    }).join("");
+    target.innerHTML = `<div class="unit-row">
+      <span class="tag violet">Inner review ${esc(b.review)}${b.review ? " · oldest " + esc(age) : ""}</span>
+      <span class="tag info">Rework ${esc(b.rework)}</span><span class="tag">Outer decision ${esc(b.outer)}</span>
+      ${c.enabled ? "" : '<span class="meta-txt">Unit-level scheduling</span>'}</div>
+      ${pools ? `<div class="group-label">Pane capacity · ${c.strategy === "least_loaded" ? "Least loaded" : "First eligible"}</div>${pools}` : ""}`;
+  }
+
   function renderUnits(d) {
+    renderCapacity(d.capacity);
     const units = Array.isArray(d.units) ? d.units : [];
     const c = d.counts || {};
     $("units-sub").textContent = `${c.units_healthy ?? 0} healthy · ${c.units_degraded ?? 0} degraded · ${c.units_stale ?? 0} stale`;
@@ -852,12 +938,13 @@ td.wrap { white-space: normal; max-width: 320px; }
     if (revs.length) badges.push(`<span class="tag">rev:${esc(revs.join(","))}</span>`);
     if ((card.returns || 0) > 0) badges.push(`<span class="tag warn">↩${esc(card.returns)}</span>`);
     if ((card.review_rounds || 0) > 0) badges.push(`<span class="tag violet">r${esc(card.review_rounds)}</span>`);
+    if (card.dispatch_pane) badges.push(`<span class="tag">派往 ${esc(card.dispatch_pane)}</span>`);
+    if (card.rework_count) badges.push(`<span class="tag warn">返工 ${esc(card.rework_count)}</span>`);
     if (card.pushed) badges.push(`<span class="tag ok">pushed</span>`);
     if (card.blocked) badges.push(`<span class="tag bad">blocked</span>`);
     if (m.to_first_progress != null) badges.push(`<span class="tag">1st:${esc(fmtDur(m.to_first_progress))}</span>`);
     if ((u.reports || 0) > 0) {
-      const toks = (u.input_tokens || 0) + (u.output_tokens || 0);
-      badges.push(`<span class="tag">${esc(fmtNum(toks))}t ${esc(fmtCost(u.cost_usd))}</span>`);
+      badges.push(`<span class="tag">${esc(reportTokens(u))} tok ${esc(reportCost(u))}</span>`);
     }
     return `<div class="card-item${selected}" data-card="${esc(card.number)}">
       <div class="card-head">
@@ -874,22 +961,36 @@ td.wrap { white-space: normal; max-width: 320px; }
     const cards = state.selectedUnit ? allCards.filter((c) => c.unit === state.selectedUnit) : allCards;
     const open = cards.filter((c) => c.partition !== "settled");
     const settled = cards.filter((c) => c.partition === "settled");
-    $("cards-sub").textContent = `${open.length} open · ${settled.length} settled shown`;
+    // The recent-settled window is cut globally, before filtering by unit.
+    const visibleSettled = allCards.filter((c) => c.partition === "settled").length;
+    const totalSettled = d.counts?.settled ?? visibleSettled;
+    const clipped = visibleSettled < totalSettled;
+    const filtered = Boolean(state.selectedUnit);
+    const matching = filtered ? d.counts?.settled_by_unit?.[state.selectedUnit] : totalSettled;
+    const settledInfo = (matching ?? (clipped ? "?" : settled.length)) + " 张 · 展示 " + settled.length +
+      (filtered && clipped ? " 张（全局最近 " + visibleSettled + " 张）" : " 张");
+    $("cards-sub").textContent = open.length + " open · 已结清 " + settledInfo;
 
+    const phase = (...names) => open.filter((c) =>
+      !c.blocked && c.partition === "working" && names.includes(stageOf(c)));
     const lanes = [
-      { title: "待领取 (Dispatched)", tone: "muted", items: open.filter((c) => !c.blocked && c.partition === "working" && !c.claimed) },
-      { title: "开发中 (Working)", tone: "info", items: open.filter((c) => !c.blocked && c.partition === "working" && c.claimed) },
-      { title: "待审/打回 (Review & Inbox)", tone: "warn", items: open.filter((c) => !c.blocked && c.partition === "inbox") },
-      { title: "阻塞/搁置 (Blocked & Snoozed)", tone: "bad", items: open.filter((c) => c.blocked || c.partition === "snoozed") }
+      { title: "待领取 (Dispatched)", tone: "muted", items: phase("waiting") },
+      { title: "已领取 / 执行中", tone: "info", items: phase("claimed", "active") },
+      { title: "交叉复核", tone: "info", items: phase("review") },
+      { title: "返工", tone: "warn", items: phase("returned", "rework") },
+      { title: "待外环处理 (Inbox)", tone: "warn", items: open.filter((c) => !c.blocked && c.partition === "inbox") },
+      { title: "阻塞 / 搁置", tone: "bad", items: open.filter((c) => c.blocked || c.partition === "snoozed") }
     ];
     $("swimlanes").innerHTML = lanes.map((l) => `<div class="lane">
       <div class="lane-hd"><span>${esc(l.title)}</span><span class="pill ${l.items.length ? l.tone : "muted"}">${l.items.length}</span></div>
       <div class="lane-list">${l.items.length ? l.items.map(renderCardBox).join("") : `<div class="empty">Empty</div>`}</div>
     </div>`).join("");
 
-    $("settled-summary").textContent = `已了结 (Settled) (${settled.length})`;
+    $("settled-summary").textContent = "已了结 (Settled) · " + settledInfo;
     if (!settled.length) {
-      $("settled-body").innerHTML = `<div class="empty">No settled cards.</div>`;
+      $("settled-body").innerHTML = filtered && clipped
+        ? `<div class="empty">当前窗口中没有此单元的结清记录</div>`
+        : `<div class="empty">No settled cards.</div>`;
     } else {
       $("settled-body").innerHTML = `<table>
         <thead><tr><th>#</th><th>Title</th><th>Unit</th><th>Roles</th><th>Ret</th><th>1st Prog</th><th>Total</th><th>Usage</th></tr></thead>
@@ -897,7 +998,7 @@ td.wrap { white-space: normal; max-width: 320px; }
           const m = c.metrics || {};
           const u = m.usage || {};
           const roles = [c.impl_by, Array.isArray(c.review) && c.review.length ? c.review.join(",") : ""].filter(Boolean).join(" / ") || "-";
-          const usageTxt = (u.reports || 0) > 0 ? `${fmtNum((u.input_tokens || 0) + (u.output_tokens || 0))}t · ${fmtCost(u.cost_usd)}` : "-";
+          const usageTxt = (u.reports || 0) > 0 ? `${reportTokens(u)} tok · ${reportCost(u)}` : "-";
           return `<tr class="clickable-row" data-card="${esc(c.number)}">
             <td class="mono">#${esc(c.number)}</td>
             <td class="wrap">${esc(c.title || "")}</td>
@@ -966,9 +1067,25 @@ td.wrap { white-space: normal; max-width: 320px; }
           <td class="mono">${esc(fmtDur(s.total && s.total.p50))}</td>
           <td class="mono">${esc(fmtDur(s.to_first_progress && s.to_first_progress.p50))}</td>
           <td class="mono">${esc(s.returns ?? 0)}</td>
-          <td class="mono">${esc(fmtCost(s.usage && s.usage.cost_usd))}</td>
+          <td class="mono">${esc(reportCost(s.usage))}</td>
         </tr>`;
       }).join("")}</tbody></table></div>`;
+  }
+
+  function renderPolicy(p) {
+    if (!p) return "";
+    const engine = {builtin:"内置", command:"外部命令", relax:"Relax"};
+    function hook(label, h) {
+      const o = h.last;
+      const result = o ? `${fmtTime(o.at)} · ${engine[o.requested]} → ${engine[o.applied] || "拒绝"} · ${o.outcome} · ${o.elapsed_ms} ms${o.comparison ? " · " + o.comparison : ""}${o.failure ? " · " + o.failure : ""}${o.policy_sha256 ? " · "+o.policy_sha256.slice(0, 12) : ""}`
+        : (h.unreadable ? "状态不可读" : (h.recording ? "尚无记录" : "未开启记录"));
+      return `<div class="mkpi"><div class="mkpi-label">${label} · 默认${esc(engine[h.default_engine])}${h.shadow_outbox_configured ? " · 已配置旁路采样" : ""}</div>
+        <div class="mkpi-sub">最近判定 ${esc(result)}</div></div>`;
+    }
+    return `<div id="policy-status" class="metric-kpis">
+      <div class="mkpi"><div class="mkpi-label">Relax · 本构建 ${p.relax_compiled ? "支持" : "未编入"}</div>
+        <div class="mkpi-sub">运行程序${p.runtime_found ? "可见" : "未找到"} · ${p.runtime_override ? "OLP_RELAX" : "PATH"}</div></div>
+      ${hook("停滞",p.stall)}${hook("自动派单",p.dispatch)}</div>`;
   }
 
   function renderMetrics(d) {
@@ -983,7 +1100,6 @@ td.wrap { white-space: normal; max-width: 320px; }
     const s = m.summary || {};
     const u = s.usage || {};
     const fpRate = (s.accepted || 0) > 0 ? Math.round((s.first_pass || 0) * 100 / s.accepted) + "%" : "-";
-    const totalTok = (u.input_tokens || 0) + (u.output_tokens || 0);
     $("metrics-sub").textContent = `${s.cards ?? 0} total · ${s.accepted ?? 0} accepted · ${s.returns ?? 0} returns`;
 
     const spans = [
@@ -994,6 +1110,7 @@ td.wrap { white-space: normal; max-width: 320px; }
       ["等外环裁决 (outer_wait)", s.outer_wait]
     ];
     $("metrics-body").innerHTML = `
+      ${renderPolicy(d.policy)}
       <div class="metric-kpis">
         <div class="mkpi">
           <div class="mkpi-label">Active Log</div>
@@ -1046,19 +1163,24 @@ td.wrap { white-space: normal; max-width: 320px; }
       </div>
       <div class="metric-kpis">
         <div class="mkpi">
-          <div class="mkpi-label">First-Pass Rate</div>
+          <div class="mkpi-label">外环首次通过 · First-Pass Rate</div>
           <div class="mkpi-val">${esc(fpRate)}</div>
           <div class="mkpi-sub">${esc(s.first_pass ?? 0)}/${esc(s.accepted ?? 0)} acc · rev ${esc(s.reversed ?? 0)}</div>
         </div>
         <div class="mkpi">
+          <div class="mkpi-label">内环复核 / 返工</div>
+          <div class="mkpi-val">${esc(s.review_events ?? 0)} / ${esc(s.rework_events ?? 0)} 次</div>
+          <div class="mkpi-sub">复核 ${esc(s.review_cards ?? 0)} 张 · 返工 ${esc(s.rework_cards ?? 0)} 张 · 领取有记录 ${esc(s.claimed_cards ?? 0)}/${esc(s.cards ?? 0)}</div>
+        </div>
+        <div class="mkpi">
           <div class="mkpi-label">Total Tokens</div>
-          <div class="mkpi-val">${esc(fmtNum(totalTok))}</div>
-          <div class="mkpi-sub">in ${esc(fmtNum(u.input_tokens || 0))} · out ${esc(fmtNum(u.output_tokens || 0))}</div>
+          <div class="mkpi-val">${esc(reportTokens(u))}</div>
+          <div class="mkpi-sub">${u.reports ? `in ${esc(u.input_reports ? fmtNum(u.input_tokens) : "—")} · out ${esc(u.output_reports ? fmtNum(u.output_tokens) : "—")}` : "无用量报告"}</div>
         </div>
         <div class="mkpi">
           <div class="mkpi-label">Reported Cost</div>
-          <div class="mkpi-val">${esc(fmtCost(u.cost_usd || 0))}</div>
-          <div class="mkpi-sub">${esc(s.usage_cards ?? 0)}/${esc(s.cards ?? 0)} cards · ${esc(fmtDur(u.seconds || 0))}</div>
+          <div class="mkpi-val">${esc(reportCost(u))}</div>
+          <div class="mkpi-sub">${esc(s.usage_cards ?? 0)}/${esc(s.cards ?? 0)} cards · ${esc(u.duration_reports ? fmtDur(u.seconds || 0) : "—")}</div>
         </div>
       </div>
       <div class="table-wrap"><table>
@@ -1106,6 +1228,11 @@ td.wrap { white-space: normal; max-width: 320px; }
     $("drawer-body").innerHTML = `
       ${card.reason ? `<div class="card-reason">${esc(card.reason)}</div>` : ""}
       <div>
+        <div class="meta-txt">
+          轮次起点 #${esc(card.attempt_seq ?? "—")} · ${esc(cardStatusChip(card).text)} · 自 ${esc(fmtTime(card.phase_since))}
+          <br>本轮领取 ${esc(card.claimed_at ? fmtTime(card.claimed_at) : "未记录")} · 复核轮次 ${esc(card.review_round ?? "—")}
+          · 检查点 ${esc(card.checkpoint_seq ? "#" + card.checkpoint_seq : "—")} · 派往 ${esc(card.dispatch_pane || "未指定")}
+        </div>
         <div class="sub-h" style="margin-top:0">Metrics &amp; Usage</div>
         <div class="drawer-metrics">
           <div class="dm"><div class="dm-k">to_claim</div><div class="dm-v">${esc(fmtDur(m.to_claim))}</div></div>
@@ -1116,7 +1243,7 @@ td.wrap { white-space: normal; max-width: 320px; }
           <div class="dm"><div class="dm-k">returns / rounds</div><div class="dm-v">${esc(card.returns ?? 0)} / ${esc(card.review_rounds ?? 0)}</div></div>
         </div>
         <div class="meta-txt" style="margin-top:6px">
-          usage (${esc(u.reports ?? 0)} reports): in ${esc(fmtNum(u.input_tokens || 0))}, out ${esc(fmtNum(u.output_tokens || 0))}, ${esc(fmtCost(u.cost_usd || 0))}, ${esc(fmtDur(u.seconds || 0))}
+          ${u.reports ? `usage (${esc(u.reports ?? 0)} reports): in ${esc(u.input_reports ? fmtNum(u.input_tokens) : "—")}, out ${esc(u.output_reports ? fmtNum(u.output_tokens) : "—")}, ${esc(reportCost(u))}, ${esc(u.duration_reports ? fmtDur(u.seconds || 0) : "—")}` : "用量未采集"}
         </div>
       </div>
       <div>
@@ -1133,8 +1260,17 @@ td.wrap { white-space: normal; max-width: 320px; }
       </div>`;
   }
 
+  let synced = 0;
   function renderAll(data) {
+    const previous = state.snapshot;
+    if (!Number.isSafeInteger(data?.head_seq)) throw new Error("Missing snapshot sequence");
+    if (previous && data.head_seq < previous.head_seq) {
+      showError("收到较旧快照，保留 #" + previous.head_seq + " 等待重新同步");
+      return false;
+    }
+    if (previous && data.head_seq === previous.head_seq && data.generated_at < previous.generated_at) return false;
     state.snapshot = data;
+    synced = Date.now();
     showError("");
     renderTopBar(data);
     renderTopology(data);
@@ -1143,6 +1279,7 @@ td.wrap { white-space: normal; max-width: 320px; }
     renderEvents(data);
     renderMetrics(data);
     renderDrawer();
+    return true;
   }
 
   function setUnitFilter(unit) {
@@ -1160,23 +1297,41 @@ td.wrap { white-space: normal; max-width: 320px; }
     ).join("");
   }
 
+  let inflight = false;
   async function fetchSnapshot() {
+    if (inflight) return;
+    inflight = true;
     try {
-      const res = await fetch("/api/snapshot", { cache: "no-store" });
+      const res = await fetch("/api/snapshot", { cache: "no-store", signal: AbortSignal.timeout(15000) });
       if (res.status === 401) { showError("Authentication required (401). Reload to sign in."); return; }
       if (!res.ok) { showError("Failed to fetch snapshot: HTTP " + res.status); return; }
       renderAll(await res.json());
     } catch (err) {
       showError("Snapshot fetch error: " + (err && err.message ? err.message : String(err)));
+    } finally {
+      inflight = false;
     }
   }
 
   function connectStream() {
     setSseStatus("warn", "CONNECTING");
     const es = new EventSource("/api/stream");
-    es.onopen = () => { setSseStatus("ok", "LIVE"); showError(""); };
+    let opened = false;
+    es.onopen = () => {
+      setSseStatus("ok", "LIVE");
+      if (opened) fetchSnapshot();
+      opened = true;
+    };
+    // SSE comments do not reach JS. A quiet stream must still check the
+    // read path, without confusing transfer activity with card progress.
+    setInterval(() => {
+      if (Date.now() - synced >= 30000) fetchSnapshot();
+    }, 10000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) fetchSnapshot();
+    });
     es.addEventListener("snapshot", (e) => {
-      try { renderAll(JSON.parse(e.data)); setSseStatus("ok", "LIVE"); }
+      try { if (renderAll(JSON.parse(e.data))) setSseStatus("ok", "LIVE"); }
       catch (err) { showError("Invalid snapshot payload: " + err.message); }
     });
     es.onerror = () => {

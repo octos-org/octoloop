@@ -20,6 +20,8 @@ Octos 多提供方、跨级交付、冻结路径、独占交接与配对实验�
 
 [任务依赖与验收](OLP_SCHEDULING.md) 说明 `task configure`、`task pull`、`approval challenge --evidence` 和 `manual_review`。合约见 `.spec/task-olp-scheduler.spec.md`。
 
+[项目成员与外部作业](OLP_PROJECTS.md) 说明 `request send|dashboard`、`task pull --balance-members` 与 `job prepare|check|record|reconcile`。用 `request schema --json` 和 `job schema --json` 离线读取输入契约。行为合约见 `specs/task-olp-project-jobs.spec.md`。
+
 ## 1. 写入和迁移
 
 新项目运行 `octoloop init .`，先检查 `AGENTS.md`。迁移已有项目时保留原板、历史归档、
@@ -111,6 +113,8 @@ octoloop repo promote "$n" --repo "$hub" --board "$new_log" --dry-run
 上报 `progress <N> undelivered`,外环的 `olp inbox` 会把这张卡列出来并写明"送达失败"。
 已领取的卡 `--follow-up` 秒(默认 900)没有新进展、窗格又空闲时,说明主持停在了半路:值守发一句
 "已领取的卡 #N 还没有回执,而这个窗格已经空闲:请接着办理…",同一张卡没有新进展时最多发两次。再过一个催办周期仍未响应时，向 Hub 补记一次 `alert`，告警本身不会重置静默时钟。`remote inbox` 的输出里 `held` 列出这些已领取未回执的卡。
+断线后可用 `octoloop remote inbox --reconcile FILE [--write-state NEW]` 核对整个单元的持有人、派单轮次与游标。命令不写 Hub，不触发任务。冲突退出 3，断联退出 75，均保留原游标。参见[断线后核对](OLP_SCHEDULING.md#断线后核对)。
+
 `remote inbox` 带窗格时只给派到这个窗格的卡;不带窗格时给本单元全部的卡,包括派卡时没有指定窗格的
 (主持是人时用这个)。被外环打回的卡带 `returned`（返工说明），只会出现在 `held` 或 `items` 其中一处;值守看到它,不等
 `--follow-up`,窗格一空闲就发一句只带编号的短句请它返工。
@@ -248,6 +252,7 @@ Markdown 只归档已结案的卡，并保留最近 `--keep` 张。给出 `--kee
 | `olp board watch <板> <token> [--timeout 秒] [--until-settled N] …` | Rust(`src/olp/sentinel.rs`),原 `olp-watch-board.sh` | hub |
 | `olp board summary --board <板或日志目录> [--repo R] [--json]` | Rust(`src/olp/summary.rs`),原 `olp-summary.py` | hub |
 | `olp id alloc …` | Rust(`src/olp/append.rs`),原 `olp-id-alloc.sh` | 任意 |
+| `octoloop policy shadow stall\|dispatch --replay FILE (--policy CMD \| --policy-crate DIR) [--batch N] [--json]` | 离线比较策略，不写事件 | 隔离环境 |
 | `olp board stall <日志目录> [--quiet 秒] [--policy 命令 \| --policy-crate 目录] [--json]` | Rust(`src/olp/stall.rs`) | hub |
 | `olp log compact <日志目录> [--keep-days 14 \| --keep-hours H] [--keep 10] [--if-over MiB] [--protect-manifest FILE] [--dry-run] [--json]` | Rust(`src/olp/compact.rs`) | hub |
 | `olp log status <日志目录> [--json]` | Rust(`src/olp/compact.rs`) | hub |
@@ -305,16 +310,11 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 一处,之后派出的卡够数时对冲指标变差就自动撤回、否则保留。外环值守只在 `OLP_TUNE_AUTO=1` 时
 自动调;默认关。
 
-`board stall`(`.spec/task-olp-stall.spec.md`)回答"是不是所有人都在等":有卡未了结、占着卡的
-单元上没有内环在工作、日志 `--quiet` 秒没有新事件,三条都成立才算。有人在工作就不算,做得久
-不是问题。静默时逐张卡给出原因、起始事件和谁能推动;同一段沉默最多报三次。`--peek` 只看不记:
-输出这次会报的卡,但不算一次运行、不占报告次数(外环值守这样问,次数留给外环自己看的那几次)。
-心跳是否算数看它的年龄:标记离线的单元留下的旧心跳不算"有人在工作"。判定可以交给外部策略
-(`--policy`,或带 `relax` feature 时的 `--policy-crate`);`--samples` 留下每次的事实与判定,
-`--replay <样本文件>` 在这些样本上比较两个判定。见 `docs/OLP_POLICY.md`。
-`--quiet` 没给时取 `olp tune` 的 `stall_quiet`(默认 600)。`follow_up_after` 与 `stall_quiet` 可以只给
-一台单元设(`olp tune set <日志> stall_quiet 14400 --unit city-b --reason …`;值写 `none` 取消):
-单独设了 `stall_quiet` 的单元,它手里的卡按自己的静默时间单独判定,不看别的单元。
+`board stall` 逐卡检查本轮最后一次有效进展，其他任务的活动不会刷新计时。`stalled` 表示有卡需要提醒，`cluster_silent` 单独报告集群整体静默。内环工作心跳只有在能够确认对应的卡时才延后提醒。外环待办始终单独计时。心跳失联时不靠旧心跳证明有人在工作。同一段沉默最多报三次。`--peek` 只查看本次本应报告的卡，不扣次数。
+
+未设 `--quiet` 时取 `olp tune` 的 `stall_quiet`，默认 600 秒。`follow_up_after` 与 `stall_quiet` 均可单独设置，例如 `olp tune set <日志> stall_quiet 14400 --unit city-b --reason …`。值写 `none` 取消。单元的停滞门槛优先于全局值。
+
+`--samples` 可记录判定，`--replay` 在已有样本上重算。可用 `--policy` 指定命令，或在启用 `relax` 的构建上用 `--policy-crate` 运行源码。`--shadow-outbox` 只采集内置判断的脱敏输入和结论。用 `octoloop policy shadow` 在独立进程离线对照。参见[策略说明](OLP_POLICY.md)。
 
 ### 2.3 卡(card)——派发
 
@@ -324,15 +324,11 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 | `olp card dispatch <单元\|auto> --log <目录> --title … [--impl A] [--review B,C] [--avoid 文本]… [--verify-of M] [--policy 命令 \| --policy-crate 目录] [--samples 文件] [--wake 窗格] …` | Rust(`src/olp/dispatch.rs`) | hub |
 | `olp card dispatch --replay <样本文件> [--policy 命令 \| --policy-crate 目录]` | Rust(`src/olp/dispatch.rs`):在历史样本上离线对比选单元策略 | hub |
 
-事件日志上的派卡(`.spec/task-olp-dispatch-log.spec.md`)在日志锁内依次查:单元健康、卡上的复验方
-这台单元跑不跑得了(按心跳里的复验 CLI 与在跑的内环;`--allow-reviewers` 放行)、回测卡不派给
-原作者、单元是否还占着卡,然后写入。`--avoid` 写明这张卡不许碰什么,单元在收件箱里看得到。
-在 `--log` 模式下,目标单元可写 `auto` 由系统自动挑选可派单元(按内置规则取首个符合条件的单元,
-也可用 `--policy` / `OLP_DISPATCH_POLICY` 或带 `relax` feature 时的 `--policy-crate` 交给外部策略,
-失败或选中不合条件单元时自动回退到内置规则并在日志锁内复核全部约束;未给 `--key` 时以不含单元号的
-`dispatch:auto:<摘要>` 保证重跑幂等;`--board` 模式以及 `--pane`/`--wake` 均拒绝 `auto`)。
-`--samples` / `OLP_DISPATCH_SAMPLES` 记录每次 `auto` 选单元的事实与判定(上限 2000 行 JSONL),
-`--replay <样本文件>` 在离线样本上对比策略或内置规则的变动(见 `docs/OLP_POLICY.md`)。
+事件日志派卡在写锁内检查单元健康、复验资格、回测回避和可用容量。传统单元模式可由操作者显式用 `--allow-reviewers` 放宽复验方检查。窗格模式保留全部复验要求。`--avoid` 声明这张卡不能碰的内容，单元在收件箱里可以读到。使用 `--log` 时，`auto` 默认取首个符合条件的单元，启用 `least_loaded` 后优先选择负载较低的单元。`--board` 不支持 `auto`，`--pane` 和 `--wake` 也只适用于指定单元。
+
+`--policy`、`OLP_DISPATCH_POLICY` 或启用 Relax 后的 `--policy-crate` 可以提出外部决策。策略出错默认回退，`--strict-policy` 则拒绝派单。写入前在日志锁内复核全部约束。未给 `--key` 时以不含单元号的 `dispatch:auto:<摘要>` 标识同一请求。
+
+`--samples` 或 `OLP_DISPATCH_SAMPLES` 记录自动选择时的事实与判定，上限为 2000 行 JSONL。`--replay <样本文件>` 离线比较策略或内置规则。仅做策略试验时优先使用[离线对照](OLP_POLICY.md#让新策略先给建议)。
 
 ### 2.4 单元(unit)——登记、心跳、健康
 
@@ -340,7 +336,7 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 |---|---|---|
 | `olp unit register\|set-state\|status\|check [--expect-nonce N]\|where …` | Rust(`src/olp/unit.rs`),原 `olp-unit.py` 同名子命令 | hub |
 | `olp unit receive [--unit U] [--expect-nonce N]` | Rust,原 `olp-unit.py receive`(校验 `sent_at` ≤ 120s 偏差与防重放) | hub(ssh 强制命令) |
-| `olp unit heartbeat --unit U [--require …] [--nonce N] [--strict-codex] [--cluster <日志目录> [--duty-project <项目>]]` | Rust,原 `olp-unit.py heartbeat` | 单元 |
+| `olp unit heartbeat --unit U [--pane-state FILE] [--require …] [--nonce N] [--strict-codex] [--cluster <日志目录> [--duty-project <项目>]]` | Rust,原 `olp-unit.py heartbeat` | 单元 |
 | `olp unit panes [--json] [--strict-codex]` | Rust(`src/olp/unit.rs`):只读列出本机 herdr 内环窗格(状态、权限、是否需关注) | 单元 |
 | `olp unit host --pane <窗格> \| --label <标签> … -- <主持的启动命令>` | Rust(`src/olp/unithost.rs`,新增):主持的窗格里没有程序时重新启动它并送接班提示 | 单元 |
 
@@ -354,6 +350,8 @@ codex、kimi、octoscode 的界面是 agent;连着终端又没有 agent 的是�
 (`--strict-codex` 或 `OLP_STRICT_CODEX=1`,按生产严格启动文法支持 `--no-daemon`/`--cd`/任意位置 `resume <uuid>`/`exec`
 与白名单 `-c` 键,显式沙箱/审批限制判 `sandboxed`,其余判 `unknown`)。心跳插件巡检名一律带 `plugin:` 前缀,hub 要求必选内置项 `disk`、`full` 与 `agent`/`serve` 齐备,`receive` 在每单元锁内按 `sent_at`(±120s)与 `nonce` 防乱序与重放。
 **Antigravity 内环。** 按 [Google 条款第 6 条](https://antigravity.google/terms/)与[官方 FAQ](https://antigravity.google/docs/faq/)（2026-12-18 核对），允许把完整任务交给本人登录、未经修改的官方 CLI。支持 `agy`、`antigravity`、`antigravity-cli` 作为实现和复验方。凭据由官方运行时管理，禁止提取令牌、多人共用个人订阅、修改运行时或转作通用模型代理。权限巡检独立执行，缺少明确启动证据时为 `unknown`，启用沙箱时不会判为 `full`。请保留项目自身的生产审批与资源授权检查。
+
+启用[窗格容量与复核监测](OLP_SCHEDULING.md)时，用 `unit status --log DIR --json` 区分 Hub 的预留与内环报告的持有者。未启用时仍按单元派单。
 
 `unit heartbeat` 通过 `agy login --status` 探测本地 CLI（可用 `OLP_AGY` 指定可执行文件）。只上报是否安装和登录状态，不传账号或登录输出。0 表示已登录，1 表示未登录，超时和其他退出码表示未知。已登录时，显式派卡和自动选单元都不需要提前常驻复验窗格。仅凭安装且登录未知时不自动选作 agy 复验方。已有运行窗格可作为能力证据，明确未登录仍会拒绝。
 启动权限识别支持项目、附加目录、日志文件和运行模式的分隔或等号写法。`--mode auto` 本身不证明完整权限，沙箱、计划模式和参数歧义不会授予完整权限。
@@ -468,7 +466,7 @@ MCP 原生写入 `OUTER_LOOP_MCP.md`。若仍有旧的 `board_append.sh`，传�
 外环;外环以 `env -u HERDR_ENV …` 启动,agent 自带的 herdr 集成在这个窗格里不生效(`docs/OLP_KEEPALIVE.md` §4a)。
 
 外环值守(`.spec/task-olp-outer-watch.spec.md`)是"收件箱 + 唤醒"往上的那一半:日志里出现等外环处理
-的事件(单元的回执、推送登记、提问、送达失败)或集群整体静默时,在外环的 agent 空闲时往它的窗格
+的事件(单元的回执、推送登记、提问、送达失败)或有卡需要停滞提醒时,在外环的 agent 空闲时往它的窗格
 发一句固定短句,指向 `octoloop board inbox` 与 `octoloop board stall`。短句不带内容;外环不轮询。
 静默由值守用 `board stall --peek` 询问,不占报告次数;外环窗格忙多久都不会把次数耗掉。同一段沉默
 值守说一次;外环一直没去看的话,隔一个 `--quiet`(至少 60 秒)再说,最多三次。
