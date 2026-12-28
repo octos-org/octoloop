@@ -44,6 +44,9 @@ pub(super) struct Pull {
     /// 同优先级内优先未结派单少、距上次派单久的成员，默认保持原排序
     #[arg(long)]
     balance_members: bool,
+    /// 只派给已登记的外部调度器单元。仅适用于有资源申请的具名单元任务。
+    #[arg(long)]
+    scheduler_unit: Option<String>,
     #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u32).range(1..=256))]
     limit: u32,
     /// 持续轮询，仅可在 --apply 下使用
@@ -156,12 +159,27 @@ fn round(log: &Log, path: &Path, pull: &Pull, expected: Option<u64>) -> Result<V
     } else {
         Mode::Preview
     };
+    if let Some(name) = &pull.scheduler_unit {
+        if !crate::olp::unit::is_unit(name)
+            || name == "auto"
+            || crate::olp::unit::registered_worker(name).as_deref() != Some("scheduler")
+            || config.mode != Control::Auto
+            || config.max_active == 0
+        {
+            return fail(5, "需已登记的调度器单元、自动模式和正数派单上限");
+        }
+    }
     let graph = Graph::read(log, &events, &floor)?;
     let unlocks = graph.unlocks();
     let mut ranked = graph
         .plans
         .values()
         .filter(|t| !graph.assignments.contains_key(&t.plan.id))
+        .filter(|t| {
+            pull.scheduler_unit
+                .as_ref()
+                .is_none_or(|unit| unit == &t.plan.unit)
+        })
         .collect::<Vec<_>>();
     let gain = |id: &str| unlocks.get(id).copied().unwrap_or(0);
     ranked.sort_by_key(|t| (Reverse(t.plan.priority), Reverse(gain(&t.plan.id)), t.seq));
@@ -189,7 +207,14 @@ fn round(log: &Log, path: &Path, pull: &Pull, expected: Option<u64>) -> Result<V
         let delivery = (|| {
             task.plan.validate(path)?;
             let args = task.plan.args(path)?;
-            dispatch::scheduled(&args, task, log, (&events, &floor), mode)
+            dispatch::scheduled(
+                &args,
+                task,
+                log,
+                (&events, &floor),
+                mode,
+                pull.scheduler_unit.is_some(),
+            )
         })();
         match delivery {
             Ok(mut d) if d.created => {

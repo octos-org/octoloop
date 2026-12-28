@@ -38,9 +38,9 @@ const PERMISSIONS: [&str; 5] = ["full", "sandboxed", "mixed", "none", "unknown"]
 const USAGE: &str = "用法: octoscode olp unit <动作>
   hub 上:
     register <单元号> --hostname H --mac M [--hostkey FP] [--serial S] [--note T]
-             [--worker report|push|octos-deepseek|octos-kimi|off]
+             [--worker report|push|octos-deepseek|octos-kimi|scheduler|off]
     set-state <单元号> online|offline
-    set-worker <单元号> report|push|octos-deepseek|octos-kimi|off
+    set-worker <单元号> report|push|octos-deepseek|octos-kimi|scheduler|off
     receive [--unit <单元号>] [--expect-nonce N]   从 stdin 读一条心跳并落盘
     status [--json] [--log 事件目录] [--stale-after 秒]             汇总每个单元的状态
     check <单元号> [--stale-after 秒] [--expect-nonce N]  派卡前的检查:只有“正常”退出 0
@@ -1944,7 +1944,10 @@ fn heartbeat(argv: &[String]) -> Result<i32, Fail> {
 }
 
 fn worker_mode(mode: &str) -> bool {
-    matches!(mode, "report" | "push" | "octos-deepseek" | "octos-kimi")
+    matches!(
+        mode,
+        "report" | "push" | "octos-deepseek" | "octos-kimi" | "scheduler"
+    )
 }
 
 /// A worker mode is granted by the Hub. It is independent of a heartbeat
@@ -2042,7 +2045,7 @@ fn receive(argv: &[String]) -> Result<i32, Fail> {
 pub(super) fn receive_worker(unit: &str, beat: Value) -> Result<(), String> {
     let mode = beat["worker"]
         .as_str()
-        .filter(|m| worker_mode(m))
+        .filter(|m| worker_mode(m) && *m != "scheduler")
         .ok_or("无头心跳缺少模式")?;
     check_worker(unit, mode)?;
     store_heartbeat(beat, Some(unit), None)
@@ -2083,6 +2086,7 @@ fn store_heartbeat(
         || (!reported_worker.is_empty()
             && (!worker_mode(reported_worker)
                 || beat.get("cluster").is_some()
+                || (reported_worker == "scheduler" && beat.get("pane_state").is_some())
                 || beat["permission"] != "sandboxed"
                 || !list(&beat, "agents").is_empty()
                 || !list(&beat, "reviewers").is_empty()))
@@ -2323,7 +2327,12 @@ fn evaluate_at(dir: &Path, row: &Row, now: f64, stale_after: u64) -> Health {
         if !worker_mode(mode) || is_cluster || beat["permission"] != "sandboxed" {
             reasons.push("无头模式与权限不符".into());
         }
-        for req in ["disk", "octos-worker"] {
+        let capability = if mode == "scheduler" {
+            "scheduler"
+        } else {
+            "octos-worker"
+        };
+        for req in ["disk", capability] {
             if !check_names.contains(req) {
                 missing.push(req);
             }
@@ -2333,7 +2342,7 @@ fn evaluate_at(dir: &Path, row: &Row, now: f64, stale_after: u64) -> Health {
         } else {
             vec!["octos-deepseek", "octos-kimi"]
         };
-        if lanes.into_iter().any(is_disallowed_inner_agent) {
+        if mode != "scheduler" && lanes.into_iter().any(is_disallowed_inner_agent) {
             reasons.push(DENIED_AGENT.into());
         }
     } else if is_cluster {

@@ -524,6 +524,8 @@ fn no_eligible_summary(facts: &Facts, reason: Option<&str>) -> String {
 
 #[derive(Default)]
 struct Args {
+    // Only task pull can select this route. Cannot be set by a plan or card flags.
+    scheduler_unit: bool,
     resource: Option<Binding>,
     manifest: Option<PathBuf>,
     protection: Protection,
@@ -842,6 +844,13 @@ fn missing_roles(beat: &serde_json::Value, args: &Args) -> Vec<String> {
         // Only dedicated headless units advertise a verified stdio
         // profile. This says nothing about an interactive CLI login.
         let roles = match mode {
+            "scheduler" => {
+                args.scheduler_unit
+                    && !args.skip_health
+                    && args.implementer.is_none()
+                    && args.review.is_empty()
+                    && args.unit != "auto"
+            }
             "report" | "push" => matches!((args.implementer.as_deref(),args.review.as_slice()),
                 (Some(a),[b]) if unit::octos_lane(a) && unit::octos_lane(b)
                     && unit::canonical_agent(a)!=unit::canonical_agent(b)),
@@ -1544,11 +1553,13 @@ pub(super) fn scheduled(
     log: &Log,
     view: (&[Event], &Floor),
     mode: Mode,
+    scheduler_unit: bool,
 ) -> ops::Result<Delivery> {
     let mut args = parse(argv, false)
         .map_err(|s| Fault(2, s))?
         .ok_or_else(|| Fault(2, "无效的自动派单计划".into()))?;
     args.protection = Protection::load(None).map_err(|s| Fault(4, s))?;
+    args.scheduler_unit = scheduler_unit;
     // A preview must never execute external policy code or write samples.
     if mode == Mode::Preview {
         args.policy = None;
@@ -1836,6 +1847,9 @@ fn submit(
                 ));
             }
         }
+        if args.scheduler_unit != (data["worker"] == "scheduler") {
+            return Err("调度器单元与派发入口不匹配".into());
+        }
         if data["worker"].is_string() && task.is_some_and(|t| !t.plan.go_once.is_empty()) {
             return Err("无头单元不领取 GO_ONCE 任务".into());
         }
@@ -1883,7 +1897,7 @@ fn submit(
             data["capacity_strategy"] = json!(capacity.strategy);
         } else if offered.is_some() {
             return Err("容量配置已变化，请核对后用原键重试".into());
-        } else if !args.allow_busy {
+        } else if !args.allow_busy && !args.scheduler_unit {
             let held: Vec<String> = items(&mut scan, today, |e| e.unit.as_deref() == Some(target))
                 .into_iter()
                 .filter(|i| i.partition != Partition::Settled)
@@ -1945,9 +1959,11 @@ fn submit(
         }
         args.protection.recheck(args.manifest.as_deref())?;
         if let Some(t) = task {
-            super::task::graph::Graph::read(log, events, floor)
-                .and_then(|graph| graph.admit(t))
-                .map_err(|e| e.1)?;
+            let graph = super::task::graph::Graph::read(log, events, floor).map_err(|e| e.1)?;
+            graph.admit(t).map_err(|e| e.1)?;
+            if args.scheduler_unit && !graph.project.needs_resources(t).map_err(|e| e.1)? {
+                return Err("调度器只接绑定外部资源申请的任务".into());
+            }
         }
         super::approval::admit(events, task, args.resource.is_some(), proof.as_ref())
             .map_err(|e| e.1)?;
