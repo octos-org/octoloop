@@ -1375,3 +1375,164 @@ exit 0
     rpc(&s, &g, submission("r2"), 0);
     assert_eq!(watch().lines().count(), 2);
 }
+
+fn scheduler_beat(s: &Site, check: &str, ok: bool) {
+    let beat = json!({"v":1,"unit":"batch","hostname":"broker","macs":["02:00:00:00:00:10"],
+        "sent_at":chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "nonce":format!("{check}-{ok}"),"permission":"sandboxed","worker":"scheduler",
+        "checks":[{"name":"disk","ok":true},{"name":check,"ok":ok}]});
+    s.run(
+        &["unit", "receive", "--unit", "batch"],
+        &beat.to_string(),
+        &[],
+        0,
+    );
+}
+fn scheduler_site() -> Site {
+    let s = Site::new();
+    s.ok(&[
+        "unit",
+        "register",
+        "batch",
+        "--hostname",
+        "broker",
+        "--mac",
+        "02:00:00:00:00:10",
+        "--worker",
+        "scheduler",
+    ]);
+    s
+}
+const SCHEDULER_PULL: &[&str] = &[
+    "task",
+    "pull",
+    "--log",
+    "log",
+    "--scheduler-unit",
+    "batch",
+    "--balance-members",
+    "--limit",
+    "8",
+];
+fn enable_scheduler(s: &Site) {
+    s.ok(&[
+        "task",
+        "configure",
+        "--log",
+        "log",
+        "--mode",
+        "auto",
+        "--max-active",
+        "2",
+    ]);
+}
+#[test]
+fn scheduler_unit_balances_bounded_requests_without_panes_or_model() {
+    let s = scheduler_site();
+    let a = grant(&s, "alice", "member");
+    let b = grant(&s, "bob", "member");
+    pending(&s, &a, "install", "batch", 20);
+    pending(&s, &a, "later", "batch", 20);
+    pending(&s, &b, "other", "batch", 20);
+    s.unit("m01");
+    pending(&s, &a, "unrelated", "m01", 100);
+    scheduler_beat(&s, "scheduler", true);
+    s.run(SCHEDULER_PULL, "", &[], 5);
+    enable_scheduler(&s);
+    let normal = s.json(&["task", "pull", "--log", "log", "--limit", "8"]);
+    assert_eq!(normal["selected"].as_array().unwrap().len(), 1, "{normal}");
+    assert_eq!(normal["selected"][0]["id"], "unrelated");
+    let before = s.json(STATUS);
+    let preview = s.json(SCHEDULER_PULL);
+    assert_eq!(s.json(STATUS), before);
+    let mut args = SCHEDULER_PULL.to_vec();
+    args.push("--apply");
+    let applied = s.json(&args);
+    for result in [preview.clone(), applied.clone()] {
+        let chosen = result["selected"].as_array().unwrap();
+        assert_eq!(chosen.len(), 2, "{result}");
+        assert_eq!(chosen[0]["id"], "install");
+        assert_eq!(chosen[1]["id"], "other");
+        assert!(
+            chosen
+                .iter()
+                .all(|r| r["unit"] == "batch" && r["pane"].is_null())
+        );
+    }
+    assert!(s.json(&args)["selected"].as_array().unwrap().is_empty());
+    assert!(s.json(JOBS)["jobs"].as_array().unwrap().is_empty());
+    let job = prepare(&s, &applied["selected"][0]["attempt_seq"].to_string());
+    assert_eq!(job["phase"], "prepared");
+    let q = step(&s, &job, &job["seq"], json!({"state":"queued"}));
+    let start = step(&s, &job, &q, running());
+    let end = step(&s, &job, &start, success());
+    assert!(s.json(&args)["selected"].as_array().unwrap().is_empty());
+    step(&s, &job, &end, cleared());
+    s.done("1", &applied["selected"][0]["attempt_seq"].to_string());
+    assert!(s.json(&args)["selected"].as_array().unwrap().is_empty());
+    s.ok(ACCEPT);
+    let next = s.json(&args);
+    assert_eq!(next["selected"].as_array().unwrap().len(), 1, "{next}");
+    assert_eq!(next["selected"][0]["id"], "later");
+    let result = rpc(&s, &a, json!({"action":"result","request_id":"install"}), 0);
+    assert_eq!(result["result"]["artifact_sha256"], digest("b"));
+}
+
+#[test]
+fn scheduler_unit_rejects_direct_cards_ordinary_requests_and_unhealthy_worker() {
+    let s = scheduler_site();
+    let g = grant(&s, "alice", "member");
+    let mut plain = submission("plain");
+    plain["request"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resources");
+    let plain = rpc(&s, &g, plain, 0);
+    let mut p = plan("plain", &plain["request_ref"]);
+    p["unit"] = "batch".into();
+    s.add(p);
+    s.add(json!({"id":"unbound","title":"only operator","body":"unrelated","unit":"batch"}));
+    pending(&s, &g, "revoked", "batch", 100);
+    rpc(&s, &g, json!({"action":"cancel","request_id":"revoked"}), 0);
+    pending(&s, &g, "ok", "batch", 1);
+    enable_scheduler(&s);
+    for (check, ok) in [("octos-worker", true), ("scheduler", false)] {
+        scheduler_beat(&s, check, ok);
+        assert!(
+            s.json(SCHEDULER_PULL)["selected"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+    scheduler_beat(&s, "scheduler", true);
+    s.run(
+        &[
+            "card",
+            "dispatch",
+            "batch",
+            "--title",
+            "manual",
+            "--log",
+            "log",
+            "--allow-busy",
+            "--skip-health",
+        ],
+        "manual",
+        &[],
+        1,
+    );
+    s.run(&["task", "dispatch", "ok", "--log", "log"], "", &[], 1);
+    let mut pull = SCHEDULER_PULL.to_vec();
+    pull.push("--apply");
+    let result = s.json(&pull);
+    assert_eq!(result["selected"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["selected"][0]["id"], "ok");
+    s.ok(&["unit", "set-state", "batch", "offline"]);
+    assert!(
+        s.json(SCHEDULER_PULL)["selected"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}

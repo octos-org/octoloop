@@ -146,6 +146,35 @@ A 是基线，B 是候选。六个运行编号互异，三对交替，`milli_tps
 
 `card accept` 确认本轮实验交付与证据齐备。任务状态 `experiment_complete=true` 表示可供汇总，`paired_passed` 表示是否达标。后续任务用 `"after_experiments":["trial"]` 等待试验完成，允许采认的负结果。用 `"depends_on":["trial"]` 等待达标，负结果禁止直接发布。两类边均只能指向既有任务，同一条边不能兼用。`wontdo`、缺证据、签名撤销和返工均不解锁汇总。依赖汇总的发布任务仍需列出所有必需的正收益前置项。上级 Hub 要重新核对原始记录并签发绑定上级提交的证据，`relay deliver --ack` 仅传回执。
 
+## 外部作业调度器
+
+外部调度器可以在一个项目里承接多名成员的资源申请。例如两名成员各申请四张卡，第三名申请一张。即使三张申请都已派出，八张卡也可能全在忙，第三项在批处理系统排队。这里有三个独立的计数。
+
+| 计数 | 决定者 | 释放条件 |
+|---|---|---|
+| 窗格 | Herdr 单元 | 该窗格不再承担未结工作 |
+| 在途任务 | Hub 的 `max_active` | 任务结案。作业退出后尚未完成清场或验收的卡仍占名额 |
+| 作业和设备 | 例如 Slurm | 外部系统分配与回收，站点提供真实实例和清场证据 |
+
+在专用 Hub 日志中，由受信管理员登记一种无需窗格和模型的本机适配器。将下列主机名与网卡地址换成实际值。先升级全部写入方。
+
+```sh
+octoloop unit register batch --hostname broker --mac 02:00:00:00:00:10 --worker scheduler
+octoloop task configure --log "$LOG" --mode auto --max-active 4
+```
+
+适配器通过本地 `unit receive --unit batch` 提交带当前时间、唯一 nonce 和真实主机身份的 v1 心跳。声明 `worker=scheduler`、`permission=sandboxed`，在 `checks` 中报告 `disk` 和 `scheduler`。不声明 Agent、窗格、复验器或模型。远端 worker 上报口不接受此模式。心跳只反映适配器状态，站点另查分区、配额、凭据和设备健康。
+
+成员按项目协议提交资源申请。适配器核验申请，创建绑定 `request_ref`、显式指定 `unit=batch` 的计划。此入口拒绝无资源申请、指定内环、复验方或一次性授权的计划。普通派单和未指定调度器的拉取不能把任务交给该单元。
+
+```sh
+octoloop task pull --log "$LOG" --scheduler-unit batch --balance-members --limit 4 --json
+# 核对预览之后才写入
+octoloop task pull --log "$LOG" --scheduler-unit batch --balance-members --limit 4 --apply --json
+```
+
+`--limit` 只限制一轮的派发数。正数 `max_active` 限制整个日志，`--balance-members` 在同优先级考虑每人已有工作量。每一张派单都要再次核对当前状态。不要给调度器单元配置窗格容量。派单只生成卡和轮次，适配器仍需按项目作业协议准备、授权提交、绑定实例、跟踪结束并核销。提交结果未知时先核对原作业，切勿重发。暂停新派单可将该日志切回 `--mode manual`，已提交的作业由外部系统继续管理。
+
 ## 窗格容量与复核积压
 
 默认沿用单元级派单。`octoloop unit status --log DIR --json` 和 Dashboard 从日志的全部未结卡计算 `capacity.backlog`，即使没有开启窗格容量也可查看。`review` 是当前轮次正在内环复核的卡，`oldest_review_seconds` 从进入复核起算，`rework` 包含内环返工与外环打回，`outer` 是等待外环处理的回执。它们与项目原先的总量和外环积压限制分别生效。

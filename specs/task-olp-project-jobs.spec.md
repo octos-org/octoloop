@@ -27,6 +27,11 @@ Run `cargo test --locked --test olp_governance project_cases`. Fixtures use isol
 - `one_shot_handoff_requires_the_running_instance_and_the_exact_plan` prevents handoff before launch, after cancellation or against changed execution bytes.
 - `queued_jobs_pin_the_delivery_and_cancelled_members_cannot_push` blocks stale launches after a newer push and refuses new pushes once the request is withdrawn.
 
+## External scheduler unit
+
+- `scheduler_unit_balances_bounded_requests_without_panes_or_model` verifies explicit routing, dry-run parity, member balance, project capacity through cleanup and acceptance, and independent job creation.
+- `scheduler_unit_rejects_direct_cards_ordinary_requests_and_unhealthy_worker` rejects direct dispatch, stale or invalid health capabilities, unbound plans and non-resource or withdrawn requests.
+
 ## Acceptance and reporting
 
 - `external_job_retries_and_cleanup_do_not_grant_early_acceptance` requires same-instance evidence, distinct cleanup witnesses and a fresh delivery receipt. Return fences the previous attempt.
