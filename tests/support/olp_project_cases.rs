@@ -588,6 +588,53 @@ fn unconfirmed_submission_never_reissues_or_invents_an_instance() {
 }
 
 #[test]
+fn unknown_settlement_requires_clearance_and_fences_reissue() {
+    let s = Site::new();
+    let g = grant(&s, "bob", "member");
+    link(&s, &g);
+    let a = s.assign("install");
+    let j = prepare(&s, &a);
+    let obs = json!({"state":"terminal","outcome":"unknown_settled"});
+    let mut terminal = report(&j, &j["seq"], obs);
+    terminal["instance"] = Value::Null;
+    record(&s, &terminal, false, 5);
+    let mut lost = report(&j, &j["seq"], json!({"state":"unknown"}));
+    lost["instance"] = Value::Null;
+    let unknown = record(&s, &lost, false, 0);
+    terminal["previous_seq"] = unknown["seq"].clone();
+    record(&s, &terminal, false, 5);
+    for (field, val) in [
+        ("usage", json!({"queue_seconds":0,"run_seconds":0})),
+        ("artifact_sha256", json!(digest("c"))),
+    ] {
+        let mut bad = terminal.clone();
+        bad["observation"][field] = val;
+        record(&s, &bad, true, 5);
+    }
+    let end = record(&s, &terminal, true, 0);
+    assert_eq!(s.json(JOBS)["jobs"][0]["outcome"], "unknown_settled");
+    assert_eq!(s.json(JOBS)["jobs"][0]["released"], false);
+    let mut clear = report(&j, &end["seq"], cleared());
+    clear["instance"] = Value::Null;
+    let mut conflict = clear.clone();
+    conflict["observation"]["node"] = clear["observation"]["controller"].clone();
+    record(&s, &conflict, false, 5);
+    record(&s, &clear, false, 0);
+    let archived = &s.json(JOBS)["jobs"][0];
+    assert_eq!(archived["released"], true);
+    assert_eq!(archived["outcome"], "unknown_settled");
+    assert!(archived["usage"].is_null() && archived["instance"].is_null());
+    s.run(RETURN, "", &[], 1);
+    let other = Site::new();
+    let (_, _, bound, seq) = queued(&other);
+    let mut m = report(&bound, &seq, json!({"state":"unknown"}));
+    let u = record(&other, &m, false, 0);
+    m["previous_seq"] = u["seq"].clone();
+    m["observation"] = terminal["observation"].clone();
+    record(&other, &m, true, 5);
+}
+
+#[test]
 fn independent_members_cannot_bind_the_same_scheduler_instance() {
     let s = Site::new();
     let (alice, _, j, seq) = queued(&s);

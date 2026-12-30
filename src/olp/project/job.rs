@@ -75,6 +75,9 @@ pub(super) enum Outcome {
     Failed,
     Cancelled,
     NotSubmitted,
+    /// The scheduler's history is incomplete. There is no attributed
+    /// runtime, result, or permission to replay this request.
+    UnknownSettled,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -281,13 +284,13 @@ impl Job {
                     ),
                     "终态不可覆盖",
                 )?;
-                if *outcome == Outcome::NotSubmitted {
+                if matches!(outcome, Outcome::NotSubmitted | Outcome::UnknownSettled) {
                     ensure(
                         self.phase == Phase::Unknown
                             && self.known == Phase::Prepared
                             && r.instance.is_none()
                             && usage.is_none(),
-                        "无法证明从未提交",
+                        "仅允许核销未绑定、无用量的失联申请",
                     )?;
                 } else {
                     ensure(
@@ -377,7 +380,10 @@ impl Jobs {
             ensure(
                 ticket.attempt_seq > *attempt
                     && self.get(*attempt).is_some_and(|j| {
-                        j.cleared() && !j.ticket.needs_execution_plan && j.seq < ticket.attempt_seq
+                        j.cleared()
+                            && j.outcome != Some(Outcome::UnknownSettled)
+                            && !j.ticket.needs_execution_plan
+                            && j.seq < ticket.attempt_seq
                     }),
                 "上轮尚未清场或一次性授权不可重用",
             )?;
@@ -555,6 +561,10 @@ impl Registry {
         if let Some(j) = p.jobs.get(start.seq) {
             ensure(j.cleared(), "本轮外部作业未核销，先对账和清场")?;
             if returning {
+                ensure(
+                    j.outcome != Some(Outcome::UnknownSettled),
+                    "历史未知的作业已经封存，不允许重投原申请",
+                )?;
                 ensure(
                     t.plan.go_once.is_empty(),
                     "一次性授权不能用于返工，请另立计划",
