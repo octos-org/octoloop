@@ -23,6 +23,7 @@ Run `cargo test --locked --test olp_governance project_cases`. Fixtures use isol
 - `independent_members_cannot_bind_the_same_scheduler_instance` rejects a second owner of a live ID and a replay of the old complete instance identity.
 - `job_schema_and_cas_reject_unknown_fields_and_stale_observations` checks the JSON contract, version and attempt fences, observation digest and conflicting retries.
 - `unconfirmed_submission_never_reissues_or_invents_an_instance` fences lost submission responses and requires explicit reconciliation before declaring that no job was created.
+- `unknown_settlement_requires_clearance_and_fences_reissue` keeps historical uncertainty explicit. Only an unbound unknown attempt without usage or artifacts may be archived. Two independent clearance references must follow, and the original request cannot be reissued.
 - `cancellation_is_not_release_and_uncertainty_requires_reconciliation` keeps the job held after a cancellation request or a terminal receipt and requires manual reconciliation of uncertainty or quarantine.
 - `one_shot_handoff_requires_the_running_instance_and_the_exact_plan` prevents handoff before launch, after cancellation or against changed execution bytes.
 - `queued_jobs_pin_the_delivery_and_cancelled_members_cannot_push` blocks stale launches after a newer push and refuses new pushes once the request is withdrawn.

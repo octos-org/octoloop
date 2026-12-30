@@ -68,6 +68,7 @@ fn phase(v: &Value) -> &'static str {
         "failed" => "失败",
         "cancelled" => "已取消",
         "not_submitted" => "确认未提交",
+        "unknown_settled" => "已封存，历史未知",
         _ => "—",
     }
 }

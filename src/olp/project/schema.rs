@@ -94,7 +94,7 @@ pub(super) fn job() -> Value {
             &["state", "outcome"],
         ),
         object(
-            json!({"state":{"const":"terminal"},"outcome":{"const":"not_submitted"},
+            json!({"state":{"const":"terminal"},"outcome":{"enum":["not_submitted","unknown_settled"]},
             "artifact_sha256":{"type":"null"},"usage":{"type":"null"}}),
             &["state", "outcome"],
         ),
